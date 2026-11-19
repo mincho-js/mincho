@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -113,6 +113,8 @@ describe("Babel transform cache", () => {
   });
 
   it("reuses results with fresh ASTs and revalidates virtual modules and reexports", async () => {
+    const root = await mkdtemp(join(tmpdir(), "mincho-transform-cache-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
     let color = "red";
     const provider: StaticCssEvalSourceProvider = {
       resolve: (_importer, source) => ({ id: source }),
@@ -137,6 +139,7 @@ describe("Babel transform cache", () => {
           source:
             'import { styles } from "barrel"; export const App = () => <div css={styles} />;',
           babel: {
+            cwd: root,
             jsxCssProp: true,
             compilationCache: cache,
             staticCssEvalSourceProvider: provider,

@@ -31,6 +31,13 @@
   "typings": "./dist/esm/index.d.ts",
   "main": "./dist/cjs/index.cjs",
   "module": "./dist/esm/index.mjs",
+  "imports": {
+    "#mincho-variant-role": {
+      "require": "./dist/cjs/runtime/variantRole.cjs",
+      "module": "./dist/esm/runtime/variantRole.mjs",
+      "default": "./dist/cjs/runtime/variantRole.cjs"
+    }
+  },
   "exports": {
     ".": {
       "import": {

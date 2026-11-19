@@ -196,6 +196,7 @@ export class EsbuildAssets {
       cacheBridge: {
         plugin,
         persistent: true,
+        createAttempt: () => this.createCompileBridge(new Set()).cacheBridge,
         key: JSON.stringify([
           options.loader,
           options.entryPoints,
@@ -230,10 +231,10 @@ export class EsbuildAssets {
               ? bytes.toString("utf8")
               : await this.load(request.path, request.suffix, bytes);
             if (value !== request.value) return false;
-
-            watchFiles.add(request.path);
           }
 
+          for (const request of data as typeof requests)
+            watchFiles.add(request.path);
           return true;
         }
       }

@@ -15,6 +15,7 @@ import { style as vStyle, globalStyle as gStyle } from "@vanilla-extract/css";
 import type { GlobalStyleRule } from "@vanilla-extract/css";
 import { identifierName, getDebugName } from "../utils.js";
 import type { CSSRuleWith } from "./types.js";
+import { prepareImplicitCxRole } from "../rules/variantRole.js";
 
 // == Global CSS ===============================================================
 export function globalCss(selector: string, rule: GlobalCSSRule) {
@@ -272,8 +273,15 @@ function processMultiple(
   return classMap;
 }
 
-export function mincho$<T>(block: () => T) {
-  return block();
+export function mincho$<T>(block: () => T): T;
+export function mincho$<T>(
+  block: (prepareCxRole?: typeof prepareImplicitCxRole) => T,
+  capability: string | undefined = undefined
+): T {
+  // Older packages call the callback without the optional build-time role check.
+  return capability === "mincho:implicit-array-cx:v2"
+    ? block(prepareImplicitCxRole)
+    : block();
 }
 
 export function selector(selector: string): `&` {

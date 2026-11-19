@@ -408,6 +408,7 @@ function createMinchoEsbuildPlugin(
         const {
           source,
           watchFiles = [],
+          watchDirs,
           cssScopeOrigins
         } = await traced.compile({
           esbuild: build.esbuild,
@@ -493,6 +494,7 @@ function createMinchoEsbuildPlugin(
             }),
             loader: "js",
             resolveDir: dirname(path),
+            ...(watchDirs?.length ? { watchDirs } : {}),
             watchFiles: [...new Set([...watchFiles, ...assetWatchFiles])]
           };
         } catch (error) {

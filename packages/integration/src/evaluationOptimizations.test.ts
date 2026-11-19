@@ -1,3 +1,4 @@
+import { countNativeBuilds } from "./test/nativeBuild.js";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -505,7 +506,7 @@ describe("intrinsic literal static styles", () => {
       );
 
       const baseline = await compile(options);
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const optimized = await compile({
         ...options,
         esbuild: { ...esbuild, build },
@@ -545,7 +546,7 @@ describe("intrinsic literal static styles", () => {
       expect(contents).toContain("= _$mincho$$className;");
 
       const baseline = await compile({ ...options, contents });
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const execution = new CompilationExecution({ workers: 0 }, cacheEnabled);
       executions.push(execution);
 
@@ -606,7 +607,7 @@ describe("intrinsic literal static styles", () => {
       );
 
       const baseline = await compile(options);
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const execution = new CompilationExecution({ workers: 0 }, cacheEnabled);
       executions.push(execution);
 
@@ -760,7 +761,7 @@ describe("intrinsic literal static styles", () => {
       );
 
       const baseline = await compile(options);
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const optimized = await compile({
         ...options,
         staticStyles: true,
@@ -790,7 +791,7 @@ describe("intrinsic literal static styles", () => {
     "falls back before execution for nonliteral or unproved bindings",
     async (contents) => {
       const { options } = await fixture(contents);
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const optimized = await compile({
         ...options,
         staticStyles: true,
@@ -829,7 +830,7 @@ describe("intrinsic literal static styles", () => {
 
     executions.push(execution);
 
-    const build = vi.fn(esbuild.build);
+    const build = countNativeBuilds();
     const diagnostics = new CompilationDiagnostics({ json: "unused.json" });
     await diagnostics.run(options.filePath, "test", () =>
       execution.run(async () => {

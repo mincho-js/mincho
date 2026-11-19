@@ -100,6 +100,26 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "integration-local-selection-watch-css",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"css\",",
+    "count": 1,
+    "reason": "The watch fixture uses the native esbuild CSS loader to emit and check each selected color.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-local-selection-nested-js",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const,",
+    "count": 1,
+    "reason": "The declared esbuild onLoad supplies JavaScript for the selected nested dependency.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "integration-compile-plugins-test-esbuild-loader-05",
     "file": "packages/integration/src/compilePlugins.test.ts",
     "type": "warning",
@@ -115,7 +135,7 @@
     "type": "warning",
     "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
     "source": "loader: \"ts\"",
-    "count": 1,
+    "count": 2,
     "reason": "This CommonJS child-compilation regression selects an esbuild built-in JavaScript or TypeScript loader, including a custom extension or caller onLoad result; it does not reference a Webpack loader package.",
     "expires": "2026-12-31"
   },
@@ -990,18 +1010,8 @@
     "expires": "2026-12-31"
   },
   {
-    "id": "integration-compile-esbuild-loader-02",
-    "file": "packages/integration/src/compile.ts",
-    "type": "warning",
-    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
-    "source": "loader: nativeLoader,",
-    "count": 1,
-    "reason": "This reviewed esbuild build/onLoad syntax or asset-loader option names built-in esbuild loaders; it is not a Webpack loader package or a dependency lookup.",
-    "expires": "2026-12-31"
-  },
-  {
     "id": "integration-compile-esbuild-loader-03",
-    "file": "packages/integration/src/compile.ts",
+    "file": "packages/integration/src/compilePlugins.test.ts",
     "type": "warning",
     "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
     "source": "loader: { \".component\": \"jsx\", \".custom.ts\": \"jsx\" }",
@@ -1345,7 +1355,7 @@
     "type": "warning",
     "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
     "source": "loader: \"js\",",
-    "count": 1,
+    "count": 2,
     "reason": "This regression fixture names a built-in esbuild syntax or text loader; the string is not a Webpack loader package or a dependency lookup.",
     "expires": "2026-12-31"
   },
@@ -1506,7 +1516,7 @@
     "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
     "source": "loader: \"js\",",
     "count": 1,
-    "reason": "The compiler-owned file-scope proxy returns JavaScript source to esbuild with its built-in JS loader enum; require.resolve would change its meaning.",
+    "reason": "The scoped runtime facade is generated JavaScript consumed by the esbuild JavaScript loader.",
     "expires": "2026-12-31"
   },
   {
@@ -1620,6 +1630,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "integration-issuer-package-scope-boundary",
+    "file": "packages/integration/src/compileResolution.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (basename(dir) === \"node_modules\") break;",
+    "count": 1,
+    "reason": "The issuer package-scope walk stops at Node’s installation boundary. The actual package lookup uses the issuer resolver.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "integration-compile-resolution-esbuild-loader-options",
     "file": "packages/integration/src/compileResolution.ts",
     "type": "warning",
@@ -1627,6 +1647,466 @@
     "source": "loader: options.loader",
     "count": 1,
     "reason": "This shared BuildOptions mapping forwards esbuild extension-to-loader enums identically to compilation and native resolution validation. It is not a Webpack loader package lookup.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-mapped-package-export-selection",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(options.cwd, \"node_modules\", \"theme-tokens\");",
+    "count": 1,
+    "reason": "The fixture installs a physical package beneath the mapped issuer to compare the esbuild and Node conditional export selections.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-declared-lookup-package-manifests",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "join(dir, \"node_modules/tokens/package.json\");",
+    "count": 1,
+    "reason": "The test creates distinct physical package exports for two resolve directories and edits each manifest independently during publication.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-resolved-import-dependency-fixture",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const nestedPackage = join(dependency, \"node_modules\", \"shared\");",
+    "count": 1,
+    "reason": "This isolated native Node fixture gives a dependency its own copy of a package to prove that host-resolved entry imports do not override dependency-local resolution.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-cache-package-alias-fixture-directory",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "await mkdir(join(root, \"node_modules\", ...(scoped ? [\"@fixture\"] : [])), {",
+    "count": 1,
+    "reason": "This isolated native-resolution fixture creates the package directory, including a scoped package, before retargeting its symlink to verify memory and persistent cache invalidation.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-cache-package-alias-fixture-link",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": ": join(root, \"node_modules\", packageName);",
+    "count": 1,
+    "reason": "This fixture deliberately addresses the native package symlink so it can change the resolved target while preserving the old physical files and import text.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-cache-relative-package-alias-fixture",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "? \"./node_modules/theme-tokens/tokens.ts\"",
+    "count": 1,
+    "reason": "This explicit relative alias is a regression input for a retargeted native package symlink. Resolving it up front would remove the lexical alias path that the cache must revalidate.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-cache-package-side-effects-fixture",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const directory = join(root, \"node_modules\", \"package-effect\");",
+    "count": 1,
+    "reason": "This isolated native package fixture changes only package.json sideEffects metadata to prove that memory and persistent caches invalidate even when the selected file and its contents stay unchanged.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-stdin-esbuild-loader",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"ts\",",
+    "count": 1,
+    "reason": "This native esbuild comparison uses the built-in TypeScript stdin parser. It is not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-mapped-export-manifest-watch-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"@vanilla-extract\", \"css\");",
+    "count": 1,
+    "reason": "This isolated npm-style dependency changes only its export manifest to test automatic child and parent watch transitions.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-package-directory-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "await mkdir(join(root, \"node_modules\", \"theme-tokens\"), {",
+    "count": 1,
+    "reason": "This isolated fixture creates a native package before testing package export, sideEffects and nearer-package changes against the observed resolution proof.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-package-metadata-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const packagePath = join(root, \"node_modules\", \"theme-tokens\");",
+    "count": 1,
+    "reason": "The native package directory is retained so this fixture can rewrite its manifest and prove that resolution validation observes metadata changes without recompiling sources.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-nearer-package-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const nearer = join(root, \"app\", \"node_modules\", \"theme-tokens\");",
+    "count": 1,
+    "reason": "This fixture intentionally creates a previously absent nearer package directory to verify native resolution shadowing; resolving the old package would not address the new candidate location.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-alias-priority-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const directory = join(options.cwd!, \"node_modules\", name!);",
+    "count": 1,
+    "reason": "This isolated fixture installs two native package candidates to verify esbuild alias priority without recursively rewriting an alias target.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-conditional-exports-fixture",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const directory = join(options.cwd!, \"node_modules\", \"theme-tokens\");",
+    "count": 1,
+    "reason": "This isolated native package provides distinct import and require exports so the resolution observer must retain each edge's actual mode and target.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-virtual-esbuild-loader",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "This opaque resolver fixture returns esbuild's built-in JavaScript onLoad parser while verifying original hook order and cache bypass. It does not name a Webpack loader dependency.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-compile-resolution-plugin-data-esbuild-loader",
+    "file": "packages/integration/src/compileResolution.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\",",
+    "count": 1,
+    "reason": "This onLoad pluginData regression selects esbuild's built-in JavaScript parser. The loader value is syntax configuration, not a Webpack package reference.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-installed-role-node-layout",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const directory = join(root, \"node_modules\", name);",
+    "count": 1,
+    "reason": "The isolated ordinary Node consumer installs the built CSS package’s peers here to exercise real CommonJS resolution outside PnP.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-installed-role-host-loader",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "This esbuild onLoad result selects a built-in esbuild loader; it does not resolve a webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-declared-role-js-load",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { contents: blueSource, loader: \"js\" as const }",
+    "count": 1,
+    "reason": "The declared role provider supplies JavaScript source using esbuild’s built-in JavaScript loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-opaque-child-data-loader",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: { ...options.loader, \".data\": \"json\" },",
+    "count": 1,
+    "reason": "The SDK fixture forwards child options and selects esbuild’s built-in JSON parser for a data file.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-opaque-host-json-load",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { contents: '{\"color\":\"blue\"}', loader: \"json\" as const }",
+    "count": 1,
+    "reason": "The data-provider fixture supplies JSON bytes using esbuild’s built-in JSON loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-generated-host-text-load",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "load.mockReturnValueOnce({ contents: \"host blue\", loader: \"text\" });",
+    "count": 1,
+    "reason": "The missing-file fixture supplies a generated text module using esbuild’s built-in text loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "ignored-babel-installed-palette",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "Installs a test-only dependency under an ordinary Node consumer to verify Babel ignores its local configuration.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "variant-condition-installed-palette",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"paint-test\");",
+    "count": 1,
+    "reason": "Creates a temporary package with distinct import and require targets to check native child module identity.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "variant-external-installed-copies",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(base, \"node_modules\", name);",
+    "count": 1,
+    "reason": "Installs two real fixture copies to verify the application selects its own external dependency at runtime.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-selection-installed-palette",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const palette = join(root, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "Places the fixture package under an ordinary Node installation so Babel can select the root configuration while ignoring the dependency-local one.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-explicit-text-supplier",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"text\" as const,",
+    "count": 2,
+    "reason": "The declared and late SDK fixture plugins return text through esbuild’s built-in text loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-independent-javascript-provider",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const,",
+    "count": 3,
+    "reason": "These reader and SDK composition fixtures emit JavaScript through the built-in esbuild JS loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-independent-json-provider",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"json\" as const",
+    "count": 1,
+    "reason": "The SDK supplies an equal-valued JSON document through esbuild’s built-in JSON loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-host-managed-source",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const",
+    "count": 2,
+    "reason": "The host-managed data and browser script fixtures supply values through the built-in esbuild JavaScript loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-link-watch-css",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"css\",",
+    "count": 1,
+    "reason": "The link-retarget watch fixture uses esbuild’s built-in CSS loader to emit the selected color on each completed build.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-json-byte-reader-js-loader",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: { \".custom\": \"js\" as const }",
+    "count": 1,
+    "reason": "The attributed JSON fixture uses esbuild’s built-in JavaScript loader to execute the source supplied by readFileBytes.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-sdk-data-extension",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { loader: { \".customdata\": \"text\" } }",
+    "count": 1,
+    "reason": "The SDK configures a fixture extension to use esbuild’s built-in text loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "mapped-scope-file-loader",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const",
+    "count": 1,
+    "reason": "The mapped ESM fixture supplies an observable JavaScript module using esbuild’s built-in JS loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "role-selected-host-source",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const,",
+    "count": 1,
+    "reason": "The role fixture supplies a JavaScript module with an actual serializer import through esbuild’s built-in JS loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "role-babel-host-source",
+    "file": "packages/integration/src/compileVariantRole.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const",
+    "count": 1,
+    "reason": "The opaque role fixture uses esbuild’s built-in JS loader to distinguish its blue source from a selected Babel or reader result.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "mapped-filescope-explicit-typescript-loader",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "...(ext === \"ts\" && { loader: { \".ts\": \"ts\" as const } }),",
+    "count": 1,
+    "reason": "The mapped fileScope fixture explicitly selects esbuild's built-in TypeScript loader to transform an enum in the ESM child.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-installed-mapped-typescript-fixture",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "? join(root, \"node_modules\", \"@vanilla-extract\", \"css\")",
+    "count": 1,
+    "reason": "This temporary Node consumer installs the mapped TypeScript fixture inside node_modules to exercise the explicit esbuild loader under Node's installed-package type-stripping restriction.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "browser-attribute-host-readers",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: args.with.type === \"bytes\" ? \"binary\" : \"text\"",
+    "count": 1,
+    "reason": "The browser data fixture supplies its own bytes using esbuild's built-in binary or text loader according to the actual import attribute.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "resolution-only-nested-package",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "pkg = join(root, \"node_modules\", \"tokens\"),",
+    "count": 1,
+    "reason": "The fixture installs a package with a distinct nested scope to isolate native package-export selection from CSS producer metadata.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "attributed-bytes-text-extension",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: { \".txt\": \"text\" },",
+    "count": 1,
+    "reason": "The bytes-attribute fixture explicitly configures esbuild’s built-in text loader for the same extension.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "sdk-text-publication-owner",
+    "file": "packages/integration/src/compileDataAttributes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": ": { contents: \"host-value\", loader: \"text\" as const }",
+    "count": 1,
+    "reason": "The standalone and managed SDK publication control supplies text through esbuild’s built-in text loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "mapped-format-manifest-json-supplier",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"json\" as const",
+    "count": 1,
+    "reason": "The declared esbuild file loader supplies the imported package manifest as JSON while its on-disk bytes still establish module format.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "external-babel-config-rendered-style",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"css\",",
+    "count": 1,
+    "reason": "The watch fixture supplies generated CSS using the built-in esbuild CSS loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "external-babel-installed-config-boundary",
+    "file": "packages/integration/src/compileCache.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (directory.split(sep).includes(\"node_modules\")) return files;",
+    "count": 1,
+    "reason": "esbuild skips project JSX settings inside the physical node_modules installation. The directory boundary limits which tsconfig inputs can guard publication.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "external-output-issuer-packages",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(dir, \"node_modules\", token);",
+    "count": 1,
+    "reason": "The fixture installs two physical copies of the same named token package to distinguish the output issuer from the mapped source issuer.",
     "expires": "2026-12-31"
   }
 ]
