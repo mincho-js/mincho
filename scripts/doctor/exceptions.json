@@ -2108,5 +2108,205 @@
     "count": 1,
     "reason": "The fixture installs two physical copies of the same named token package to distinguish the output issuer from the mapped source issuer.",
     "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-jsx-attribute-escaping-native-parser",
+    "file": "packages/babel/src/jsxCssPropSpreads.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "This regression executes generated JSX using the built-in esbuild TSX parser to verify quote and backslash semantics; it does not resolve a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-jsx-async-initializer-native-parser",
+    "file": "packages/babel/src/jsxCssPropEvaluation.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "This regression executes transformed async and generator JSX using esbuild's built-in TSX parser to verify evaluation order; it does not resolve a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-owned-runtime-external-boundary-fixture",
+    "file": "packages/babel/src/moduleGraph.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "\"/project/node_modules/helper/index.js\",",
+    "count": 1,
+    "reason": "This synthetic external module ID verifies that an explicit unavailable host receipt remains unknown across node_modules boundaries; no filesystem package resolution uses this string.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-external-runtime-fallback-controls",
+    "file": "packages/babel/src/moduleGraph.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "\"/project/node_modules/helper/index.js\"",
+    "count": 2,
+    "reason": "These two synthetic external IDs compare ordinary unowned fallback with a rejected host receipt. The literal node_modules boundary is the behavior under test.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-later-loader-consumer-fixture",
+    "file": "packages/esbuild/src/build.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "\"entry.ts\": `import { system } from \"./factory\";",
+    "count": 1,
+    "reason": "This isolated native esbuild fixture deliberately imports its generated node_modules helper to verify that a later loader can redirect an alias to the same provider. It does not resolve application packages by filesystem layout.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-later-loader-package-fixture",
+    "file": "packages/esbuild/src/build.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "\"node_modules/owned-helper/index.js\":",
+    "count": 1,
+    "reason": "This generated fixture file must be inside node_modules to reproduce a declined script load followed by a later host loader; production package resolution remains host owned.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-later-loader-native-parser",
+    "file": "packages/esbuild/src/build.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "The later onLoad fixture returns JavaScript using esbuild's built-in parser. The loader value is not a Webpack package dependency.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-owned-runtime-external-boundary-fixture",
+    "file": "packages/integration/src/moduleGraph.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "it.each([\"/project/node_modules/helper/index.js\", \"\\0host:helper\"])(",
+    "count": 1,
+    "reason": "This test compares a synthetic node_modules module ID and a virtual host ID to verify that unavailable runtime ownership survives both graph boundaries and cached requests.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-consumer-runtime-test-script-loader",
+    "file": "packages/esbuild/src/consumerRuntimeSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 5,
+    "reason": "These five esbuild onLoad fixtures cover earlier script/native handlers, an opaque CSS override, and an opaque namespace. Each loader selects esbuild’s built-in JavaScript parser, not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-contracts-consumer-alias-script-loader",
+    "file": "packages/esbuild/src/contracts.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "The consumer-alias regression supplies generated JavaScript through esbuild onLoad. Its built-in JavaScript parser is not a Webpack loader dependency.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-jsx-callable-test-esbuild-loader",
+    "file": "packages/babel/src/jsxCssProp/runtimeRecipes.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "This regression executes generated JSX and sidecar modules with esbuild's built-in TSX parser. It does not reference a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-babel-source-test-esbuild-tsx-loader",
+    "file": "packages/integration/src/babelSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "This babelTransformSource fixture selects the built-in TSX parser to verify configured JSX css extraction and transform-cache isolation; it does not resolve a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-native-runtime-handler-script-loader",
+    "file": "packages/esbuild/src/plugin.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\" as const,",
+    "count": 1,
+    "reason": "This native esbuild onLoad fixture returns the built-in JavaScript parser and verifies that the original handler result is preserved. It is not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-consumer-runtime-local-css-loader",
+    "file": "packages/esbuild/src/consumerRuntimeSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "{ name: \"local CSS loader\", loader: \"local-css\" as const, expected: true },",
+    "count": 1,
+    "reason": "The positive native-CSS receipt fixture selects esbuild’s built-in local-css loader, not a Webpack dependency.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-consumer-runtime-js-override-loader",
+    "file": "packages/esbuild/src/consumerRuntimeSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "{ name: \"JS override\", loader: \"js\" as const, expected: false },",
+    "count": 1,
+    "reason": "This negative receipt fixture deliberately overrides CSS with esbuild’s built-in JavaScript loader to prove no native-CSS authority is issued.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-consumer-runtime-longest-loader-override",
+    "file": "packages/esbuild/src/consumerRuntimeSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { loader: { \".css\": \"css\" as const, \".special.css\": \"js\" as const } }",
+    "count": 1,
+    "reason": "This negative fixture checks longest-extension esbuild loader precedence; both values are built-in parser enums.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-consumer-runtime-fixture-loader-option",
+    "file": "packages/esbuild/src/consumerRuntimeSource.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { loader: { \".css\": fixture.loader } }",
+    "count": 1,
+    "reason": "This fixture forwards its typed built-in esbuild loader to an extension mapping, not a Webpack loader resolution.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-prepass-tagged-native-css-loader",
+    "file": "packages/integration/src/staticCssEvalPrepass.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"css\" as const,",
+    "count": 1,
+    "reason": "This trusted-host receipt fixture tags a native CSS initialization effect. The CSS loader enum is receipt data, not a Webpack dependency.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-prepass-native-css-request-loader",
+    "file": "packages/integration/src/staticCssEvalPrepass.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"css\",",
+    "count": 1,
+    "reason": "This exact-edge host callback fixture returns a native CSS intrinsic-effect receipt; its loader field is not a Webpack package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-runtime-package-observation-fixture",
+    "file": "packages/vite/src/index.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const id = \"/node_modules/host-runtime/env.js\";",
+    "count": 1,
+    "reason": "This synthetic package module ID verifies effect-only runtime source observation and version changes without granting ordinary package-source ownership.",
+    "expires": "2026-12-31"
   }
 ]
