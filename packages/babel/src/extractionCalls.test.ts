@@ -763,6 +763,47 @@ describe("extractCalls configuration", () => {
     }
   );
 
+  it.each([false, true])(
+    "only publishes a captured registered wrapper when its nullish branch runs (%s)",
+    (selected) => {
+      const source =
+        'import { tools } from "test-preset"; const fallback=()=>tools.css(); export const marker=' +
+        (selected ? "null" : '"fixed"') +
+        "??fallback();";
+      const { code, result } = babelTransform(source, {
+        extractCalls: { "test-preset": ["tools.css"] }
+      });
+      const modules = () => {
+        const trace: string[] = [];
+        return {
+          trace,
+          imports: {
+            "test-preset": {
+              tools: {
+                css() {
+                  trace.push("factory");
+                  return "class-red";
+                }
+              }
+            }
+          }
+        };
+      };
+      const native = modules();
+      const build = modules();
+      const runtime = modules();
+      const expected = executeModule(source, native.imports);
+      const sidecar = executeModule(result[1], build.imports);
+      const actual = executeModule(code, {
+        ...runtime.imports,
+        [result[0]]: sidecar
+      });
+      expect(actual).toEqual(expected);
+      expect([...build.trace, ...runtime.trace]).toEqual(native.trace);
+      expect(build.trace).toEqual(selected ? ["factory"] : []);
+    }
+  );
+
   it.each(["system", "{ nested: system }", "...[system]"])(
     "keeps pure component-local namespace argument extraction for %s",
     (argument) => {

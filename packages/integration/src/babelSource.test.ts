@@ -2395,7 +2395,7 @@ describe("babelTransformSource", () => {
     }
   );
 
-  it.each(["request", "unused", "asi", "terminated"] as const)(
+  it.each(["request", "dynamic", "unused", "asi", "terminated"] as const)(
     "reconciles one configured generator's final static startup and statement boundary (%s)",
     async (mode) => {
       const root = await mkdtemp(join(tmpdir(), "mincho-esm-generator-final-"));
@@ -2405,7 +2405,11 @@ describe("babelTransformSource", () => {
       const exported = 'export const cls=css({color:"red"});';
       const source = importLine + exported;
       const addedRequest =
-        mode === "request" ? '\nimport "./observer.mjs";' : "";
+        mode === "request"
+          ? '\nimport "./observer.mjs";'
+          : mode === "dynamic"
+            ? '\nexport const later=()=>import("@mincho-js/css");'
+            : "";
       const prefix =
         mode === "asi"
           ? "export const n = 1\n"
@@ -2510,6 +2514,9 @@ describe("babelTransformSource", () => {
           cls: "class-red",
           trace: ["css-package", "reader:true", "observer"]
         });
+      } else if (mode === "dynamic") {
+        expect(run("entry.mjs")).toEqual(original);
+        expect(original).toEqual({ cls: "class-red", trace: ["css-package"] });
       } else {
         expect(result.code).not.toContain('from "@mincho-js/css"');
         expect(run("entry.mjs")).toEqual({
@@ -2520,7 +2527,17 @@ describe("babelTransformSource", () => {
     }
   );
 
-  it.each(["unused", "direct", "early", "block", "dead", "deferred"] as const)(
+  it.each([
+    "unused",
+    "direct",
+    "early",
+    "block",
+    "dead",
+    "deferred",
+    "static",
+    "method",
+    "instance"
+  ] as const)(
     "keeps initialization before a selected earlier ESM loader (%s)",
     async (mode) => {
       const root = await mkdtemp(join(tmpdir(), "mincho-esm-startup-"));
@@ -2535,7 +2552,11 @@ describe("babelTransformSource", () => {
           early: "",
           block: "export let pending; if (true) { pending = observe(); }",
           dead: "export let pending; if (false) { pending = observe(); }",
-          deferred: "export function runLater() { return observe(); }"
+          deferred: "export function runLater() { return observe(); }",
+          static:
+            "export let pending; class View { static { pending = observe(); } }",
+          method: "class View { method() { return observe(); } }",
+          instance: "class View { value = observe(); }"
         }[mode];
       const filename = join(root, "entry.mjs");
       await Promise.all([
@@ -2598,7 +2619,12 @@ describe("babelTransformSource", () => {
           )
         );
       const actual = run("entry.mjs");
-      if (mode === "direct" || mode === "early" || mode === "block") {
+      if (
+        mode === "direct" ||
+        mode === "early" ||
+        mode === "block" ||
+        mode === "static"
+      ) {
         expect(actual).toEqual(run("native.mjs"));
         expect(actual).toEqual({
           trace: ["load", "css-package", "observe"],
@@ -2606,6 +2632,126 @@ describe("babelTransformSource", () => {
           ready: true
         });
       } else expect(actual).toEqual({ trace: ["load"], cls: "class-red" });
+    }
+  );
+
+  it.each([false, true])(
+    "preserves the authored lifetime of a CommonJS alias (using=%s)",
+    async (using) => {
+      const source =
+        (using ? "using" : "const") +
+        ' palette = require("@mincho-js/css"); exports.cls = palette.css({color:"red"});';
+      const result = await babelTransformSource({
+        root: "/virtual",
+        filename: "/virtual/lifetime.cjs",
+        source,
+        babel: {
+          configFile: false,
+          babelrc: false,
+          sourceType: "module",
+          parserOpts: { plugins: ["explicitResourceManagement"] },
+          optimize: { runtimeCodegen: false }
+        }
+      });
+      const execute = (code: string, trace: string[], sidecar?: unknown) => {
+        const module = { exports: {} };
+        const provider = {
+          css: (rule: { color: string }) => "class-" + rule.color,
+          [Symbol.dispose]() {
+            trace.push("dispose");
+          }
+        };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          transformJsx(code, { format: "cjs", target: "es2022" }).code
+        )(module, module.exports, (id: string) =>
+          id === result.result[0] ? sidecar : provider
+        );
+        return module.exports;
+      };
+      const baseline: string[] = [];
+      const actual: string[] = [];
+      const sidecar = execute(result.result[1], []);
+      expect(execute(result.code, actual, sidecar)).toEqual(
+        execute(source, baseline)
+      );
+      expect(actual).toEqual(using ? ["dispose"] : []);
+      expect(actual).toEqual(baseline);
+    }
+  );
+
+  it.each([false, true])(
+    "checks CommonJS alias initialization in actual Program order after an authored post (staged=%s)",
+    async (staged) => {
+      const first = 'const palette=require("@mincho-js/css");';
+      const read = "const rule=palette.css;";
+      const use = 'exports.cls=rule({color:"red"});';
+      const provider = {
+        css: (rule: { color: string }) => "class-" + rule.color
+      };
+      const execute = (
+        code: string,
+        sidecarName?: string,
+        sidecar?: unknown
+      ) => {
+        const module = { exports: {} };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          transformJsx(code, { format: "cjs" }).code
+        )(module, module.exports, (id: string) =>
+          id === sidecarName ? sidecar : provider
+        );
+        return module.exports;
+      };
+      const post = vi.fn((file: { ast: t.File }) => {
+        const body = file.ast.program.body;
+        const at = (name: string) =>
+          body.findIndex(
+            (statement) =>
+              t.isVariableDeclaration(statement) &&
+              statement.declarations.some((decl) =>
+                t.isIdentifier(decl.id, { name })
+              )
+          );
+        const palette = at("palette");
+        const rule = at("rule");
+        expect(palette).toBeGreaterThanOrEqual(0);
+        expect(rule).toBeGreaterThan(palette);
+        const moved = body.splice(rule, 1)[0]!;
+        body.splice(palette, 0, moved);
+      });
+      expect(execute(first + read + use)).toMatchObject({ cls: "class-red" });
+      expect(() => execute(read + first + use)).toThrow(ReferenceError);
+      let built;
+      try {
+        built = await babelTransformSource({
+          root: "/virtual",
+          filename: "/virtual/post-order.cjs",
+          source: first + read + use,
+          commonJsToEsm: staged,
+          babel: {
+            configFile: false,
+            babelrc: false,
+            optimize: { runtimeCodegen: false },
+            plugins: [() => ({ post, visitor: {} })]
+          }
+        });
+      } catch (error) {
+        expect(staged).toBe(true);
+        expect(error).toHaveProperty(
+          "message",
+          expect.stringMatching(/cannot move require|before initialization/i)
+        );
+      }
+      expect(post).toHaveBeenCalledOnce();
+      if (built)
+        expect(() =>
+          execute(built.code, built.result[0], execute(built.result[1]))
+        ).toThrow(ReferenceError);
     }
   );
 

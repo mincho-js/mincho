@@ -5,7 +5,8 @@ import type { Binding } from "@babel/traverse";
 import { getStaticCssEvalLiteralRequireImportPath } from "../staticCssEval/cjsBindings.js";
 import {
   isProvablyUnexecuted,
-  buildEvaluationOwner
+  buildEvaluationOwner,
+  initializationDominatesRead
 } from "../extractionCalls/evaluation.js";
 import type { PreparedExtractCalls } from "../extractionCalls/types.js";
 import type { ProgramScope } from "../types.js";
@@ -1542,10 +1543,12 @@ function resolveModuleReference(
   if (!binding.constant) unsafe = `Reassigned binding ${path.node.name}`;
   if (
     reference.kind === "require" &&
-    path.node.start != null &&
-    declaration.node.end != null &&
-    path.node.start < declaration.node.end &&
-    path.getFunctionParent() === declaration.getFunctionParent()
+    path.getFunctionParent() === declaration.getFunctionParent() &&
+    (declaration.parentPath.parentPath?.isProgram()
+      ? !initializationDominatesRead(declaration, path)
+      : path.node.start != null &&
+        declaration.node.end != null &&
+        path.node.start < declaration.node.end)
   )
     unsafe ??= `CommonJS binding ${path.node.name} used before initialization`;
   if (checkNamespace && trackedMembers)

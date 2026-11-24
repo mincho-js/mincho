@@ -2,9 +2,9 @@ import { types as t, type NodePath } from "@babel/core";
 import { isBuiltin } from "node:module";
 import {
   getModuleReference,
-  isWriteFreeImportAlias,
   getModuleRuntimeDemandOrigin,
   isProvenModuleDataRead,
+  isWriteFreeImportAlias,
   type ModuleReference
 } from "../commonjs/bindings.js";
 import type { MinchoBabelFileMetadata, ProgramScope } from "../types.js";
@@ -13,6 +13,7 @@ import { closedRuntimeString } from "./runtimeSourceReference.js";
 import { builtInExtractionCalls } from "../extractionCalls/builtins.js";
 import {
   invocationStep,
+  isEagerProgramExecution,
   isProvablyUnexecuted,
   planEvaluation
 } from "../extractionCalls/evaluation.js";
@@ -24,7 +25,10 @@ export interface OriginalModuleRequests {
   requires: ReadonlyMap<t.CallExpression, number>;
 }
 
-export function hasConfiguredGeneratorOverride(options: unknown): boolean {
+function hasConfiguredHook(
+  options: unknown,
+  hook: "generatorOverride" | "post"
+): boolean {
   const effective = options as
     | {
         plugins?: readonly unknown[];
@@ -38,9 +42,17 @@ export function hasConfiguredGeneratorOverride(options: unknown): boolean {
     (plugin) =>
       plugin !== null &&
       typeof plugin === "object" &&
-      "generatorOverride" in plugin &&
-      typeof plugin.generatorOverride === "function"
+      typeof (plugin as Partial<Record<typeof hook, unknown>>)[hook] ===
+        "function"
   );
+}
+
+export function hasConfiguredGeneratorOverride(options: unknown): boolean {
+  return hasConfiguredHook(options, "generatorOverride");
+}
+
+export function hasConfiguredPostHook(options: unknown): boolean {
+  return hasConfiguredHook(options, "post");
 }
 
 /** Authoring imports already evaluated in the sidecar need no client runtime. */
@@ -48,7 +60,8 @@ export function removeUnusedExtractedImports(
   program: NodePath<t.Program>,
   originalModuleRequests?: OriginalModuleRequests,
   optionalSites?: MinchoBabelFileMetadata["minchoOptionalCommonJsSites"],
-  generator?: { cleanup?: MinchoBabelFileMetadata["minchoOptionalEsmImports"] }
+  generator?: { cleanup?: MinchoBabelFileMetadata["minchoOptionalEsmImports"] },
+  preserveNativeCandidates = false
 ): void {
   const data = (program.scope as ProgramScope).minchoData;
   if (!data || hasDynamicScope(program)) return;
@@ -67,7 +80,13 @@ export function removeUnusedExtractedImports(
     originalOrder?: number;
   }[] = [];
   for (const path of program.get("body")) {
-    if (!path.isVariableDeclaration() || !extracted.has(path.node)) continue;
+    if (
+      preserveNativeCandidates ||
+      !path.isVariableDeclaration() ||
+      !["const", "let", "var"].includes(path.node.kind) ||
+      !extracted.has(path.node)
+    )
+      continue;
     for (const declaration of path.get("declarations")) {
       if (!extractedBindings.has(declaration.node)) continue;
       const init = declaration.get("init");
@@ -190,7 +209,7 @@ export function removeUnusedExtractedImports(
       /^\.{1,2}\//.test(reference.source) &&
       !isProvablyUnexecuted(site)
     ) {
-      if (isEagerProgramUse(site)) selectedEsmUses.add(reference.source);
+      if (isEagerProgramExecution(site)) selectedEsmUses.add(reference.source);
     }
     if (
       reference?.kind === "require" &&
@@ -216,15 +235,6 @@ export function removeUnusedExtractedImports(
     const statement = path.getStatementParent();
     if (statement?.parentPath === program && typeof statement.key === "number")
       return statement.key;
-  };
-  const isEagerProgramUse = (site: NodePath): boolean => {
-    // ESM evaluates static dependencies before any reachable Program body,
-    // regardless of where the import happens to appear in source text.
-    for (let item = site; item.parentPath; item = item.parentPath) {
-      if (item.isFunction() || item.isClass()) return false;
-      if (item.parentPath === program) return true;
-    }
-    return false;
   };
   let unknownRuntimeRequire = false;
   const liveOriginal: {
@@ -551,6 +561,63 @@ export function removeUnusedExtractedImports(
       )
       .map((node) => node.source.value)
   );
+  const dynamicRequests = matchingDynamicRuntimeRequests(
+    program,
+    firstOrdinarySources
+  );
+  // An authored earlier local dependency with actual surviving consumption
+  // can observe this initializer. We do not inspect or predict its body.
+  const firstSelectedAuthoredDependency = body.findIndex(
+    ({ node }) =>
+      t.isImportDeclaration(node) &&
+      originalModuleRequests?.statements?.has(node) &&
+      selectedEsmUses.has(node.source.value) &&
+      carriesRuntimeRequest(node)
+  );
+  const seen = new Set<string>();
+  body.forEach((path, index) => {
+    const node = path.node;
+    if (isValueReexport(node)) {
+      seen.add(request(node));
+      return;
+    }
+    if (!t.isImportDeclaration(node)) return;
+    const key = request(node);
+    const isValue = isValueImport(node);
+    if (
+      emptied.has(node) &&
+      (!isValue ||
+        seen.has(key) ||
+        (!dynamicRequests.has(key) &&
+          (laterRequests.get(key) ?? -1) <= index &&
+          !(
+            originalModuleRequests?.statements?.has(node) &&
+            firstSelectedAuthoredDependency !== -1 &&
+            firstSelectedAuthoredDependency < index
+          ) &&
+          // In the non-codegen profile an unclassified later authored
+          // dependency can still initialize this module via an alias or
+          // through its own dependencies. Keep the original first request.
+          !(
+            originalModuleRequests?.statements?.has(node) &&
+            lastAuthoredStaticRequest > index
+          )))
+    ) {
+      if (!generator) path.remove();
+      else if (node.specifiers.length > 0)
+        generator.cleanup?.sites.push(t.cloneNode(node));
+      return;
+    }
+    if (emptied.has(node) ? isValue : carriesRuntimeRequest(node))
+      seen.add(key);
+  });
+}
+
+/** One identity and reachability proof for authored and finally emitted requests. */
+export function matchingDynamicRuntimeRequests(
+  program: NodePath<t.Program>,
+  firstOrdinarySources: ReadonlySet<string>
+): ReadonlySet<string> {
   const dynamicRequests = new Set<string>();
   if (firstOrdinarySources.size) {
     const evaluatesToUndefined = (path: NodePath<t.Node>, node: t.Node) =>
@@ -661,52 +728,7 @@ export function removeUnusedExtractedImports(
       }
     });
   }
-  // An authored earlier local dependency with actual surviving consumption
-  // can observe this initializer. We do not inspect or predict its body.
-  const firstSelectedAuthoredDependency = body.findIndex(
-    ({ node }) =>
-      t.isImportDeclaration(node) &&
-      originalModuleRequests?.statements?.has(node) &&
-      selectedEsmUses.has(node.source.value) &&
-      carriesRuntimeRequest(node)
-  );
-  const seen = new Set<string>();
-  body.forEach((path, index) => {
-    const node = path.node;
-    if (isValueReexport(node)) {
-      seen.add(request(node));
-      return;
-    }
-    if (!t.isImportDeclaration(node)) return;
-    const key = request(node);
-    const isValue = isValueImport(node);
-    if (
-      emptied.has(node) &&
-      (!isValue ||
-        seen.has(key) ||
-        (!dynamicRequests.has(key) &&
-          (laterRequests.get(key) ?? -1) <= index &&
-          !(
-            originalModuleRequests?.statements?.has(node) &&
-            firstSelectedAuthoredDependency !== -1 &&
-            firstSelectedAuthoredDependency < index
-          ) &&
-          // In the non-codegen profile an unclassified later authored
-          // dependency can still initialize this module via an alias or
-          // through its own dependencies. Keep the original first request.
-          !(
-            originalModuleRequests?.statements?.has(node) &&
-            lastAuthoredStaticRequest > index
-          )))
-    ) {
-      if (!generator) path.remove();
-      else if (node.specifiers.length > 0)
-        generator.cleanup?.sites.push(t.cloneNode(node));
-      return;
-    }
-    if (emptied.has(node) ? isValue : carriesRuntimeRequest(node))
-      seen.add(key);
-  });
+  return dynamicRequests;
 }
 
 /** Generated bindings have no user-requested module effects. Never infer ownership by name. */

@@ -272,16 +272,14 @@ export function* analyzeScopedCx(
       let provedImports = true;
       for (const read of selectedReads) {
         const selected = yield* graph.valueTarget(owner, read, new Set());
-        const origin = getModuleReference(read);
         if (
           selected &&
           !("external" in selected) &&
           selected.module === target.module &&
           selected.path.node === target.path.node &&
-          origin?.kind === "import" &&
-          !origin.unsafe &&
-          (yield* graph.resolveImport(owner.id, origin.source, origin.kind)) ===
-            target.module.id
+          selected.initializationPath?.every(
+            (module) => module === target.module
+          ) !== false
         )
           continue;
 

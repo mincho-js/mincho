@@ -20,6 +20,7 @@ export { markBuildEvaluation } from "./evaluation.js";
 import {
   getExtractionModuleReference,
   getModuleReference,
+  isWriteFreeImportAlias,
   type ModuleReference,
   type ExtractionReferenceRole
 } from "../commonjs/bindings.js";
@@ -46,6 +47,7 @@ import {
 import type { Binding } from "@babel/traverse";
 import {
   buildEvaluationOwner,
+  branchEvaluationFacts,
   type EvaluationProof,
   type EvaluationRequirements
 } from "./evaluation.js";
@@ -221,7 +223,11 @@ export function isExtractionCall(
   callee: NodePath<t.Node>,
   strict = true
 ): boolean {
-  if (isRuntimeInvocation(callee)) return false;
+  if (
+    isRuntimeInvocation(callee) ||
+    (strict && hasOnlyExcludedLocalInvocations(callee))
+  )
+    return false;
   if (isBuiltInExtractionCall(callee, strict)) return true;
   if (isLocalExtractionBinding(callee))
     return proveExtractionReference(callee, strict, "invocation");
@@ -514,6 +520,38 @@ function hasClosedProviderInitialization(
     if (statement.isExportDefaultDeclaration())
       return declaration(statement.get("declaration"));
     return declaration(statement);
+  });
+}
+
+/** A local callable can own build work only if it has a reachable use.
+ * An unused or exported declaration is not an excluded call site. */
+function hasOnlyExcludedLocalInvocations(path: NodePath<t.Node>): boolean {
+  const fn = path.getFunctionParent();
+  const declaration = fn?.isFunctionDeclaration()
+    ? fn
+    : fn?.parentPath?.isVariableDeclarator() && fn.key === "init"
+      ? fn.parentPath
+      : undefined;
+  if (
+    !declaration ||
+    declaration.parentPath?.isExportDeclaration() ||
+    declaration.parentPath?.parentPath?.isExportDeclaration()
+  )
+    return false;
+  const id = declaration.get("id") as NodePath<t.Node>;
+  if (!id.isIdentifier()) return false;
+  const binding = id.scope.getBinding(id.node.name);
+  if (!binding?.constant || !binding.referencePaths.length) return false;
+  const program = path.scope.getProgramParent().path;
+  if (!program.isProgram()) return false;
+  const branches = branchEvaluationFacts(program);
+  return binding.referencePaths.every((reference) => {
+    const call = reference.parentPath;
+    return (
+      call?.isCallExpression() &&
+      call.node.callee === reference.node &&
+      branches.isUnexecuted(call)
+    );
   });
 }
 
@@ -1526,6 +1564,39 @@ function proveExtractionReference(
           current = parent;
         }
       };
+      const consumedImportCalls = new Map<t.CallExpression, string>();
+      const isProvenReplayImportRead = (
+        value: NodePath<t.Identifier>,
+        binding: Binding
+      ): boolean => {
+        if (!isWriteFreeImportAlias(binding)) return false;
+        // The same owned node is already a terminal sidecar value in the
+        // evaluation plan. A live-import flag does not undo that publication.
+        if (isPublishedSidecarRead(value)) return true;
+        const call = value.parentPath;
+        if (!call?.isCallExpression() || call.node.callee !== value.node)
+          return false;
+        const origin = moduleReference(value);
+        if (origin?.kind !== "import" || origin.unsafe) return false;
+        const id = config?.resolvedSources?.import[origin.source];
+        const metadata = id ? config?.exportOrigins?.[id] : undefined;
+        const key = JSON.stringify(origin.members);
+        // This is a consumed callable already followed to its actual producer,
+        // not proof that arbitrary imported values can move ahead of their use.
+        if (
+          metadata?.exports?.[key] !== undefined &&
+          metadata.authoringCalls?.[key] !== undefined &&
+          !metadata.unknownExports?.some(
+            (path) => path === "[]" || path === key
+          )
+        )
+          return true;
+        if (isCommittedCapturedAuthoringOwner(call)) return true;
+        // Captured owners are proved while walking the selected arguments.
+        // Keep the exact call pending until that same group records its owner.
+        consumedImportCalls.set(call.node, value.node.name);
+        return true;
+      };
       for (const { values, unknown, selectedBranches } of argumentsEvaluation) {
         let reassigned: string | undefined;
         const capturedFunctions = new Set<t.Node>();
@@ -1538,7 +1609,11 @@ function proveExtractionReference(
           if (value.isFunction()) capturedFunctions.add(value.node);
           if (value.isIdentifier()) {
             const binding = value.scope.getBinding(value.node.name);
-            if (binding?.constant === false) reassigned = value.node.name;
+            if (
+              binding?.constant === false &&
+              !isProvenReplayImportRead(value, binding)
+            )
+              reassigned = value.node.name;
 
             const program = value.scope.getProgramParent().path;
             if (
@@ -1776,6 +1851,9 @@ function proveExtractionReference(
         if (reassigned)
           return { ...reference, unsafe: `Reassigned binding ${reassigned}` };
       }
+      for (const [producer, name] of consumedImportCalls)
+        if (!capturedOwnerCandidates.has(producer))
+          return { ...reference, unsafe: `Reassigned binding ${name}` };
     } finally {
       argumentConsumers.delete(candidate.node);
     }
