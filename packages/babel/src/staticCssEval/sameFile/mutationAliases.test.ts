@@ -2985,6 +2985,90 @@ describe("css prop alias mutation diagnostics", () => {
     }
   );
 
+  it.each([
+    [
+      "method",
+      "reader.read(input(style));",
+      ["default", "get", "body:1"],
+      true
+    ],
+    [
+      "optional declaration",
+      "read?.(input(style));",
+      ["default", "get", "body:1"],
+      true
+    ],
+    [
+      "possible default",
+      "reader.read(input(style), maybe);",
+      ["default", "get", "body:1"],
+      true
+    ],
+    [
+      "supplied object",
+      "reader.read(input(style), {label:2});",
+      ["body:2"],
+      false
+    ],
+    [
+      "initialized replacement",
+      "const replacement={label:3}; reader.read(input(style), replacement);",
+      ["body:3"],
+      false
+    ],
+    [
+      "receiver default",
+      'const holder={source:input(style), read({label}=this.source){trace.push("body:"+label);}}; holder.read();',
+      ["get", "body:1"],
+      true
+    ],
+    [
+      "unrelated input",
+      "reader.read(input({}));",
+      ["default", "get", "body:1"],
+      false
+    ],
+    [
+      "pure getter",
+      "reader.read({get label(){return style.color;}});",
+      ["default", "body:red"],
+      false
+    ],
+    ["dormant method", "void reader.read;", [], false],
+    ["dormant call", "const idle=()=>reader.read(input(style));", [], false],
+    ["short circuit", "const absent=null; absent?.(input(style));", [], false],
+    [
+      "abrupt binding",
+      'try { reader.read(input(style), null); } catch { trace.push("catch"); }',
+      ["catch"],
+      false
+    ]
+  ] as const)(
+    "uses the same parameter delivery for binding and getter effects (%s)",
+    (_name, operation, events, changed) => {
+      const source = `
+        const style={color:"red"}, trace=[];
+        const input=rule=>({get label(){trace.push("get"); rule.color="blue"; return 1;}});
+        const reader={read(first, {label}=(trace.push("default"), first)){trace.push("body:"+label);}};
+        function read(first, {label}=(trace.push("default"), first)){trace.push("body:"+label);}
+        const maybe=globalThis.replacement;
+        ${operation}
+      `;
+      expect(runInNewContext(source + ";[style.color, trace]")).toEqual([
+        changed ? "blue" : "red",
+        events
+      ]);
+      const { run, options } = cssTransform(source, "same-file");
+      if (changed) {
+        expect(run).toThrow(/same-file binding "style" is mutated/);
+        expect(options.result[1]).toBe("");
+      } else {
+        expect(run()?.code).toContain("className");
+        expect(options.result[1]).toMatch(/"?color"?:\s*["']red["']/);
+      }
+    }
+  );
+
   it("does not compile untrusted shared factory results as static rules", () => {
     const { run, options } = cssTransform(
       "const style = factory(); const alias = factory(); alias.color = 'blue';",
