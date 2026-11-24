@@ -55,6 +55,70 @@ export function hasConfiguredPostHook(options: unknown): boolean {
   return hasConfiguredHook(options, "post");
 }
 
+function selectedEagerEsmSource(
+  reference: ReturnType<typeof getModuleReference>,
+  site: NodePath
+): string | undefined {
+  if (
+    reference?.kind === "import" &&
+    !reference.unsafe &&
+    /^\.{1,2}\//.test(reference.source) &&
+    !isProvablyUnexecuted(site) &&
+    isEagerProgramExecution(site)
+  )
+    return reference.source;
+}
+
+function observeSelectedRuntimeConsumption(
+  path: NodePath,
+  observe: (target: NodePath, kind: "access" | "call") => void
+): void {
+  if (path.isForOfStatement()) {
+    for (const step of planEvaluation(path).steps)
+      if (
+        step.kind === "observe" &&
+        step.sourceDelivery?.kind === "sync-iterator"
+      )
+        observe(step.sourceDelivery.after, "access");
+    return;
+  }
+
+  if (
+    path.isCallExpression() ||
+    path.isOptionalCallExpression() ||
+    path.isNewExpression() ||
+    path.isTaggedTemplateExpression()
+  ) {
+    const target = invocationStep(path)?.invocation?.callee;
+    if (target)
+      observe(target, path.isTaggedTemplateExpression() ? "access" : "call");
+  }
+}
+
+/** Earlier relative dependencies can observe a later initializer when an
+ * actual reached operation consumes one of their exported values. */
+export function selectedEagerEsmSources(
+  program: NodePath<t.Program>
+): ReadonlySet<string> {
+  const sources = new Set<string>();
+  program.traverse({
+    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement"(
+      path
+    ) {
+      observeSelectedRuntimeConsumption(path, (use, kind) => {
+        const source = selectedEagerEsmSource(
+          kind === "access"
+            ? getModuleRuntimeDemandOrigin(use)
+            : getModuleReference(use),
+          path
+        );
+        if (source !== undefined) sources.add(source);
+      });
+    }
+  });
+  return sources;
+}
+
 /** Authoring imports already evaluated in the sidecar need no client runtime. */
 export function removeUnusedExtractedImports(
   program: NodePath<t.Program>,
@@ -202,14 +266,9 @@ export function removeUnusedExtractedImports(
       kind === "access"
         ? getModuleRuntimeDemandOrigin(use)
         : getModuleReference(use);
-    if (
-      selectedConsumption &&
-      reference?.kind === "import" &&
-      !reference.unsafe &&
-      /^\.{1,2}\//.test(reference.source) &&
-      !isProvablyUnexecuted(site)
-    ) {
-      if (isEagerProgramExecution(site)) selectedEsmUses.add(reference.source);
+    if (selectedConsumption) {
+      const source = selectedEagerEsmSource(reference, site);
+      if (source !== undefined) selectedEsmUses.add(source);
     }
     if (
       reference?.kind === "require" &&
@@ -249,33 +308,20 @@ export function removeUnusedExtractedImports(
     enter(path) {
       if (removed.has(path.node)) path.skip();
     },
-    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression"(
+    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement"(
       path
     ) {
       if (optionalSites && path.isNewExpression()) return;
-      const target = invocationStep(path)?.invocation?.callee;
-      if (target)
-        // A tag can be a callable CommonJS namespace. This demand only
-        // preserves an authored load; extraction need not trust its shape.
-        liveImportedUse(
-          target,
-          path.isTaggedTemplateExpression() ? "access" : "call",
-          path,
-          true
-        );
+      // Calls, tags and iteration may observe initialization through their
+      // selected input even when that input is not evaluated statically.
+      observeSelectedRuntimeConsumption(path, (target, kind) =>
+        liveImportedUse(target, kind, path, true)
+      );
     },
-    "BinaryExpression|ForOfStatement"(path) {
-      // Both output modes can observe the earlier authored load through
-      // selected coercion or iteration at the actual consuming statement.
-      if (path.isBinaryExpression() && path.node.operator !== "+") return;
-      for (const step of planEvaluation(path).steps) {
+    BinaryExpression(path) {
+      if (path.node.operator !== "+") return;
+      for (const step of planEvaluation(path).steps)
         if (step.kind === "coerce") liveImportedUse(step.path, "access", path);
-        else if (
-          step.kind === "observe" &&
-          step.sourceDelivery?.kind === "sync-iterator"
-        )
-          liveImportedUse(step.sourceDelivery.after, "access", path, true);
-      }
     },
     "MemberExpression|OptionalMemberExpression"(path) {
       // Observable child accessors require native CommonJS order. The staged

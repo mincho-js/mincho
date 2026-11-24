@@ -951,6 +951,7 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     nodes.splice(position + 1, 0, ...statements);
   }
 
+  const movedTo = new Map<t.Node, t.Node>();
   for (const node of [...nodes]) {
     if (
       (!t.isVariableDeclaration(node) && !t.isClassDeclaration(node)) ||
@@ -981,8 +982,19 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     // A dependency first needed by a later call still observes the state
     // from its original declaration, before any intervening extraction call
     // or selected sibling that initializes later in source order.
+    const destination = nodes[before]!;
+    const position = node.start ?? end;
+    // Declarations can be discovered in extraction-use order. Among those
+    // moved to this same destination, keep their authored execution order.
+    const following = nodes.findIndex(
+      (candidate, index) =>
+        index < before &&
+        movedTo.get(candidate) === destination &&
+        (candidate.start ?? candidate.end ?? position) > position
+    );
     nodes.splice(current, 1);
-    nodes.splice(before, 0, node);
+    nodes.splice(following < 0 ? before : following, 0, node);
+    movedTo.set(node, destination);
   }
 
   return nodes.map((node) => {

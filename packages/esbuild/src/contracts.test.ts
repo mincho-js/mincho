@@ -152,48 +152,69 @@ it.each([
   20000
 );
 
-it.each(["esm", "cjs"])(
-  "keeps parameter getter order and emits CSS for the rendered class (%s)",
-  async (format) => {
-    const source = `
-      const style = { color: "red" };
-      const trace = [];
-      const input = rule => ({
+const holder = `function holder(rule) {
+  return {get value() { trace.push("get"); rule.color = "blue"; return 7; }};
+}`;
+
+describe.each([
+  [
+    "method",
+    `const input = rule => ({
         get label() { trace.push("get"); rule.color = "blue"; return 1; }
       });
       const reader = { read(first, {label} = first) { trace.push("body:" + label); } };
       reader.read(input({}));
-      reader.read(input(style), {label: 2});
-    `;
-    const native = new Function(source + "; return [trace, style.color]")();
-    expect(native).toEqual([["get", "body:1", "body:2"], "red"]);
+      reader.read(input(style), {label: 2});`,
+    ["get", "body:1", "body:2"]
+  ],
+  [
+    "initialized arrow",
+    `${holder} const use = ({value}) => trace.push(value); use(holder({color: "white"}));`,
+    ["get", 7]
+  ],
+  [
+    "initialized function expression",
+    `${holder} const use = function ({value}) { trace.push(value); }; use(holder({color: "white"}));`,
+    ["get", 7]
+  ]
+] as const)("%s", (_reader, initialize, trace) => {
+  it.each(["esm", "cjs"])(
+    "keeps parameter getter order and emits CSS for the rendered class (%s)",
+    async (format) => {
+      const source = `const style = {color: "red"}, trace = []; ${initialize}`;
+      const native = new Function(source + "; return [trace, style.color]")();
+      expect(native).toEqual([trace, "red"]);
 
-    const root = await fixture({
-      "entry.tsx":
-        source +
-        `
+      const root = await fixture({
+        "entry.tsx":
+          source +
+          `
         function h(tag, props) { return props; }
         function view() { return <div css={style} />; }
         ${format === "esm" ? "export { trace, view };" : "module.exports = { trace, view };"}
       `
-    });
-    const result = await build(
-      buildOptions(root, { format: "cjs", jsxFactory: "h" })
-    );
-    const module = {
-      exports: {} as { trace: string[]; view(): { className: string } }
-    };
-    new Function("module", "exports", outputText(result, ".js"))(
-      module,
-      module.exports
-    );
-    const className = module.exports.view().className;
-    expect(module.exports.trace).toEqual(native[0]);
-    expect(className).toEqual(expect.any(String));
-    const css = outputText(result, ".css");
-    expect(/\.([\w-]+)\s*\{\s*color:\s*red;/.exec(css)?.[1]).toBe(className);
-  }
-);
+      });
+      const result = await build(
+        buildOptions(root, { format: "cjs", jsxFactory: "h" })
+      );
+      const module = {
+        exports: {} as {
+          trace: (string | number)[];
+          view(): { className: string };
+        }
+      };
+      new Function("module", "exports", outputText(result, ".js"))(
+        module,
+        module.exports
+      );
+      const className = module.exports.view().className;
+      expect(module.exports.trace).toEqual(native[0]);
+      expect(className).toEqual(expect.any(String));
+      const css = outputText(result, ".css");
+      expect(/\.([\w-]+)\s*\{\s*color:\s*red;/.exec(css)?.[1]).toBe(className);
+    }
+  );
+});
 
 it("preserves dynamic CSS and imported mutations across build profiles", async () => {
   const root = await fixture({

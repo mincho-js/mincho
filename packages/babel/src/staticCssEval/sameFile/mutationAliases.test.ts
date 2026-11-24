@@ -517,6 +517,78 @@ function cssTransform(styles: string, kind: string, typed = false) {
 }
 
 describe("css prop alias mutation diagnostics", () => {
+  describe("binding delivery at a named invocation", () => {
+    const setup = `const style = {color: "red"}, trace = [];
+      function holder(rule) {
+        return {get value() { trace.push("get"); rule.color = "blue"; return 7; }};
+      }`;
+    const arrow = "({value}) => trace.push(value)";
+
+    it.each([
+      ["arrow", arrow],
+      ["function expression", "function ({value}) { trace.push(value); }"],
+      [
+        "arrow with a bound default",
+        "(input, {value} = input) => trace.push(value)"
+      ]
+    ])("delivers the caller's value to an initialized %s", (_name, reader) => {
+      for (const [argument, color] of [
+        ["style", "blue"],
+        ['{color: "white"}', "red"]
+      ]) {
+        const source = `${setup} const use = ${reader}; use(holder(${argument}));`;
+        expect(runInNewContext(`${source} [trace, style.color]`)).toEqual([
+          ["get", 7],
+          color
+        ]);
+        for (const optimize of [undefined, { pureFunctions: false }]) {
+          const { run, options } = cssTransform(source, "same-file");
+          options.optimize = optimize;
+          if (color === "blue") {
+            expect(run).toThrow(/same-file binding "style" is mutated/);
+            expect(options.result[1]).toBe("");
+          } else {
+            expect(run()?.code).toContain("className");
+            expect(options.result[1]).toMatch(/color:\s*"red"/);
+          }
+        }
+      }
+    });
+
+    it.each([
+      ["uncalled", `const use = ${arrow}; const input = holder(style);`, []],
+      [
+        "plain input",
+        `const use = ${arrow}; const input = {value: 7}; use(input);`,
+        [7]
+      ],
+      [
+        "shadowed",
+        `const use = ${arrow}; { const use = () => trace.push(0); use(holder(style)); }`,
+        [0]
+      ],
+      [
+        "reassigned",
+        `let use = ${arrow}; use = () => trace.push(0); use(holder(style));`,
+        [0]
+      ],
+      [
+        "before initialization",
+        `try { use(holder(style)); } catch (e) { trace.push(e.name); } const use = ${arrow};`,
+        ["ReferenceError"]
+      ]
+    ] as const)("preserves the red class for %s", (_name, operation, trace) => {
+      const source = `${setup} ${operation}`;
+      expect(runInNewContext(`${source} [trace, style.color]`)).toEqual([
+        trace,
+        "red"
+      ]);
+      const { run, options } = cssTransform(source, "same-file");
+      expect(run()?.code).toContain("className");
+      expect(options.result[1]).toMatch(/color:\s*"red"/);
+    });
+  });
+
   it.each([
     "function wrap(x){return ()=>x} const get=wrap(style); get().color='blue';",
     "function wrap(x){return {value:x}} const box=wrap(style); box.value.color='blue';",

@@ -2536,7 +2536,11 @@ describe("babelTransformSource", () => {
     "deferred",
     "static",
     "method",
-    "instance"
+    "instance",
+    "generated",
+    "generated-idle",
+    "generated-dead",
+    "generated-deferred"
   ] as const)(
     "keeps initialization before a selected earlier ESM loader (%s)",
     async (mode) => {
@@ -2556,12 +2560,40 @@ describe("babelTransformSource", () => {
           static:
             "export let pending; class View { static { pending = observe(); } }",
           method: "class View { method() { return observe(); } }",
-          instance: "class View { value = observe(); }"
+          instance: "class View { value = observe(); }",
+          generated: "",
+          "generated-idle": "",
+          "generated-dead": "",
+          "generated-deferred": ""
         }[mode];
+      const generatedTail =
+        mode === "generated"
+          ? "export const pending=observe();"
+          : mode === "generated-dead"
+            ? "if (false) { observe(); }"
+            : mode === "generated-deferred"
+              ? "export function later(){ return observe(); }"
+              : "";
+      const usesGenerator = mode.startsWith("generated");
+      const generator = vi.fn(
+        (
+          ast: t.File,
+          options: unknown,
+          input: string,
+          generate: (
+            ast: t.File,
+            options: unknown,
+            input: string
+          ) => { code: string }
+        ) => {
+          const output = generate(ast, options, input);
+          return { ...output, code: output.code + "\n" + generatedTail };
+        }
+      );
       const filename = join(root, "entry.mjs");
       await Promise.all([
         writeFile(filename, source),
-        writeFile(join(root, "native.mjs"), source),
+        writeFile(join(root, "native.mjs"), source + "\n" + generatedTail),
         writeFile(
           join(root, "package.json"),
           JSON.stringify({
@@ -2586,9 +2618,15 @@ describe("babelTransformSource", () => {
         babel: {
           configFile: false,
           babelrc: false,
-          optimize: { runtimeCodegen: false }
+          optimize: { runtimeCodegen: false },
+          ...(usesGenerator
+            ? {
+                plugins: [() => ({ generatorOverride: generator, visitor: {} })]
+              }
+            : {})
         }
       });
+      expect(generator).toHaveBeenCalledTimes(usesGenerator ? 1 : 0);
       expect(result.result[1]).toContain('color: "red"');
       const emitted = [
         ...result.result[1].matchAll(/export\s+var\s+([\w$]+)/g)
@@ -2623,7 +2661,8 @@ describe("babelTransformSource", () => {
         mode === "direct" ||
         mode === "early" ||
         mode === "block" ||
-        mode === "static"
+        mode === "static" ||
+        mode === "generated"
       ) {
         expect(actual).toEqual(run("native.mjs"));
         expect(actual).toEqual({
@@ -2631,7 +2670,10 @@ describe("babelTransformSource", () => {
           cls: "class-red",
           ready: true
         });
-      } else expect(actual).toEqual({ trace: ["load"], cls: "class-red" });
+      } else {
+        expect(actual).toEqual({ trace: ["load"], cls: "class-red" });
+        expect(result.code).not.toContain('from "@mincho-js/css"');
+      }
     }
   );
 
@@ -2679,6 +2721,101 @@ describe("babelTransformSource", () => {
       );
       expect(actual).toEqual(using ? ["dispose"] : []);
       expect(actual).toEqual(baseline);
+    }
+  );
+
+  it.each([false, true])(
+    "does not prune a staged CommonJS resource introduced by a post hook (%s)",
+    async (using) => {
+      const source =
+        'const palette = require("@mincho-js/css"); exports.cls = palette.css({color:"red"});';
+      const target = "/virtual/css.cjs";
+      const post = vi.fn((file: { ast: t.File }) => {
+        if (!using) return;
+        const declaration = file.ast.program.body.find(
+          (node) =>
+            t.isVariableDeclaration(node) &&
+            node.declarations.some(({ id }) =>
+              t.isIdentifier(id, { name: "palette" })
+            )
+        );
+        if (!t.isVariableDeclaration(declaration))
+          throw new Error("Expected the staged declaration");
+        declaration.kind = "using";
+      });
+      const generator = vi.fn(
+        (
+          ast: t.File,
+          options: unknown,
+          input: string,
+          generate: (
+            ast: t.File,
+            options: unknown,
+            input: string
+          ) => { code: string }
+        ) => generate(ast, options, input)
+      );
+      const result = await babelTransformSource({
+        root: "/virtual",
+        filename: "/virtual/staged-lifetime.cjs",
+        source,
+        commonJsToEsm: true,
+        babel: {
+          configFile: false,
+          babelrc: false,
+          parserOpts: { plugins: ["explicitResourceManagement"] },
+          optimize: { runtimeCodegen: false },
+          plugins: [
+            () => ({ post, generatorOverride: generator, visitor: {} })
+          ],
+          staticCssEvalSourceProvider: {
+            resolve(_owner, specifier) {
+              return specifier === "@mincho-js/css"
+                ? { id: target, resolvedFile: target }
+                : null;
+            },
+            load() {
+              return {
+                source:
+                  'module.exports={css:rule=>"class-"+rule.color,[Symbol.dispose](){trace.push("dispose")}};'
+              };
+            }
+          }
+        }
+      });
+      expect(post).toHaveBeenCalledOnce();
+      expect(generator).toHaveBeenCalledOnce();
+      expect(result.commonJsTransformed).toBe(true);
+      expect(result.code.includes("using palette")).toBe(using);
+      expect(result.code.includes(target)).toBe(using);
+      const trace: string[] = [];
+      const provider = {
+        css: (rule: { color: string }) => "class-" + rule.color,
+        [Symbol.dispose]() {
+          trace.push("dispose");
+        }
+      };
+      const execute = (code: string, sidecar?: unknown) => {
+        const module = { exports: {} };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          transformJsx(code, { format: "cjs", target: "es2022" }).code
+        )(module, module.exports, (id: string) =>
+          id === result.result[0] ? sidecar : provider
+        );
+        return module.exports;
+      };
+      const native = execute(
+        using ? source.replace(/^const /, "using ") : source
+      );
+      const nativeTrace = trace.splice(0);
+      const sidecar = execute(result.result[1]);
+      expect(execute(result.code, sidecar)).toMatchObject(native);
+      expect(native).toEqual({ cls: "class-red" });
+      expect(nativeTrace).toEqual(using ? ["dispose"] : []);
+      expect(trace).toEqual(nativeTrace);
     }
   );
 
@@ -2849,33 +2986,41 @@ describe("babelTransformSource", () => {
 });
 
 describe("configured local extraction exports", () => {
-  it.each([false, true])(
-    "uses the final local export, retarget=%s",
-    async (retarget) => {
+  it.each([
+    { retarget: false, syntax: "flow-jsx" },
+    { retarget: true, syntax: "flow-jsx" },
+    { retarget: false, syntax: "plain-js" },
+    { retarget: true, syntax: "plain-js" }
+  ] as const)(
+    "uses the final local export ($syntax, retarget=$retarget)",
+    async ({ retarget, syntax }) => {
       const pre = vi.fn();
+      const jsx = syntax === "flow-jsx";
+      const relative = jsx ? "./factory.jsx" : "./factory.js";
+      const filename = "/virtual/" + relative.slice(2);
       const result = await babelTransformSource({
-        filename: "/virtual/factory.jsx",
+        filename,
         root: "/virtual",
         source: `
         import { style } from "@vanilla-extract/css";
-        type Palette = {| color: string |};
+        ${jsx ? "type Palette = {| color: string |};" : ""}
         const first = rule => /* mincho-js-ignore */ style(rule);
         const second = rule => /* mincho-js-ignore */ style(rule);
         export { first as registered };
         export const oldValue = first({color:"red"});
         export const newValue = second({color:"blue"});
-        export const App = () => <div css={{color:"green"}} />;
+        ${jsx ? 'export const App = () => <div css={{color:"green"}} />;' : ""}
       `,
         babel: {
           configFile: false,
           babelrc: false,
-          jsxCssProp: true,
+          jsxCssProp: jsx,
           presets: [
             () => ({
               plugins: [
                 (): PluginObj => ({
                   manipulateOptions(_options, parser) {
-                    parser.plugins.push("flow");
+                    if (jsx) parser.plugins.push("flow");
                   },
                   pre(file) {
                     pre();
@@ -2903,12 +3048,10 @@ describe("configured local extraction exports", () => {
               ]
             })
           ],
-          extractCalls: { "./factory.jsx": ["registered"] },
+          extractCalls: { [relative]: ["registered"] },
           staticCssEvalSourceProvider: {
             resolve: (_importer, specifier) =>
-              specifier === "./factory.jsx"
-                ? { id: "/virtual/factory.jsx" }
-                : null,
+              specifier === relative ? { id: filename } : null,
             load: () => null
           }
         }
@@ -2919,7 +3062,7 @@ describe("configured local extraction exports", () => {
       const runtime = retarget ? "red" : "blue";
       expect(sidecar).toContain('color: "' + extracted + '"');
       expect(sidecar).not.toContain('color: "' + runtime + '"');
-      expect(sidecar).toContain('color: "green"');
+      if (jsx) expect(sidecar).toContain('color: "green"');
       expect(result.code).toContain('color: "' + runtime + '"');
       expect(result.code).not.toContain('color: "' + extracted + '"');
     }

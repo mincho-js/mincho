@@ -34,6 +34,7 @@ import {
   internalHasConfiguredGeneratorOverride,
   internalIsWriteFreeImportAlias,
   internalMatchingDynamicRuntimeRequests,
+  internalSelectedEagerEsmSources,
   internalParseModuleProgram,
   internalNormalizeTypeScriptCommonJs,
   minchoBabelPlugin,
@@ -387,6 +388,14 @@ async function reconcileEmittedEsmImports(
       const imports = program
         .get("body")
         .filter((path) => path.isImportDeclaration());
+      // Matching request lists do not prove matching evaluation: a generator
+      // may eagerly call an already imported observer.
+      const selectedEsmSources = internalSelectedEagerEsmSources(program);
+      const firstSelectedDependency = imports.findIndex(
+        ({ node }) =>
+          selectedEsmSources.has(node.source.value) &&
+          requestKey(node) !== undefined
+      );
       for (const site of cleanup.sites) {
         const request = requestKey(site);
         if (request && dynamicRequests.has(request)) continue;
@@ -394,7 +403,13 @@ async function reconcileEmittedEsmImports(
           t.isNodesEquivalent(path.node, site)
         );
         if (matches.length !== 1) continue;
-        const { node } = matches[0]!;
+        const match = matches[0]!;
+        if (
+          firstSelectedDependency !== -1 &&
+          firstSelectedDependency < imports.indexOf(match)
+        )
+          continue;
+        const { node } = match;
         const { start, end } = node;
         if (
           start == null ||
@@ -1239,10 +1254,7 @@ export async function transformSourceUncached(
     // Imported static data may need preset syntax even when the owner parses
     // without it. Prepare the configured AST once and reuse its parser options
     // across extraction and value analysis before running transform visitors.
-    if (
-      prepassSourceProvider &&
-      (jsxCssProp || (extractCalls !== undefined && consumerRuntimeSource))
-    )
+    if (prepassSourceProvider && (jsxCssProp || extractCalls !== undefined))
       await parseConfiguredProgram();
 
     if (
