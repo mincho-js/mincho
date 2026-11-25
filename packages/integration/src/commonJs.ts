@@ -12,6 +12,8 @@ import {
   internalInspectCommonJs,
   internalGetStaticCssEvalLiteralRequireImportPath,
   internalGetModuleReference,
+  internalSelectedRuntimeDependencies,
+  type InternalPreparedExtractCalls,
   internalCommonJsToEsmPlugin,
   internalResolveExtractCallsFile,
   type MinchoBabelFileMetadata
@@ -279,6 +281,7 @@ function reconcileEmittedCommonJsSites(
       declaration,
       ...(t.isObjectProperty(property) ? { property } : {}),
       requests: requests.filter((call): call is t.CallExpression => !!call),
+      earlier: site.earlier.flatMap((node) => emittedRequests.get(node) ?? []),
       later: site.later.flatMap((entry) => {
         const node = emittedRequests.get(entry.node);
         return node ? [{ ...entry, node }] : [];
@@ -302,6 +305,7 @@ export async function transformCommonJsToEsm(options: {
   collectRuntimeCandidates?: boolean;
   stagedSites?: {
     ast: t.File;
+    extractCalls?: InternalPreparedExtractCalls;
     originalSource: string;
     originalMap?: TransformOptions["inputSourceMap"];
     sites: NonNullable<MinchoBabelFileMetadata["minchoOptionalCommonJsSites"]>;
@@ -337,12 +341,11 @@ export async function transformCommonJsToEsm(options: {
       );
       if (sites.length)
         staged = {
+          ...original,
           ast: emitted,
           sites,
           originalSource: options.source,
-          originalMap: options.inputSourceMap,
-          runtimeSource: original.runtimeSource,
-          reconcileGeneratedCode: true
+          originalMap: options.inputSourceMap
         };
     }
   }
@@ -552,9 +555,34 @@ export async function transformCommonJsToEsm(options: {
       live.add(node);
     });
     const kept = new Set<t.VariableDeclarator>();
-    // Only positively proved, eager host requests can retain the authored
-    // site. Check live direct children in source order; a nonmatching first
-    // child does not rule out a later request for the same runtime module.
+    if (unchanged.some((site) => site.earlier.length && !site.property)) {
+      const ignored = new Set(
+        unchanged.map((site) => site.property ?? site.declaration)
+      );
+      const requests = new Set(
+        unchanged.flatMap((site) => [...site.earlier, ...site.requests])
+      );
+      const extractCalls = staged.extractCalls;
+      traverse(staged.ast, {
+        Program(program) {
+          const selected = internalSelectedRuntimeDependencies(program, {
+            ignored,
+            requests,
+            extractCalls,
+            normalized: true
+          });
+          for (const site of unchanged)
+            if (
+              !site.property &&
+              selected.observesAfter(site.requests, site.earlier)
+            )
+              kept.add(site.declaration);
+          program.stop();
+        }
+      });
+    }
+    // A later eager child load can independently require the same initializer.
+    // Check each live child against the existing runtime graph.
     const runtimeSource = staged.runtimeSource;
     if (runtimeSource) {
       const eager = new Set(owner.description.topLevelRequires);

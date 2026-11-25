@@ -249,7 +249,8 @@ export {
 export {
   hasConfiguredGeneratorOverride as internalHasConfiguredGeneratorOverride,
   matchingDynamicRuntimeRequests as internalMatchingDynamicRuntimeRequests,
-  selectedEagerEsmSources as internalSelectedEagerEsmSources
+  selectedEagerEsmSources as internalSelectedEagerEsmSources,
+  selectedRuntimeDependencies as internalSelectedRuntimeDependencies
 } from "./optimizations/runtimeCodegen.js";
 export { normalizeTypeScriptCommonJs as internalNormalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 
@@ -263,7 +264,10 @@ export {
 } from "./moduleGraph.js";
 
 export { SourceAstCache as InternalSourceAstCache } from "./staticCssEval/moduleParser.js";
-export { getStaticCssEvalLiteralRequireImportPath as internalGetStaticCssEvalLiteralRequireImportPath } from "./staticCssEval/cjsBindings.js";
+export {
+  getStaticCssEvalLiteralRequireImportPath as internalGetStaticCssEvalLiteralRequireImportPath,
+  collectStaticCssEvalCjsRequireBindings as internalCollectStaticCssEvalCjsRequireBindings
+} from "./staticCssEval/cjsBindings.js";
 export { analyzeSource as internalAnalyzeSource } from "./sourceAnalysis.js";
 export {
   semanticExports as internalSemanticExports,

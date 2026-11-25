@@ -961,17 +961,21 @@ export function isProvenPrimitiveImport(binding: Binding): boolean {
 
 /** Descriptor evidence only; callers must separately check argument mutations. */
 export function isProvenModuleDataRead(path: NodePath<t.Node>): boolean {
-  const reference = resolveModuleReference(
-    path,
-    new Set(),
-    undefined,
-    undefined,
-    false
+  const reference = getModuleRuntimeDemandOrigin(path);
+  return (
+    !!reference &&
+    isProvenModuleDataReference(
+      reference,
+      (path.scope.getProgramParent() as ProgramScope).minchoData?.extractCalls
+    )
   );
-  if (!reference || reference.unsafe || reference.members.includes(null))
-    return false;
-  const config = (path.scope.getProgramParent() as ProgramScope).minchoData
-    ?.extractCalls;
+}
+
+export function isProvenModuleDataReference(
+  reference: ModuleReference,
+  config: PreparedExtractCalls | undefined
+): boolean {
+  if (reference.unsafe || reference.members.includes(null)) return false;
   const id = config?.resolvedSources?.[reference.kind][reference.source];
   const metadata = id ? config?.exportOrigins?.[id] : undefined;
   if (!metadata) return false;

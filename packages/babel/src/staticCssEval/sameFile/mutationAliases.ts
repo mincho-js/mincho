@@ -926,11 +926,11 @@ class ObjectReferences {
       !fn.node.params.some(bindingPatternReadsSource)
     )
       return;
-    // Declarations are hoisted. For an ordinary call through a variable, the
+    // Declarations are hoisted. For an invocation through a variable, the
     // initializer must be the resolved callable and dominate this callee read.
     if (
       !fn.isFunctionDeclaration() &&
-      (call.isNewExpression() ||
+      ((call.isNewExpression() && !fn.isFunctionExpression()) ||
         this.evaluation?.initializedConst(callee)?.node !== fn.node)
     )
       return;
@@ -1982,36 +1982,62 @@ class ObjectReferences {
     assignment: NodePath<t.AssignmentExpression>,
     member: NodePath<t.MemberExpression>
   ): InvocationArguments | null {
-    // For fixed array slots, reuse the caller argument/default binder on
-    // the same value selected by the assignment pattern. Other patterns lack
-    // a definedness proof here and stay conservative at the live setter.
-    const slots: number[] = [];
+    // Follow the selected destination's already ordered argument delivery.
+    // Only exact own object data and ordinary array slots yield definedness.
+    const slots: (number | string)[] = [];
     let target: NodePath<t.Node> = member;
     const pattern = assignment.get("left");
     while (target.node !== pattern.node) {
       this.visit();
+      const parent = target.parentPath;
+      if (parent?.isArrayPattern() && typeof target.key === "number") {
+        slots.push(target.key);
+        target = parent;
+        continue;
+      }
       if (
-        !target.parentPath?.isArrayPattern() ||
-        typeof target.key !== "number"
-      )
-        return null;
-      slots.push(target.key);
-      target = target.parentPath;
+        parent?.isObjectProperty() &&
+        target.key === "value" &&
+        parent.parentPath?.isObjectPattern()
+      ) {
+        const name = propertyName(parent.node);
+        if (name === null) return null;
+        slots.push(name);
+        target = parent.parentPath;
+        continue;
+      }
+      return null;
     }
     let value: NodePath<t.Node | null | undefined> = assignment.get("right");
-    for (const index of slots.reverse()) {
+    if (
+      slots.some((slot) => typeof slot === "number") &&
+      !this.hasNativeDelivery(assignment)
+    )
+      return null;
+    for (const slot of slots.reverse()) {
       this.visit();
-      if (!value.isArrayExpression()) return null;
-      const elements = value.get("elements");
-      if (elements.slice(0, index + 1).some((item) => item.isSpreadElement()))
-        return null;
-      const element = elements[index];
-      if (!element?.node) return null;
-      value = element;
+      if (typeof slot === "number") {
+        if (!value.isArrayExpression()) return null;
+        const elements = value.get("elements");
+        if (elements.slice(0, slot + 1).some((item) => item.isSpreadElement()))
+          return null;
+        const element = elements[slot];
+        if (!element?.node) return null;
+        value = element;
+      } else {
+        if (!value.isObjectExpression()) return null;
+        const selected = selectObjectLiteralMember(value.node, slot);
+        if (selected.kind !== "property") return null;
+        const property = child(value, selected.path);
+        if (
+          !property.isObjectProperty() ||
+          propertyName(property.node) === "__proto__"
+        )
+          return null;
+        value = property.get("value");
+      }
     }
-    return this.hasNativeDelivery(assignment)
-      ? this.observeArguments([value as NodePath<t.Node>])
-      : null;
+    return this.observeArguments([value as NodePath<t.Node>]);
   }
 
   private hasNativeDelivery(site: NodePath<t.Node>): boolean {
@@ -3095,7 +3121,7 @@ function analyzeAliasedMutationUnchecked(
             !directAssignment &&
             path.isMemberExpression() &&
             assignmentSite?.node.operator === "=" &&
-            assignmentSite.get("left").isArrayPattern()
+            bindingPatternReadsSource(assignmentSite.node.left)
               ? assignmentSite
               : undefined;
           references.inspectReturnedMember(
