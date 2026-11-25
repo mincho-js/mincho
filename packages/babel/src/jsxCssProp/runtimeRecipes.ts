@@ -8,7 +8,10 @@ import {
   unwrapExtractionExpression as unwrapCxArgument
 } from "../transforms/extractionPublication.js";
 import type { ProgramScope } from "../types.js";
-import { isProvablyUnexecuted } from "../extractionCalls/evaluation.js";
+import {
+  initializationDominatesRead,
+  isProvablyUnexecuted
+} from "../extractionCalls/evaluation.js";
 import { arrayIncludesResultProof } from "../extractionCalls/arrayMapResult.js";
 import { types as t, type NodePath } from "@babel/core";
 import { addNamespace } from "@babel/helper-module-imports";
@@ -322,12 +325,10 @@ function visitClassValue(
 
     if (!init.isExpression()) return false;
     const originalConsumer = consumer.node;
-    const readBeforeDeclaration =
+    const retainedLexicalRead =
       prepare &&
       binding.kind === "const" &&
-      path.node.start != null &&
-      binding.path.node.start != null &&
-      path.node.start < binding.path.node.start &&
+      !initializationDominatesRead(binding.path, path) &&
       consumer.scope.getBinding(path.node.name) === binding
         ? t.cloneNode(path.node)
         : undefined;
@@ -341,15 +342,16 @@ function visitClassValue(
       allowStyleBranches
     );
     if (
-      readBeforeDeclaration &&
+      retainedLexicalRead &&
       lowered &&
       consumer.isExpression() &&
       consumer.node !== originalConsumer
     ) {
-      // The sidecar may already have a class. The authored lexical read
-      // still happens at this point, even in the initializer's own function.
+      // The sidecar may already have a class. Keep the exact GetValue at
+      // its authored use when the binding's initializer does not dominate
+      // execution there, including a textually later hoisted callable body.
       consumer.replaceWith(
-        t.sequenceExpression([readBeforeDeclaration, consumer.node])
+        t.sequenceExpression([retainedLexicalRead, consumer.node])
       );
       preparedClassValues.add(consumer.node);
     }

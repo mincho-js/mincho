@@ -14,6 +14,7 @@ import {
   collectEsbuildModuleReplacementOperations
 } from "../staticCssEval/cjsEsbuildHelpers.js";
 import {
+  commonJsDataPublications,
   commonJsExports,
   findNodePath,
   normalizeTypeScriptCommonJs
@@ -30,6 +31,8 @@ export interface CommonJsDescription {
   esmStars: string[];
   reexports: { name: string; source: string; imported: string }[];
   localGetters: { name: string; local: string }[];
+  /** Final known ordinary data slots of this exact CommonJS exports object. */
+  dataExports: string[];
   diagnostics: string[];
 }
 
@@ -196,6 +199,10 @@ export function inspectCommonJs(
 
   const reexports: CommonJsDescription["reexports"] = [];
   const localGetters: CommonJsDescription["localGetters"] = [];
+  const dataExports: string[] = [];
+  const data = shape.exports.size
+    ? commonJsDataPublications(program)
+    : new Set<t.Node>();
 
   for (const [name, entry] of shape.exports) {
     if (entry.kind === "unsupported") {
@@ -222,6 +229,7 @@ export function inspectCommonJs(
         imported: entry.importedName
       });
     } else if (entry.kind === "expression") {
+      if (name !== null && data.has(entry.expression)) dataExports.push(name);
       const path = findNodePath(program, entry.expression);
       const reference = path && getModuleReference(path);
       const getter = path?.findParent((parent) => parent.isFunction());
@@ -269,6 +277,7 @@ export function inspectCommonJs(
     esmStars,
     reexports,
     localGetters,
+    dataExports,
     diagnostics
   };
 }

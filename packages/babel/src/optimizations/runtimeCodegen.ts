@@ -126,6 +126,47 @@ function observeSelectedRuntimeConsumption(
     observe(reference, tag ? "access" : "call");
 }
 
+/** Only an observed, surviving callback can demand startup after the owner
+ * returns. Merely defining a local read is not a runtime consumer. */
+function survivesDeferredCommonJsRead(path: NodePath): boolean {
+  if (isProvablyUnexecuted(path)) return false;
+  const owner = path.getFunctionParent();
+  if (!owner?.isFunction()) return false;
+  const isPublished = (value: NodePath): boolean => {
+    const assignment = value.parentPath;
+    if (
+      !assignment?.isAssignmentExpression({ operator: "=" }) ||
+      value.key !== "right" ||
+      !isEagerProgramExecution(assignment)
+    )
+      return false;
+    const target = getCjsAssignmentTarget(
+      assignment.node.left,
+      assignment.scope
+    );
+    return target.kind === "property" || target.kind === "module-replacement";
+  };
+  if (isPublished(owner)) return true;
+
+  const declaration = owner.parentPath;
+  const name = owner.isFunctionDeclaration()
+    ? owner.node.id?.name
+    : declaration?.isVariableDeclarator() &&
+        t.isIdentifier(declaration.node.id) &&
+        owner.key === "init"
+      ? declaration.node.id.name
+      : undefined;
+  if (!name) return false;
+  const binding = declaration?.scope.getBinding(name);
+  if (
+    !binding?.constant ||
+    (binding.path.node !== owner.node &&
+      binding.path.node !== declaration?.node)
+  )
+    return false;
+  return binding.referencePaths.some((reference) => isPublished(reference));
+}
+
 /** The require, initializer and selected operation must occur in that order.
  * ESM requests instead finish before evaluation of the module body. */
 export function selectedRuntimeDependencies(
@@ -152,6 +193,7 @@ export function selectedRuntimeDependencies(
   const esmSources = new Set<string>();
   const loads = new Map<t.CallExpression, { source: string; order: number }>();
   const lastUse = new Map<string, number>();
+  const deferredReads = new Map<string, Map<string, ModuleReference>>();
   let order = 0;
   const visit = (path: NodePath) => {
     order++;
@@ -178,6 +220,15 @@ export function selectedRuntimeDependencies(
         if (kind !== "read")
           onCommonJsInvocation?.(reference, kind, path, ordered);
         if (ordered) lastUse.set(reference.source, order);
+        else if (
+          kind === "read" &&
+          relativeRequest.test(reference.source) &&
+          survivesDeferredCommonJsRead(path)
+        ) {
+          const members = deferredReads.get(reference.source) ?? new Map();
+          members.set(JSON.stringify(reference.members), reference);
+          deferredReads.set(reference.source, members);
+        }
       } else if (ordered) esmSources.add(reference.source);
     });
   };
@@ -187,9 +238,11 @@ export function selectedRuntimeDependencies(
   });
   return {
     esmSources,
+    deferredReads,
     observesAfter(
       requests: readonly t.CallExpression[],
-      earlier: readonly t.CallExpression[]
+      earlier: readonly t.CallExpression[],
+      isProvenDeferredData?: (reference: ModuleReference) => boolean
     ) {
       return requests.some((request) => {
         const init = loads.get(request);
@@ -200,7 +253,10 @@ export function selectedRuntimeDependencies(
             return (
               child &&
               child.order < init.order &&
-              init.order < (lastUse.get(child.source) ?? -1)
+              (init.order < (lastUse.get(child.source) ?? -1) ||
+                Array.from(
+                  deferredReads.get(child.source)?.values() ?? []
+                ).some((reference) => !isProvenDeferredData?.(reference)))
             );
           })
         );

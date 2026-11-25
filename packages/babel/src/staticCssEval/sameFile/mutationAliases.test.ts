@@ -13,6 +13,7 @@ import { hasStaticCssEvalBindingMutation } from "./mutation.js";
 import { planEvaluation } from "../../extractionCalls/evaluation.js";
 import {
   minchoBabelPlugin,
+  minchoStyledComponentPlugin,
   internalCreateImportedStaticCssEvalProvider
 } from "../../index.js";
 import type { PluginOptions } from "../../types.js";
@@ -473,12 +474,17 @@ describe("mutable object reference analysis", () => {
   });
 });
 
-function cssTransform(styles: string, kind: string, typed = false) {
+function cssTransform(
+  styles: string,
+  kind: string,
+  typed = false,
+  tag = "div"
+) {
   const ownerId = "/project/src/App.tsx";
   const stylesId = "/project/src/styles.ts";
   const source =
     kind === "same-file"
-      ? `${styles} export const App = () => <div css={style} />;`
+      ? `${styles} export const App = () => <${tag} css={style} />;`
       : `import { style } from './styles'; export const App = () => <div css={style} />;`;
 
   const options: PluginOptions = {
@@ -511,12 +517,211 @@ function cssTransform(styles: string, kind: string, typed = false) {
         configFile: false,
         babelrc: false,
         parserOpts: { plugins: typed ? ["jsx", "typescript"] : ["jsx"] },
-        plugins: [[minchoBabelPlugin(), options]]
+        plugins: [
+          [minchoBabelPlugin(), options],
+          ...(tag === "div" ? [] : [minchoStyledComponentPlugin()])
+        ]
       })
   };
 }
 
 describe("css prop alias mutation diagnostics", () => {
+  describe("ordinary selected value delivery", () => {
+    const install = "key.valueOf = make(style);";
+    const key = (result: string, writes = install) => `
+      const make = rule => function () {
+        trace.push(this.label); rule.color = "blue"; return "slot";
+      };
+      const key = {label: "valueOf", toString() { return ${result}; }};
+      ${writes}
+      const value = ({slot: 1})[key];`;
+    const setter = (field: string, input: string, assignment = "=") => `
+      const prepare = rule => ({
+        get chosen() { trace.push("get"); rule.color = "blue"; return 7; }, data: 2
+      });
+      const holder = {set paint({${field}: n}) {trace.push(n);}};
+      holder.paint ${assignment} prepare(${input});`;
+    const loop = (items: string, call = "holder.run();", before = "") => `
+      const make = rule => function () {trace.push(this.label); rule.color = "blue";};
+      const read = rule => () => trace.push(rule.color);
+      const holder = {label: "run", run() {}};
+      ${before}
+      for (holder.run of [${items}]) {}
+      ${call}`;
+
+    const writtenTail = (name: string) =>
+      loop(
+        "read(style), ...last",
+        undefined,
+        `const last = []; last[${name}] = make(style);`
+      );
+    it.each([
+      ["written fallback", key("{}"), ["valueOf"], "blue"],
+      ["primitive string hook", key('"slot"'), [], "red"],
+      [
+        "replaced string hook",
+        key("{}", install + 'key.toString = () => "slot";'),
+        [],
+        "red"
+      ],
+      [
+        "replaced fallback",
+        key("{}", install + 'key.valueOf = () => "slot";'),
+        [],
+        "red"
+      ],
+      [
+        "primitive after an effect",
+        key('(trace.push("string"), "slot")'),
+        ["string"],
+        "red"
+      ],
+      [
+        "getter then fallback",
+        `const make = rule => function() {trace.push(this.label); rule.color = "blue"; return 1;};
+        const key = {label:"fallback", get toString() {trace.push("get"); return () => (trace.push("string"), {});}};
+        key.valueOf = make(style); ({[key]:0});`,
+        ["get", "string", "fallback"],
+        "blue"
+      ],
+      [
+        "fallback installed during conversion",
+        `const make = rule => () => {trace.push("fallback"); rule.color = "blue"; return "slot";};
+        const key = {toString() {trace.push("string"); this.valueOf = make(style); return {};}};
+        ({[key]: 1});`,
+        ["string", "fallback"],
+        "blue"
+      ],
+      [
+        "getter returns a primitive-producing hook",
+        `const make = rule => () => {rule.color = "blue"; return 1;};
+        const key = {get toString() {trace.push("get"); return () => (trace.push("string"), "slot");}};
+        key.valueOf = make(style); ({[key]:0});`,
+        ["get", "string"],
+        "red"
+      ],
+      [
+        "unrelated fallback",
+        key("{}", "key.valueOf = make({});"),
+        ["valueOf"],
+        "red"
+      ],
+      ["setter binds getter", setter("chosen", "style"), ["get", 7], "blue"],
+      ["setter binds data", setter("data", "style"), [2], "red"],
+      [
+        "setter binds unrelated getter",
+        setter("chosen", "{}"),
+        ["get", 7],
+        "red"
+      ],
+      [
+        "shadowed setter",
+        `const make = rule => ({get chosen() {rule.color = "blue"; return 1;}});
+        const holder = {set paint({chosen}) {trace.push(chosen);}, ...{paint: 0}};
+        holder.paint = make(style);`,
+        [],
+        "red"
+      ],
+      ["skipped setter", setter("chosen", "style", "&&="), [], "red"],
+      ["empty spread", loop("make(style), ...[]"), ["run"], "blue"],
+      ["uncalled prefix", loop("make(style), ...[]", ""), [], "red"],
+      [
+        "unreached call",
+        loop("make(style), ...tail", "const later = () => holder.run();"),
+        [],
+        "red"
+      ],
+      ["unrelated prefix", loop("make({}), ...[]"), ["run"], "red"],
+      ["read-only prefix", loop("read(style), ...[]"), ["red"], "red"],
+      [
+        "later definite value",
+        loop("make(style), ...[read(style)]"),
+        ["red"],
+        "red"
+      ],
+      ["possibly empty tail", loop("make(style), ...tail"), ["run"], "blue"],
+      [
+        "unknown tail supplies a callback",
+        loop("read(style), ...last", undefined, "const last = [make(style)];"),
+        ["run"],
+        "blue"
+      ],
+      [
+        "tail delivers a prior element write",
+        writtenTail("0"),
+        ["run"],
+        "blue"
+      ],
+      [
+        "a non-index tail property is dormant",
+        writtenTail('"extra"'),
+        ["red"],
+        "red"
+      ],
+      [
+        "writer activation",
+        `const holder = {run() {}};
+        const make = rule => () => {trace.push("run"); rule.color = "blue";};
+        const fill = rule => () => {for (holder.run of [make(rule), ...[]]) {}};
+        fill(style)(); holder.run();`,
+        ["run"],
+        "blue"
+      ],
+      ["unrelated possible value", loop("make({}), ...tail"), ["run"], "red"]
+    ] as const)("%s", (_name, operation, order, color) => {
+      const source = `const style = {color: "red"}, trace = [];
+        ${operation}`;
+      expect(
+        runInNewContext(source + ";[trace, style.color]", { tail: [] })
+      ).toEqual([order, color]);
+      const { run, options } = cssTransform(source, "same-file");
+      if (color === "blue") {
+        expect(run).toThrow(
+          /same-file binding "style".*(mutated|unproven object origin)/
+        );
+        expect(options.result[1]).toBe("");
+      } else {
+        const code = run()?.code;
+        expect(code).toMatch(/<div className=\{[\w$]+\}/);
+        expect(code).not.toContain(" css=");
+        expect(options.result[1]).toMatch(/color:\s*"red"/);
+      }
+    });
+
+    it("keeps both possible final values across an unknown spread", () => {
+      const source = `const style = {color: "red"}, trace = [];
+        ${loop("make(style), ...tail")}`;
+      for (const [tail, color] of [
+        [[], "blue"],
+        [[() => {}], "red"]
+      ] as const)
+        expect(runInNewContext(source + ";style.color", { tail })).toBe(color);
+      const { run, options } = cssTransform(source, "same-file");
+      expect(run).toThrow(
+        /same-file binding "style".*(mutated|unproven object origin)/
+      );
+      expect(options.result[1]).toBe("");
+    });
+
+    it("extracts the safe delivered style on an ordinary styled component", () => {
+      const source = `import {styled} from "@mincho-js/react";
+        const Label = styled.span({base: {display: "block"}});
+        const style = {color: "red"}, trace = [];
+        ${setter("data", "style")}`;
+      const { run, options } = cssTransform(
+        source,
+        "same-file",
+        false,
+        "Label"
+      );
+      const code = run()?.code;
+      expect(code).toMatch(/<Label className=\{[\w$]+\}/);
+      expect(code).not.toContain(" css=");
+      expect(options.result[1]).toMatch(/color:\s*"red"/);
+      expect(options.result[1]).toMatch(/display:\s*"block"/);
+    });
+  });
+
   describe("binding delivery at a named invocation", () => {
     const setup = `const style = {color: "red"}, trace = [];
       function holder(rule) {

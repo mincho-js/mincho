@@ -1,3 +1,4 @@
+import { hasPrimitiveInvocationResult } from "../../extractionCalls/primitiveInvocation.js";
 import type { ClosedOwnAllocationShape } from "../../extractionCalls/closedAllocation.js";
 import {
   createArrayMapIntrinsicEnvironment,
@@ -41,6 +42,7 @@ import type { ProgramScope } from "../../types.js";
 import { isStaticCssEvalLiteralRequireCallExpression } from "../cjsBindings.js";
 import { getCjsAssignmentTarget } from "../cjsExportTargets.js";
 import {
+  isCanonicalArrayIndex,
   isObjectPrototypeSetter,
   selectObjectLiteralMember,
   staticObjectMemberName as propertyName,
@@ -145,6 +147,10 @@ type InvocationArgument = {
   source?: NodePath<t.Node>;
 };
 type InvocationArguments = readonly InvocationArgument[];
+type LoopDelivery = InvocationArgument & {
+  /** An unproved spread may make zero or more deliveries at this position. */
+  spread?: true;
+};
 type ParameterReadInspector = (
   fn: NodePath<t.Function>,
   pattern: NodePath<t.Node>,
@@ -185,6 +191,7 @@ class ObjectReferences {
   private activeScalarCalls = new Map<t.Function, Set<string>>();
   private returnedEffectReceivers = new Map<t.Function, ObjectReference>();
   private activeReturnedEffects = new Map<object, Set<t.Function>>();
+  private primitiveHookResults = new WeakMap<t.Function, boolean>();
   private functionNodes = new WeakMap<t.Function, Set<t.Node>>();
   private deletedProperties = new Map<object, Set<string | null>>();
   private possibleDeletedNames?: Set<string | null>;
@@ -748,6 +755,66 @@ class ObjectReferences {
     return nodes;
   }
 
+  keyHookCompletion(
+    slot: NodePath<t.Node> | undefined
+  ): "primitive" | "fresh-object" | undefined {
+    let value = slot?.isObjectProperty() ? slot.get("value") : slot;
+    if (value?.isIdentifier()) value = this.evaluation?.initializedConst(value);
+    const getter = value?.isObjectMethod({ kind: "get" });
+    const producer = getter
+      ? value
+      : value?.isCallExpression()
+        ? this.localCallable(value.get("callee"), new Set())
+        : undefined;
+    if (
+      producer?.isFunction() &&
+      !producer.node.async &&
+      !producer.node.generator
+    ) {
+      // Origins omit primitives. Only a definite returned callable can
+      // settle conversion, even if it is the sole recorded function origin.
+      const body = producer.get("body");
+      if (body.isBlockStatement()) {
+        const statements = body.get("body");
+        this.visit(statements.length);
+        const last = statements.at(-1);
+        if (
+          !last?.isReturnStatement() ||
+          !statements
+            .slice(0, -1)
+            .every((statement) => statement.isExpressionStatement())
+        )
+          return;
+        value = last.node.argument ? child(last, "argument") : undefined;
+      } else value = body;
+    }
+    if (!value?.isFunction()) return;
+    let primitive = this.primitiveHookResults.get(value.node);
+    if (primitive === undefined) {
+      // Charge the function walk once before asking for its normal result.
+      this.localFunctionNodes(value);
+      primitive = hasPrimitiveInvocationResult(value);
+      this.primitiveHookResults.set(value.node, primitive);
+    }
+    if (primitive) return "primitive";
+    // An accessor or an effectful first call can replace the fallback via
+    // its receiver. Only this inert return preserves the pre-call slot.
+    const body = value.node.body;
+    const result =
+      t.isBlockStatement(body) &&
+      body.body.length === 1 &&
+      t.isReturnStatement(body.body[0])
+        ? body.body[0].argument
+        : body;
+    if (
+      !getter &&
+      !value.node.params.length &&
+      t.isObjectExpression(result) &&
+      !result.properties.length
+    )
+      return "fresh-object";
+  }
+
   private localCallable(
     callee: NodePath<t.Node>,
     seen: Set<t.Node>
@@ -1031,25 +1098,24 @@ class ObjectReferences {
   }
 
   inspectDeliveredCall(
-    call: NodePath<t.CallExpression | t.OptionalCallExpression>,
     receiver: ObjectReference,
     values: readonly ObjectReference[],
     inspect: ReturnedEffectInspector,
-    unresolved: UnresolvedEffect
+    unresolved: UnresolvedEffect,
+    call?:
+      NodePath<t.CallExpression | t.OptionalCallExpression> | "property-key"
   ): void {
-    const args = this.observedInvocation(call);
+    const args =
+      call && call !== "property-key" ? this.observedInvocation(call) : [];
     for (const value of values)
-      this.inspectObservedCallable(value, receiver, inspect, args, unresolved);
-  }
-
-  inspectStoredKeyConversion(
-    values: readonly ObjectReference[],
-    receiver: ObjectReference,
-    inspect: ReturnedEffectInspector,
-    unresolved: UnresolvedEffect
-  ): void {
-    for (const value of values)
-      this.inspectObservedCallable(value, receiver, inspect, [], unresolved);
+      this.inspectObservedCallable(
+        value,
+        receiver,
+        inspect,
+        args,
+        unresolved,
+        !!call
+      );
   }
 
   private inspectObservedCallable(
@@ -1057,12 +1123,19 @@ class ObjectReferences {
     receiver: ObjectReference,
     inspect: ReturnedEffectInspector,
     argumentsInCaller: InvocationArguments | null | undefined,
-    unresolved?: UnresolvedEffect
+    unresolved?: UnresolvedEffect,
+    inspectLocalCallable = false
   ): void {
-    if (!value.parameterFrame) return;
+    if (!value.parameterFrame && !inspectLocalCallable) return;
     if (value.uncertainty) {
       unresolved?.([value]);
-    } else if (value.path.isFunction() && !value.path.node.generator) {
+    } else if (value.path.isFunction() && value.path.node.generator) {
+      if (
+        inspectLocalCallable &&
+        value.path.node.params.some((parameter) => !t.isIdentifier(parameter))
+      )
+        unresolved?.([value]);
+    } else if (value.path.isFunction()) {
       this.inspectReturnedEffect(
         value,
         value.path,
@@ -1360,63 +1433,6 @@ class ObjectReferences {
     return "unknown";
   }
 
-  inspectPropertyKeyHooks(
-    values: ObjectReference[],
-    operand: NodePath<t.Node>,
-    canSettleFreshReceiver: boolean,
-    inspect: ReturnedEffectInspector,
-    unresolved: UnresolvedEffect
-  ): void {
-    for (const origin of values) {
-      if (origin.uncertainty) {
-        if (origin.parameterFrame) unresolved([origin]);
-        continue;
-      }
-      // These calls have no arguments and receive the actual key object.
-      // Existing member dispatch supplies captures, getters, and own slots.
-      this.inspectReturnedMember(
-        [origin],
-        "toString",
-        "method",
-        inspect,
-        unresolved,
-        undefined,
-        []
-      );
-      const own = origin.path.isObjectExpression()
-        ? selectObjectLiteralMember(origin.path.node, "toString", true)
-        : undefined;
-      // Only an exact unescaped inline receiver can rule out a replacement.
-      // A simple primitive-returning method settles the string-first order
-      // after its effects (or abrupt completion); other bodies stay possible.
-      if (
-        canSettleFreshReceiver &&
-        origin.path.node === operand.node &&
-        own?.kind === "property" &&
-        t.isObjectMethod(own.property, { kind: "method" }) &&
-        !own.property.async &&
-        !own.property.generator &&
-        own.property.body.body.length === 1 &&
-        t.isReturnStatement(own.property.body.body[0]) &&
-        !!own.property.body.body[0].argument &&
-        isSupportedStaticCssPrimitiveLiteral(
-          unwrapTransparentCssRuleExpression(own.property.body.body[0].argument)
-        )
-      )
-        continue;
-
-      this.inspectReturnedMember(
-        [origin],
-        "valueOf",
-        "method",
-        inspect,
-        unresolved,
-        undefined,
-        []
-      );
-    }
-  }
-
   inspectOwnGetters(
     origins: readonly ObjectReference[],
     inspect: ReturnedEffectInspector,
@@ -1509,6 +1525,23 @@ class ObjectReferences {
       }
       return observed;
     };
+    const inspectIncomingPattern = (
+      origin: ObjectReference,
+      method: NodePath<t.ObjectMethod>
+    ) => {
+      if (
+        !inspectUnframedArgument ||
+        method.node.async ||
+        method.node.generator ||
+        !method.node.params.some(bindingPatternReadsSource)
+      )
+        return;
+      const incoming = argumentsInCaller();
+      if (incoming)
+        this.withInvocationFrame(origin, method, true, incoming, {
+          parameter: inspectUnframedArgument
+        });
+    };
     for (const origin of origins) {
       if (origin.path.isArrayExpression()) {
         if (
@@ -1542,26 +1575,18 @@ class ObjectReferences {
               unresolved
             );
           } else if (
-            inspectUnframedArgument &&
             value.path.isObjectMethod({ kind: "method" }) &&
-            value.path.parentPath.node === origin.path.node &&
-            !value.path.node.async &&
-            !value.path.node.generator &&
-            value.path
-              .get("params")
-              .some((parameter) => bindingPatternReadsSource(parameter.node))
+            value.path.parentPath.node === origin.path.node
           ) {
-            // The receiver can be an ordinary local literal with no saved
-            // frame, while the selected incoming argument carries one.
-            const incoming = argumentsInCaller();
-            if (incoming)
-              this.withInvocationFrame(origin, value.path, true, incoming, {
-                parameter: inspectUnframedArgument
-              });
+            inspectIncomingPattern(origin, value.path);
           }
         }
       }
-      if (!origin.parameterFrame) continue;
+      if (
+        !origin.parameterFrame &&
+        !(operation === "set" && name !== null && inspectUnframedArgument)
+      )
+        continue;
       // A later operation can replace a key without proving it absent at
       // this site. Inspect an own candidate only if the current selection
       // could reach it; an unknown key admits each non-shadowed candidate.
@@ -1569,6 +1594,21 @@ class ObjectReferences {
       const pairedGetter = new Set<string>();
       for (const property of origin.path.get("properties").reverse()) {
         this.visit();
+        if (
+          operation === "set" &&
+          name !== null &&
+          property.isSpreadElement()
+        ) {
+          const source = property.get("argument");
+          if (source.isObjectExpression()) {
+            this.visit(source.node.properties.length);
+            if (
+              selectObjectLiteralMember(source.node, name, true).kind ===
+              "property"
+            )
+              break; // CopyDataProperties installed a data descriptor here.
+          }
+        }
         if (!property.isObjectProperty() && !property.isObjectMethod())
           continue;
         // A literal prototype directive does not define an own member.
@@ -1593,14 +1633,16 @@ class ObjectReferences {
           key !== null && pairedGetter.has(key) && kind !== "get";
         if (!hiddenData && method && kind === operation) {
           if (!liveCall()) return;
-          this.inspectReturnedEffect(
-            origin,
-            method,
-            inspect,
-            true,
-            argumentsInCaller(),
-            unresolved
-          );
+          if (origin.parameterFrame)
+            this.inspectReturnedEffect(
+              origin,
+              method,
+              inspect,
+              true,
+              argumentsInCaller(),
+              unresolved
+            );
+          else inspectIncomingPattern(origin, method);
         } else if (
           readsMember &&
           !hiddenData &&
@@ -1754,8 +1796,8 @@ class ObjectReferences {
     }
   }
 
-  countEffectNode(): void {
-    this.visit();
+  countEffectNode(work = 1): void {
+    this.visit(work);
   }
 
   isEffectFreeLocalCall(
@@ -2078,16 +2120,53 @@ class ObjectReferences {
     return this.select(values, String(index));
   }
 
-  observeLoopArguments(value: NodePath<t.Node>): InvocationArguments[] | null {
+  observeLoopArguments(
+    value: NodePath<t.Node>,
+    storedElements: (
+      spread: NodePath<t.Node>,
+      array: ObjectReference
+    ) => ObjectReference[]
+  ): LoopDelivery[] | null {
     if (!value.isArrayExpression() || !this.hasNativeDelivery(value))
       return null;
-    const elements = value.get("elements");
-    const deliveries: InvocationArguments[] = [];
-    for (const element of elements) {
-      this.visit();
-      if (!element.isExpression()) return null;
-      deliveries.push(this.observeArguments([element]));
-    }
+    const deliveries: LoopDelivery[] = [];
+    const append = (array: NodePath<t.ArrayExpression>) => {
+      for (const element of array.get("elements")) {
+        this.visit();
+        if (element.isSpreadElement()) {
+          const source = element.get("argument");
+          if (source.isArrayExpression()) append(source);
+          else
+            deliveries.push({
+              spread: true,
+              definitelyDefined: false,
+              origins: this.resolve(source).flatMap((origin) =>
+                origin.path.isArrayExpression() || origin.arrayElements
+                  ? [
+                      ...this.select([origin], null),
+                      ...storedElements(source, origin)
+                    ]
+                  : [
+                      {
+                        ...origin,
+                        uncertainty: origin.uncertainty ?? {
+                          reason: "unsupported-origin" as const,
+                          path: source
+                        }
+                      }
+                    ]
+              )
+            });
+        } else {
+          deliveries.push(
+            element.isExpression()
+              ? this.observeArguments([element])[0]!
+              : { origins: [], definitelyDefined: false }
+          );
+        }
+      }
+    };
+    append(value);
     return deliveries;
   }
 
@@ -3087,6 +3166,10 @@ function analyzeAliasedMutationUnchecked(
               : undefined;
           const logical =
             assignment && logicalAssignmentOperator(assignment.node.operator);
+          const inspectParameters =
+            sourceRuleTargets.size > 0 && !hasDormantLocalOwner(path)
+              ? returnedEffects.parameter
+              : undefined;
           if (logical && assignment && name !== null) {
             for (const origin of objects) {
               const selected = selectsReturnedSetter(
@@ -3110,7 +3193,9 @@ function analyzeAliasedMutationUnchecked(
                 "set",
                 returnedEffects,
                 (values) => observeUnresolved(path, values, sourceRuleTargets),
-                assignment
+                assignment,
+                undefined,
+                inspectParameters
               );
             }
             return mutated || touchesObjects(objects);
@@ -3136,7 +3221,10 @@ function analyzeAliasedMutationUnchecked(
             projectedAssignment && path.isMemberExpression()
               ? references.observeAssignedArgument(projectedAssignment, path)
               : yielded &&
-                  (yielded.loop.node.left === path.node ? yielded.args : null)
+                  (yielded.loop.node.left === path.node ? yielded.args : null),
+            directAssignment || projectedAssignment || yielded
+              ? inspectParameters
+              : undefined
           );
         }
       }
@@ -3262,8 +3350,30 @@ function analyzeAliasedMutationUnchecked(
     member: NodePath<t.MemberExpression>;
   };
   const ownIterator = Symbol("own iterator slot");
-  type StoredMemberName = string | typeof ownIterator | null;
+  const anyArrayIndex = Symbol("array element");
+  type StoredMemberName =
+    string | typeof ownIterator | typeof anyArrayIndex | null;
   let storedMembers: Map<StoredMemberName, MemberStore[]> | undefined;
+  const deliveredStores = new WeakMap<
+    MemberStore["store"]["node"],
+    Map<object, LoopDelivery[]>
+  >();
+  const recordDelivery = (
+    store: MemberStore["store"],
+    owners: ObjectReference[],
+    delivered: LoopDelivery[]
+  ) => {
+    const slots =
+      deliveredStores.get(store.node) ?? new Map<object, LoopDelivery[]>();
+    for (const owner of owners) {
+      references.countEffectNode(delivered.length);
+      const identity = references.identity(owner);
+      const prior = slots.get(identity);
+      if (prior) prior.push(...delivered);
+      else slots.set(identity, [...delivered]);
+    }
+    deliveredStores.set(store.node, slots);
+  };
   let storeEvidence: RuntimeSourceEvidence | undefined;
   const selectsMemberStore = (
     store: NodePath<t.AssignmentExpression>,
@@ -3357,6 +3467,7 @@ function analyzeAliasedMutationUnchecked(
           holder.path.isObjectExpression() ||
           (holder.path.isArrayExpression() &&
             (name === null ||
+              name === anyArrayIndex ||
               (typeof name === "string" && /^(?:0|[1-9]\d*)$/.test(name))))
       )
     )
@@ -3430,24 +3541,31 @@ function analyzeAliasedMutationUnchecked(
       return true;
     };
     let oneShotRead: boolean | undefined;
+    if (name === anyArrayIndex) references.countEffectNode(storedMembers.size);
     const candidates =
       name === null
         ? storedMembers.values()
-        : [
-            storedMembers.get(name) ?? [],
-            storedMembers.get(null) ?? [],
-            // Named calls kept these arbitrary computed writes conservative
-            // already. Only iterator consumption uses the distinct slot.
-            ...(typeof name === "string"
-              ? [storedMembers.get(ownIterator) ?? []]
-              : [])
-          ];
+        : name === anyArrayIndex
+          ? [...storedMembers].flatMap(([key, group]) =>
+              key === null ||
+              (typeof key === "string" && isCanonicalArrayIndex(key))
+                ? [group]
+                : []
+            )
+          : [
+              storedMembers.get(name) ?? [],
+              storedMembers.get(null) ?? [],
+              // Named calls kept these arbitrary computed writes conservative
+              // already. Only iterator consumption uses the distinct slot.
+              ...(typeof name === "string"
+                ? [storedMembers.get(ownIterator) ?? []]
+                : [])
+            ];
     for (const group of candidates)
       for (const { store, member } of group) {
         references.countEffectNode();
         const statement = store.isForOfStatement() ? store : store.parentPath;
         if (
-          !valueRead &&
           name !== ownIterator &&
           store.isAssignmentExpression() &&
           store.getFunctionParent() === consumption.getFunctionParent() &&
@@ -3503,20 +3621,35 @@ function analyzeAliasedMutationUnchecked(
           consumer.key < statement.key
         )
           continue;
+        const recorded =
+          holders.length === 1
+            ? deliveredStores
+                .get(store.node)
+                ?.get(references.identity(holders[0]!))
+            : undefined;
         if (
           isProvablyUnexecuted(store) ||
+          hasDormantLocalOwner(store) ||
           (store.isAssignmentExpression() &&
             selectsMemberStore(store, member) === false) ||
-          !references
-            .resolve(member.get("object"))
-            .some((holder) => identities.has(references.identity(holder)))
+          (!recorded &&
+            !references
+              .resolve(member.get("object"))
+              .some((holder) => identities.has(references.identity(holder))))
         )
           continue;
         // Keep unproved stores relevant only at this same-holder consumption;
         // merely constructing the closure or storing it proves no effect.
         if (store.isForOfStatement()) {
           const iterable = store.get("right");
-          const delivered = references.observeLoopArguments(iterable);
+          if (name === anyArrayIndex && !recorded) {
+            // A spread can read an array that is itself a loop destination.
+            // Without a delivery receipt retain possible values without
+            // recursively treating that loop as another ordered delivery.
+            yield references.select(references.resolve(iterable), null);
+            continue;
+          }
+          const delivered = recorded ?? observeLoopArguments(iterable);
           const receiver = holders[0]!;
           const slot =
             inspectDelivery &&
@@ -3531,28 +3664,68 @@ function analyzeAliasedMutationUnchecked(
             slot?.kind === "property" &&
             (t.isObjectProperty(slot.property) ||
               t.isObjectMethod(slot.property, { kind: "method" }));
-          for (const args of delivered ?? []) {
-            if (!args[0]) continue;
+          // After an empty, straight-line loop on a fixed destination, each
+          // definite yield replaces the preceding value. A spread can yield
+          // nothing, so its possible values coexist with the last such yield.
+          const body = store.get("body");
+          const object = member.get("object");
+          const last = delivered?.findLastIndex((item) => !item.spread) ?? -1;
+          let possible = delivered ?? [];
+          if (
+            last > 0 &&
+            directData &&
+            object.isIdentifier() &&
+            evaluation.initializedConst(object)?.node === receiver.path.node &&
+            (body.isEmptyStatement() ||
+              (body.isBlockStatement() && body.node.body.length === 0)) &&
+            store.parentPath === program &&
+            !activation &&
+            consumer?.parentPath === program &&
+            typeof store.key === "number" &&
+            typeof consumer.key === "number" &&
+            store.key < consumer.key &&
+            (consumption.isCallExpression() ||
+              consumption.isOptionalCallExpression())
+          ) {
+            const callee = consumption.node.callee;
+            const read =
+              t.isMemberExpression(callee) ||
+              t.isOptionalMemberExpression(callee)
+                ? callee.object
+                : undefined;
+            const binding = object.scope.getBinding(object.node.name);
+            const evidence = (storeEvidence ??=
+              collectRuntimeSourceEvidence(program));
+            const uses = binding && evidence.references(binding);
+            if (
+              binding &&
+              evidence.bindingsCurrent &&
+              !evidence.hasGlobalEval &&
+              !evidence.isExported(binding) &&
+              uses?.length === 2 &&
+              uses.every((use) => use.node === object.node || use.node === read)
+            )
+              possible = possible.slice(last);
+          }
+          for (const item of possible) {
+            references.countEffectNode();
             if (inspectDelivery && directData)
-              inspectDelivery(receiver, args[0].origins);
-            else yield args[0].origins;
+              inspectDelivery(receiver, item.origins);
+            else yield item.origins;
           }
           if (!delivered) {
             // The array is no longer certified to use native delivery. A
             // reachable stored callback may still carry relevant captures.
-            yield references
-              .resolve(iterable)
-              .flatMap(
-                (origin) =>
-                  origin.arrayElements?.flatMap((slot) => slot ?? []) ?? []
-              );
+            yield references.select(references.resolve(iterable), null);
           }
         } else if (store.isAssignmentExpression()) {
-          const values = references.storedValues(
-            store.get("left"),
-            store.get("right"),
-            member.node
-          );
+          const values =
+            recorded?.flatMap((value) => value.origins) ??
+            references.storedValues(
+              store.get("left"),
+              store.get("right"),
+              member.node
+            );
           const receiver = holders[0]!;
           const index = typeof name === "string" ? Number(name) : -1;
           if (
@@ -3578,6 +3751,11 @@ function analyzeAliasedMutationUnchecked(
           yield values;
         }
       }
+  }
+  function observeLoopArguments(iterable: NodePath<t.Node>) {
+    return references.observeLoopArguments(iterable, (spread, array) =>
+      [...storedMemberValues(spread, [array], anyArrayIndex, {})].flat()
+    );
   }
   const observeStoredMembers = (
     consumption: NodePath<t.Node>,
@@ -3616,11 +3794,11 @@ function analyzeAliasedMutationUnchecked(
     const { callee } = step.invocation;
     const unresolved = (values: ObjectReference[]) =>
       observeUnresolved(path, values);
-    const live = !evaluation.isUnexecuted(path);
+    const live =
+      !evaluation.isUnexecuted(path) &&
+      (!!activeOrigin || !hasDormantLocalOwner(path));
     const inspectParameters =
-      live &&
-      sourceRuleTargets.size > 0 &&
-      (activeOrigin || !hasDormantLocalOwner(path))
+      live && sourceRuleTargets.size > 0
         ? returnedEffects.parameter
         : undefined;
     let readOnly: boolean | undefined;
@@ -3666,11 +3844,11 @@ function analyzeAliasedMutationUnchecked(
           call
             ? (receiver, values) =>
                 references.inspectDeliveredCall(
-                  call,
                   receiver,
                   values,
                   returnedEffects,
-                  unresolved
+                  unresolved,
+                  call
                 )
             : undefined
         );
@@ -3717,10 +3895,11 @@ function analyzeAliasedMutationUnchecked(
 
   const observedOperandOrigins = (
     operand: NodePath<t.Node>,
-    activeOrigin?: ObjectReference
+    activeOrigin?: ObjectReference,
+    values = references.resolve(operand)
   ): ObjectReference[] => {
     const frame = activeOrigin?.parameterFrame;
-    return references.resolve(operand).map((origin) =>
+    return values.map((origin) =>
       frame &&
       origin.path.isObjectExpression() &&
       ((operand.isObjectExpression() && origin.path.node === operand.node) ||
@@ -3739,12 +3918,99 @@ function analyzeAliasedMutationUnchecked(
     );
   };
 
+  // Before conversion a local literal can still have its original slots, or
+  // the last direct data writes. Any other use may have exposed the receiver.
+  const currentKeyWrites = (
+    key: NodePath<t.Node>,
+    object: NodePath<t.ObjectExpression>
+  ) => {
+    const writes = new Map<string, NodePath<t.AssignmentExpression>>();
+    references.countEffectNode(object.node.properties.length);
+    if (
+      object.node.properties.some(
+        (property) =>
+          t.isSpreadElement(property) ||
+          propertyName(property) === null ||
+          isObjectPrototypeSetter(property)
+      )
+    )
+      return;
+    if (key.node === object.node) return writes;
+    if (
+      !key.isIdentifier() ||
+      evaluation.initializedConst(key)?.node !== object.node
+    )
+      return;
+    const binding = key.scope.getBinding(key.node.name);
+    const read = key.getStatementParent();
+    const declaration = binding?.path.parentPath;
+    if (
+      !binding ||
+      !read ||
+      !declaration ||
+      !(
+        read.isExpressionStatement() ||
+        read.isVariableDeclaration() ||
+        read.isReturnStatement()
+      ) ||
+      read.parentPath !== declaration.parentPath ||
+      typeof read.key !== "number" ||
+      key.getFunctionParent() !== declaration.getFunctionParent() ||
+      key.findParent((parent) => parent.isClass())
+    )
+      return;
+    const evidence = (storeEvidence ??= collectRuntimeSourceEvidence(program));
+    if (
+      !evidence.bindingsCurrent ||
+      evidence.hasGlobalEval ||
+      evidence.isExported(binding)
+    )
+      return;
+    for (const use of evidence.references(binding)) {
+      references.countEffectNode();
+      if (use.node === key.node) continue;
+      const member = use.parentPath;
+      const store = member?.parentPath;
+      const statement = store?.parentPath;
+      if (
+        !member?.isMemberExpression() ||
+        member.node.object !== use.node ||
+        !store?.isAssignmentExpression({ operator: "=" }) ||
+        store.node.left !== member.node ||
+        !statement?.isExpressionStatement() ||
+        statement.parentPath !== read.parentPath ||
+        typeof statement.key !== "number" ||
+        statement.key === read.key
+      )
+        return;
+      if (statement.key > read.key) continue;
+      const name = memberName(member.node);
+      if (name !== "toString" && name !== "valueOf") return;
+      references.countEffectNode(object.node.properties.length);
+      const own = selectObjectLiteralMember(object.node, name, true);
+      if (
+        own.kind !== "missing" &&
+        !(
+          own.kind === "property" &&
+          (t.isObjectProperty(own.property) ||
+            t.isObjectMethod(own.property, { kind: "method" }))
+        )
+      )
+        return;
+      const previous = writes.get(name)?.parentPath.key;
+      if (typeof previous !== "number" || statement.key > previous)
+        writes.set(name, store);
+    }
+    return writes;
+  };
+
   const observeComputedKey = (
     site: NodePath<t.Node>,
     key: NodePath<t.Node>,
     canSettleOwn: boolean,
     activeOrigin?: ObjectReference
   ) => {
+    if (!activeOrigin && hasDormantLocalOwner(site)) return;
     const unresolved = (values: ObjectReference[]) =>
       observeUnresolved(site, values, sourceRuleTargets);
     const origins = observedOperandOrigins(key, activeOrigin);
@@ -3755,26 +4021,57 @@ function analyzeAliasedMutationUnchecked(
       returnedEffects,
       unresolved
     );
-    // A selected property-key read can dispatch to an earlier same-object
-    // store. Use the existing recorded write frame and the real key receiver.
-    // The string-first ordinary operation is still behind the Symbol hook.
     for (const receiver of values) {
+      if (receiver.uncertainty) {
+        if (receiver.parameterFrame) unresolved([receiver]);
+        continue;
+      }
       if (!receiver.path.isObjectExpression()) continue;
-      for (const stored of storedMemberValues(site, [receiver], "toString", {}))
-        references.inspectStoredKeyConversion(
-          stored,
-          receiver,
-          returnedEffects,
-          unresolved
-        );
+      let writes = currentKeyWrites(key, receiver.path);
+      for (const name of ["toString", "valueOf"] as const) {
+        const written = writes?.get(name)?.get("right");
+        if (!written)
+          references.inspectOwnGetters(
+            [receiver],
+            returnedEffects,
+            unresolved,
+            name
+          );
+        const selected = written
+          ? references.resolve(written)
+          : references.select([receiver], name, new Set(), true);
+        const invoke = (candidates: ObjectReference[]) =>
+          references.inspectDeliveredCall(
+            receiver,
+            candidates,
+            returnedEffects,
+            unresolved,
+            "property-key"
+          );
+        invoke(selected);
+        if (!writes)
+          for (const candidates of storedMemberValues(
+            site,
+            [receiver],
+            name,
+            {}
+          ))
+            invoke(candidates);
+
+        if (name === "toString" && writes) {
+          references.countEffectNode(receiver.path.node.properties.length);
+          const own = selectObjectLiteralMember(receiver.path.node, name, true);
+          const slot =
+            written ??
+            (own.kind === "property"
+              ? child(receiver.path, own.path)
+              : undefined);
+          const completion = references.keyHookCompletion(slot);
+          if (completion === "primitive") break;
+          if (completion !== "fresh-object") writes = undefined;
+        }
+      }
     }
-    references.inspectPropertyKeyHooks(
-      values,
-      key,
-      canSettleOwn,
-      returnedEffects,
-      unresolved
-    );
   };
 
   type OperationAfterValue = {
@@ -3962,34 +4259,45 @@ function analyzeAliasedMutationUnchecked(
           inspectPattern(iteration.pattern, origins);
       } else {
         consume(origins);
+        const target = path.isForOfStatement() ? path.get("left") : undefined;
+        const delivered =
+          iteration.kind === "sync-iterator" &&
+          (iteration.pattern || target?.isMemberExpression())
+            ? observeLoopArguments(operand)
+            : null;
+        if (
+          path.isForOfStatement() &&
+          target?.isMemberExpression() &&
+          delivered
+        ) {
+          // A later call can run outside this activation. Save the incoming
+          // values with the destination they reached in the writer's frame.
+          recordDelivery(
+            path,
+            observedOperandOrigins(target.get("object"), activeOrigin),
+            delivered
+          );
+        }
         if (iteration.pattern) {
-          const delivered =
-            iteration.kind === "sync-iterator"
-              ? references.observeLoopArguments(operand)
-              : null;
           if (delivered)
-            for (const args of delivered) {
-              const value = args[0];
-              const source = value?.source;
-              if (
-                source?.isExpression() &&
+            for (const item of delivered) {
+              const { source, origins } = item;
+              if (!source) inspectPattern(iteration.pattern, origins);
+              else if (
+                source.isExpression() &&
                 evaluation.valueNullish(source) !== true
               )
                 inspectPattern(
                   iteration.pattern,
-                  observedOperandOrigins(source, activeOrigin)
+                  observedOperandOrigins(source, activeOrigin, origins)
                 );
             }
           else unresolved(origins);
         }
-        if (path.isForOfStatement()) {
-          const target = path.get("left");
+        if (path.isForOfStatement() && target) {
           if (!target.isVariableDeclaration() && !target.isIdentifier()) {
-            const delivered =
-              iteration.kind === "sync-iterator" && target.isMemberExpression()
-                ? references.observeLoopArguments(operand)
-                : null;
-            for (const args of delivered ?? [null]) {
+            for (const item of delivered ?? [null]) {
+              const args = item && target.isMemberExpression() ? [item] : null;
               if (writes(target, true, undefined, { loop: path, args })) {
                 mark(path);
                 break;
@@ -4079,9 +4387,9 @@ function analyzeAliasedMutationUnchecked(
             )) {
               const unresolved = (relevant: ObjectReference[]) =>
                 observeUnresolved(path, relevant, sourceRuleTargets);
-              references.inspectStoredKeyConversion(
-                stored,
+              references.inspectDeliveredCall(
                 receiver,
+                stored,
                 returnedEffects,
                 unresolved
               );
@@ -4117,26 +4425,56 @@ function analyzeAliasedMutationUnchecked(
     }
   };
 
+  const inspectAssignment = (
+    path: NodePath<t.AssignmentExpression>,
+    activeOrigin?: ObjectReference
+  ) => {
+    const member = path.get("left");
+    if (
+      activeOrigin &&
+      path.node.operator === "=" &&
+      member.isMemberExpression() &&
+      !evaluation.isUnexecuted(path)
+    ) {
+      const name = selectedMemberName(member);
+      if (name === "toString" || name === "valueOf") {
+        // A conversion hook can install the next hook through its own this.
+        // The receiver and RHS only have this meaning inside its activation.
+        recordDelivery(path, references.resolve(member.get("object")), [
+          {
+            origins: references.resolve(path.get("right")),
+            definitelyDefined: false
+          }
+        ]);
+      }
+    }
+    const target = getCjsAssignmentTarget(path.node.left, path.scope);
+    const reexport =
+      path.node.operator === "=" &&
+      (target.kind === "property" || target.kind === "module-replacement");
+    if (
+      writes(path.get("left"), true, path) ||
+      (!reexport &&
+        touchesObjects(
+          references.storedValues(path.get("left"), path.get("right")),
+          true
+        ))
+    )
+      mark(path);
+  };
+
   const effectVisitors = (
     receipts: OperandReceipts,
     activeOrigin?: ObjectReference
   ): Visitor => ({
-    exit: (operand) => observeAfterOperand(operand, receipts, activeOrigin),
+    exit(operand) {
+      if (operand.isAssignmentExpression({ operator: "=" }))
+        inspectAssignment(operand, activeOrigin);
+      observeAfterOperand(operand, receipts, activeOrigin);
+    },
 
     AssignmentExpression(path) {
-      const target = getCjsAssignmentTarget(path.node.left, path.scope);
-      const reexport =
-        path.node.operator === "=" &&
-        (target.kind === "property" || target.kind === "module-replacement");
-      if (
-        writes(path.get("left"), true, path) ||
-        (!reexport &&
-          touchesObjects(
-            references.storedValues(path.get("left"), path.get("right")),
-            true
-          ))
-      )
-        mark(path);
+      if (path.node.operator !== "=") inspectAssignment(path, activeOrigin);
     },
 
     UpdateExpression(path) {

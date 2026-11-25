@@ -58,35 +58,35 @@ export function isSidecarSafeCssRuleExpression(options: {
     ? unwrapTransparentCssRuleExpression(options.rawExpression)
     : null;
 
-  if (
-    rawExpression &&
-    !isSidecarSafePreservedRawCssRuleExpression(
-      rawExpression,
-      expression,
-      state
+  const authored = options.path;
+  const pathsFor = (node: t.Expression): readonly NodePath[] | undefined => {
+    if (
+      authored?.node !== node ||
+      (!authored.isCallExpression() && !authored.isOptionalCallExpression())
     )
-  ) {
-    return false;
-  }
-
-  return isSidecarSafeCssRuleExpressionNode(expression, state);
+      return undefined;
+    const args = authored.get("arguments");
+    return Array.isArray(args) ? args : undefined;
+  };
+  return (
+    (!rawExpression ||
+      isSidecarSafePreservedRawCssRuleExpression(
+        rawExpression,
+        expression,
+        state,
+        pathsFor(rawExpression)
+      )) &&
+    isSidecarSafeCssRuleExpressionNode(expression, state, pathsFor(expression))
+  );
 }
 
 function isSidecarSafeCssRuleExpressionNode(
   expression: t.Expression,
-  state: SidecarSafetyState
+  state: SidecarSafetyState,
+  argumentPaths?: readonly NodePath[]
 ): boolean {
-  if (isSidecarRuleCallExpression(expression, state.scope)) {
-    return (
-      t.isExpression(expression.callee) &&
-      isSidecarSafeExpression(expression.callee, state) &&
-      expression.arguments.every((argument) =>
-        t.isSpreadElement(argument)
-          ? isSidecarSafeIterableSpread(argument.argument, state)
-          : t.isExpression(argument) && isSidecarSafeExpression(argument, state)
-      )
-    );
-  }
+  if (isSidecarRuleCallExpression(expression, state.scope))
+    return isSidecarSafeCall(expression, state, argumentPaths);
 
   if (t.isObjectExpression(expression)) {
     return isSidecarSafeObjectExpression(expression, state);
@@ -116,7 +116,8 @@ function isSidecarSafeCssRuleExpressionNode(
 function isSidecarSafePreservedRawCssRuleExpression(
   rawExpression: t.Expression,
   expression: t.Expression,
-  state: SidecarSafetyState
+  state: SidecarSafetyState,
+  argumentPaths?: readonly NodePath[]
 ): boolean {
   if (t.isObjectExpression(rawExpression) && t.isObjectExpression(expression)) {
     return isSidecarSafeObjectExpression(rawExpression, state);
@@ -151,7 +152,7 @@ function isSidecarSafePreservedRawCssRuleExpression(
       t.isOptionalCallExpression(rawExpression)) &&
     (t.isCallExpression(expression) || t.isOptionalCallExpression(expression))
   ) {
-    return isSidecarSafeExpression(rawExpression, state);
+    return isSidecarSafeCall(rawExpression, state, argumentPaths);
   }
 
   return true;
@@ -216,17 +217,8 @@ function isSidecarSafeExpression(
   if (
     t.isCallExpression(unwrappedExpression) ||
     t.isOptionalCallExpression(unwrappedExpression)
-  ) {
-    return (
-      t.isExpression(unwrappedExpression.callee) &&
-      isSidecarSafeExpression(unwrappedExpression.callee, state) &&
-      unwrappedExpression.arguments.every((argument) =>
-        t.isSpreadElement(argument)
-          ? isSidecarSafeIterableSpread(argument.argument, state)
-          : t.isExpression(argument) && isSidecarSafeExpression(argument, state)
-      )
-    );
-  }
+  )
+    return isSidecarSafeCall(unwrappedExpression, state);
 
   if (t.isObjectExpression(unwrappedExpression)) {
     return isSidecarSafeObjectExpression(unwrappedExpression, state);
@@ -281,6 +273,28 @@ function isSidecarSafeExpression(
   }
 
   return false;
+}
+
+function isSidecarSafeCall(
+  expression: t.CallExpression | t.OptionalCallExpression,
+  state: SidecarSafetyState,
+  argumentPaths?: readonly NodePath[]
+): boolean {
+  return (
+    t.isExpression(expression.callee) &&
+    isSidecarSafeExpression(expression.callee, state) &&
+    expression.arguments.every((argument, index) => {
+      if (t.isSpreadElement(argument))
+        return isSidecarSafeIterableSpread(argument.argument, state);
+      if (!t.isExpression(argument)) return false;
+      const authored = argumentPaths?.[index];
+      return (
+        isSidecarSafeExpression(argument, state) ||
+        (authored?.node === argument &&
+          isProvenClosedBinaryArgument(authored, state))
+      );
+    })
+  );
 }
 
 function isSidecarSafeObjectExpression(
@@ -431,6 +445,18 @@ function isSidecarSafeBinding(
   return false;
 }
 
+/** Reuse the ordered primitive proof; accepting a BinaryExpression by syntax
+ * alone would admit observable coercion of values in factory arguments. */
+function isProvenClosedBinaryArgument(
+  path: NodePath,
+  state: SidecarSafetyState
+): boolean {
+  return (
+    path.isBinaryExpression() &&
+    state.analysis?.branches.hasClosedCondition(path) === true
+  );
+}
+
 function isSidecarSafeExpressionPath(
   path: NodePath<t.Node | null | undefined>,
   state: SidecarSafetyState
@@ -451,8 +477,9 @@ function isSidecarSafeExpressionPath(
 
   if (path.isBinaryExpression())
     return (
-      isSidecarSafeExpressionPath(path.get("left"), state) &&
-      isSidecarSafeExpressionPath(path.get("right"), state)
+      isProvenClosedBinaryArgument(path, state) ||
+      (isSidecarSafeExpressionPath(path.get("left"), state) &&
+        isSidecarSafeExpressionPath(path.get("right"), state))
     );
   if (path.isSequenceExpression())
     return path
