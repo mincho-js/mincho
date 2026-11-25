@@ -5,8 +5,14 @@ import {
   requiresExtractionPublication
 } from "./extractionPublication.js";
 import { getModuleReference } from "../commonjs/bindings.js";
-import { selectObjectLiteralMember } from "../staticCssEval/propertySelection.js";
-import { proveEvaluationOrder } from "../extractionCalls/evaluation.js";
+import {
+  selectObjectLiteralMember,
+  staticPropertyName
+} from "../staticCssEval/propertySelection.js";
+import {
+  initializationDominatesRead,
+  proveEvaluationOrder
+} from "../extractionCalls/evaluation.js";
 import {
   builtInExtractionCalls,
   isBuiltInExtractionCall
@@ -100,62 +106,110 @@ function isPrimitiveLiteral(node: t.Node): boolean {
   );
 }
 
-/**
- * After an owned literal is allocated, its immediately following initializer
- * may set an existing own data field that the sidecar must see. Other sibling
- * initializers are not dependencies merely because they share the statement.
- */
-function adjacentOwnDataWrite(
+function isClosedInitializer(path: NodePath<t.Expression | null | undefined>) {
+  return (
+    path.isExpression() &&
+    proveEvaluationOrder(
+      path,
+      { replay: () => "unknown", binding: () => "unknown" },
+      false
+    ) === "proven"
+  );
+}
+
+/** Own only stores that reach this read within the compound declaration. */
+function precedingOwnDataWrites(
   binding: Binding,
-  root: NodePath<t.Node>
-): Binding | undefined {
+  root: NodePath<t.Node>,
+  read: NodePath<t.Identifier | t.JSXIdentifier>
+): Binding[] | null {
   if (
     !binding.constant ||
     !binding.path.isVariableDeclarator() ||
     !t.isIdentifier(binding.path.node.id) ||
+    !t.isObjectExpression(binding.path.node.init) ||
     !root.isVariableDeclaration({ kind: "const" }) ||
     !isCompoundBuiltinCommonJs(root)
   )
-    return;
-  const paths = root.get("declarations");
-  const index = paths.findIndex(({ node }) => node === binding.path.node);
-  const sibling = index >= 0 ? paths[index + 1] : undefined;
-  const declared = sibling?.get("id");
-  const write = sibling?.get("init");
-  const original = binding.path.node.init;
+    return [];
+
+  const member = read.parentPath;
+  const readsMember =
+    member?.isMemberExpression() && member.node.object === read.node;
   if (
-    !declared?.isIdentifier() ||
-    !write?.isAssignmentExpression({ operator: "=" }) ||
-    !isPrimitiveLiteral(write.node.right) ||
-    !t.isObjectExpression(original)
+    readsMember &&
+    member.parentPath.isAssignmentExpression({ operator: "=" }) &&
+    member.parentPath.node.left === member.node
   )
-    return;
-  const left = write.get("left");
-  if (!left.isMemberExpression() || left.node.computed) return;
-  const source = left.get("object");
-  const field = left.node.property;
-  if (
-    !source.isIdentifier() ||
-    source.scope.getBinding(source.node.name) !== binding ||
-    !t.isIdentifier(field) ||
-    field.name === "__proto__" ||
-    !original.properties.every(
-      (property) =>
-        t.isObjectProperty(property) &&
-        !property.computed &&
-        t.isIdentifier(property.key) &&
-        property.key.name !== "__proto__" &&
-        isPrimitiveLiteral(property.value)
-    ) ||
-    !original.properties.some(
-      (property) =>
-        t.isObjectProperty(property) &&
-        t.isIdentifier(property.key, { name: field.name })
+    return []; // Forming the write reference does not read its old value.
+  const fields = new Set<string>();
+  for (const property of binding.path.node.init.properties) {
+    if (
+      !t.isObjectProperty(property) ||
+      property.computed ||
+      !t.isIdentifier(property.key) ||
+      property.key.name === "__proto__" ||
+      !isPrimitiveLiteral(property.value)
     )
-  )
-    return;
-  const written = declared.scope.getBinding(declared.node.name);
-  return written?.path.node === sibling?.node ? written : undefined;
+      return [];
+    fields.add(property.key.name);
+  }
+  const name = readsMember
+    ? staticPropertyName(member.node.property, member.node.computed)
+    : null;
+  const readsOwnField = name !== null && fields.has(name);
+
+  const writes: Binding[] = [];
+  const siblings = root.get("declarations");
+  let previous = siblings.findIndex(({ node }) => node === binding.path.node);
+  if (previous < 0) return null;
+  for (let i = previous + 1; i < siblings.length; i++) {
+    const sibling = siblings[i]!;
+    const write = sibling.get("init");
+    if (!write.isAssignmentExpression({ operator: "=" })) continue;
+    const left = write.get("left");
+    if (!left.isMemberExpression({ computed: false })) continue;
+    const source = left.get("object");
+    const field = left.node.property;
+    if (
+      !source.isIdentifier() ||
+      source.scope.getBinding(source.node.name) !== binding ||
+      !t.isIdentifier(field) ||
+      !fields.has(field.name)
+    )
+      continue;
+
+    const relevant = !readsOwnField || field.name === name;
+    if (!initializationDominatesRead(sibling, read)) {
+      // A primitive read in an earlier initializer is already complete.
+      // A handoff of the object itself could still observe the later store.
+      if (readsOwnField && initializationDominatesRead(binding.path, read))
+        break;
+      if (!relevant) continue;
+      return null;
+    }
+
+    const id = sibling.get("id");
+    const owner = id.isIdentifier() && id.scope.getBinding(id.node.name);
+    // A closed initializer between writes cannot change the descriptor.
+    // Check the gap only when a later store might contribute to this read.
+    const proven =
+      owner &&
+      owner.path === sibling &&
+      isPrimitiveLiteral(write.node.right) &&
+      siblings
+        .slice(previous + 1, i)
+        .every(
+          (gap) =>
+            gap.get("id").isIdentifier() && isClosedInitializer(gap.get("init"))
+        );
+    if (proven) previous = i;
+    if (relevant) {
+      if (!proven) return null;
+      writes.push(owner);
+    }
+  }
+  return writes;
 }
 
 /** A closed eager initializer does not own separately created closures. */
@@ -171,16 +225,7 @@ function isCompoundWithDeferredSiblings(path: NodePath<t.VariableDeclaration>) {
       initializer.isArrowFunctionExpression()
     )
       continue;
-    if (
-      ++eager > 1 ||
-      !initializer.isExpression() ||
-      proveEvaluationOrder(
-        initializer,
-        { replay: () => "unknown", binding: () => "unknown" },
-        false
-      ) !== "proven"
-    )
-      return false;
+    if (++eager > 1 || !isClosedInitializer(initializer)) return false;
   }
   return eager === 1;
 }
@@ -221,15 +266,7 @@ function isClosedOnlyCssBinding(
     binding.referencePaths.some((reference) => !isInside(reference, use))
   )
     return false;
-  const initializer = binding.path.get("init");
-  return (
-    initializer.isExpression() &&
-    proveEvaluationOrder(
-      initializer,
-      { replay: () => "unknown", binding: () => "unknown" },
-      false
-    ) === "proven"
-  );
+  return isClosedInitializer(binding.path.get("init"));
 }
 
 function isEarlierStaticBlockBinding(
@@ -496,7 +533,10 @@ export function planExtractionBindings(
   const bindings: Binding[] = [];
   const branches = new Map<t.Node, readonly string[]>();
   let runtimeBinding: Binding | undefined;
-  const collect = (binding: Binding) => {
+  const collect = (
+    binding: Binding,
+    read?: NodePath<t.Identifier | t.JSXIdentifier>
+  ) => {
     const root = getRoot(binding.path);
     if (
       !root.isStatement() ||
@@ -513,6 +553,11 @@ export function planExtractionBindings(
     requiredDeclarators.add(binding.path.node);
     const selected = capturesSelectedDeclarators(program, root);
     const visitKey = selected ? binding.path.node : root.node;
+    if (selected && read) {
+      const writes = precedingOwnDataWrites(binding, root, read);
+      if (!writes) runtimeBinding ??= binding;
+      else for (const write of writes) collect(write);
+    }
     if (completed.has(visitKey) || visited.has(visitKey)) return;
 
     // Generated imports already have a local alias in this sidecar. Their
@@ -539,11 +584,6 @@ export function planExtractionBindings(
       if (declared && isInside(declared.path, root)) bindings.push(declared);
     }
 
-    if (selected) {
-      const write = adjacentOwnDataWrite(binding, root);
-      if (write) collect(write);
-    }
-
     visitExecutedReferences(
       selected ? binding.path : root,
       analysis,
@@ -555,7 +595,7 @@ export function planExtractionBindings(
           dependency &&
           !isInside(dependency.path, selected ? binding.path : root)
         )
-          collect(dependency);
+          collect(dependency, reference);
       }
     );
     if (
@@ -566,7 +606,7 @@ export function planExtractionBindings(
   visitExecutedReferences(path, analysis, branches, (reference) => {
     const binding = reference.scope.getBinding(reference.node.name);
 
-    if (binding && !isInside(binding.path, path)) collect(binding);
+    if (binding && !isInside(binding.path, path)) collect(binding, reference);
   });
   const copiedSiblingEffects: NodePath<t.CallExpression>[] = [];
   const initializerDependencies = new Map<

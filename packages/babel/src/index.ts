@@ -40,6 +40,28 @@ import {
   finishCompilerClassStrategies
 } from "./optimizations/compilerClassStrategies.js";
 
+// Babel explodes each effective visitor before merging them, preserving
+// plugin order within the pass. A later exit visitor can publish a new reader.
+function hasLaterProgramExit(
+  plugins: readonly unknown[],
+  ownPost: unknown
+): boolean {
+  type EffectivePlugin = {
+    post?: unknown;
+    visitor?: { exit?: unknown; Program?: { exit?: unknown } };
+  };
+  const effective = plugins as readonly EffectivePlugin[];
+  const owner = effective.findIndex(({ post }) => post === ownPost);
+  return effective
+    .slice(owner + 1)
+    .some(({ visitor }) =>
+      [visitor?.exit, visitor?.Program?.exit].some(
+        (exit) =>
+          typeof exit === "function" || (Array.isArray(exit) && exit.length > 0)
+      )
+    );
+}
+
 export function minchoBabelPlugin(): PluginObj<PluginState> {
   const started = new WeakMap<PluginState, number>();
   const originalModuleRequests = new WeakMap<
@@ -47,8 +69,17 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
     OriginalModuleRequests
   >();
 
+  const deferredCleanup = new WeakMap<PluginState, () => void>();
+  const finishedExtraction = new WeakSet<PluginState>();
+  const finishDeferredCleanup = function (this: PluginState) {
+    // This phase is reached after all visitors in the pass. In the absence
+    // of any configured post or generator, the final Program decides liveness.
+    deferredCleanup.get(this)?.();
+    deferredCleanup.delete(this);
+  };
   return {
     name: "mincho-babel-plugin",
+    post: finishDeferredCleanup,
     visitor: {
       Program: {
         enter(path, state) {
@@ -110,6 +141,7 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
         },
 
         exit(path, state) {
+          finishedExtraction.add(state);
           assertExtractionPublications(path);
           postprocess(path, state);
           finishCapturedAuthoringOwners(path);
@@ -126,44 +158,57 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
             pruneRecipeMetadata(path);
           }
 
-          const optionalSites = state.opts.stageCommonJsRuntimeRequests
-            ? (state.file.metadata.minchoOptionalCommonJsSites = [])
-            : undefined;
-          const configuredPost = hasConfiguredPostHook(state.file.opts);
-          removeUnusedExtractedImports(
-            path,
-            originalModuleRequests.get(state),
-            optionalSites,
-            // Later plugins may create readers before emission as well as
-            // during generation. Keep candidates for one final read check.
-            configuredPost || hasConfiguredGeneratorOverride(state.file.opts)
-              ? {
-                  cleanup: state.opts.stageEsmGeneratorImports
-                    ? (state.file.metadata.minchoOptionalEsmImports = {
-                        sites: [],
-                        requests: []
-                      })
-                    : undefined
-                }
-              : undefined,
-            !optionalSites && configuredPost
-          );
-          removeUnusedJsxCssPropCssModuleImports(path);
-          removeUnusedGeneratedImports(path);
-          compactRecipes(path, {
-            ...state.opts.optimize,
-            bundleSize: state.opts.bundleSize
-          });
+          const canPublishAfterVisitors =
+            hasConfiguredPostHook(state.file.opts, finishDeferredCleanup) ||
+            hasConfiguredGeneratorOverride(state.file.opts);
+          const finish = () => {
+            const optionalSites = state.opts.stageCommonJsRuntimeRequests
+              ? (state.file.metadata.minchoOptionalCommonJsSites = [])
+              : undefined;
+            removeUnusedExtractedImports(
+              path,
+              originalModuleRequests.get(state),
+              optionalSites,
+              canPublishAfterVisitors
+                ? {
+                    cleanup: state.opts.stageEsmGeneratorImports
+                      ? (state.file.metadata.minchoOptionalEsmImports = {
+                          sites: [],
+                          requests: []
+                        })
+                      : undefined
+                  }
+                : undefined,
+              !optionalSites && canPublishAfterVisitors
+            );
+            removeUnusedJsxCssPropCssModuleImports(path);
+            removeUnusedGeneratedImports(path);
+            compactRecipes(path, {
+              ...state.opts.optimize,
+              bundleSize: state.opts.bundleSize
+            });
 
-          const stagedEsm = state.file.metadata.minchoOptionalEsmImports;
-          if (stagedEsm?.sites.length)
-            for (const node of path.node.body)
-              if (
-                node.type === "ImportDeclaration" ||
-                node.type === "ExportNamedDeclaration" ||
-                node.type === "ExportAllDeclaration"
-              )
-                stagedEsm.requests.push(t.cloneNode(node));
+            const stagedEsm = state.file.metadata.minchoOptionalEsmImports;
+            if (stagedEsm?.sites.length)
+              for (const node of path.node.body)
+                if (
+                  node.type === "ImportDeclaration" ||
+                  node.type === "ExportNamedDeclaration" ||
+                  node.type === "ExportAllDeclaration"
+                )
+                  stagedEsm.requests.push(t.cloneNode(node));
+          };
+          if (
+            !canPublishAfterVisitors &&
+            hasLaterProgramExit(
+              state.file.opts.plugins ?? [],
+              finishDeferredCleanup
+            )
+          )
+            deferredCleanup.set(state, () => {
+              if (path.node === state.file.ast.program) finish();
+            });
+          else finish();
 
           const start = started.get(state);
 
@@ -183,6 +228,9 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
       },
 
       CallExpression(path, state) {
+        // Babel can requeue children inserted by later Program.exit visitors.
+        // The sidecar is already published; those calls are runtime readers.
+        if (finishedExtraction.has(state)) return;
         analyzeDefineRulesCxConditionsCallExpression(path, state);
 
         if (path.isCallExpression()) {

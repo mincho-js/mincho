@@ -31,7 +31,8 @@ export interface OriginalModuleRequests {
 
 function hasConfiguredHook(
   options: unknown,
-  hook: "generatorOverride" | "post"
+  hook: "generatorOverride" | "post",
+  ownHook?: unknown
 ): boolean {
   const effective = options as
     | {
@@ -47,7 +48,8 @@ function hasConfiguredHook(
       plugin !== null &&
       typeof plugin === "object" &&
       typeof (plugin as Partial<Record<typeof hook, unknown>>)[hook] ===
-        "function"
+        "function" &&
+      (plugin as Partial<Record<typeof hook, unknown>>)[hook] !== ownHook
   );
 }
 
@@ -55,8 +57,11 @@ export function hasConfiguredGeneratorOverride(options: unknown): boolean {
   return hasConfiguredHook(options, "generatorOverride");
 }
 
-export function hasConfiguredPostHook(options: unknown): boolean {
-  return hasConfiguredHook(options, "post");
+export function hasConfiguredPostHook(
+  options: unknown,
+  ownHook?: unknown
+): boolean {
+  return hasConfiguredHook(options, "post", ownHook);
 }
 
 const relativeRequest = /^\.{1,2}\//;
@@ -192,27 +197,32 @@ export function selectedRuntimeDependencies(
 ) {
   const esmSources = new Set<string>();
   const loads = new Map<t.CallExpression, { source: string; order: number }>();
+  const liveRelativeLoads: t.CallExpression[] = [];
+  const isIgnored = (path: NodePath) =>
+    ignored?.size &&
+    (ignored.has(path.node) ||
+      path.findParent((parent) => ignored.has(parent.node)));
   const lastUse = new Map<string, number>();
   const deferredReads = new Map<string, Map<string, ModuleReference>>();
   let order = 0;
   const visit = (path: NodePath) => {
     order++;
-    if (path.isCallExpression() && requests?.has(path.node)) {
+    if (path.isCallExpression() && (requests?.has(path.node) || normalized)) {
       const source = getStaticCssEvalLiteralRequireImportPath(
         path.node,
         path.scope
       );
-      if (source && isEagerProgramExecution(path))
+      if (source && isEagerProgramExecution(path)) {
+        // The staged candidate's own initializer is an order anchor, even
+        // when its binding is dead. Earlier observers, however, must still
+        // exist in the final Program and outside any discarded declaration.
+        if (normalized && relativeRequest.test(source) && !isIgnored(path))
+          liveRelativeLoads.push(path.node);
         loads.set(path.node, { source, order });
+      }
     }
     observeSelectedRuntimeConsumption(path, extractCalls, (reference, kind) => {
-      if (
-        reference.members.includes(null) ||
-        (ignored?.size &&
-          (ignored.has(path.node) ||
-            path.findParent((parent) => ignored.has(parent.node))))
-      )
-        return;
+      if (reference.members.includes(null) || isIgnored(path)) return;
       const ordered =
         relativeRequest.test(reference.source) && isEagerProgramExecution(path);
       if (reference.kind === "require") {
@@ -241,7 +251,7 @@ export function selectedRuntimeDependencies(
     deferredReads,
     observesAfter(
       requests: readonly t.CallExpression[],
-      earlier: readonly t.CallExpression[],
+      earlier: readonly t.CallExpression[] = liveRelativeLoads,
       isProvenDeferredData?: (reference: ModuleReference) => boolean
     ) {
       return requests.some((request) => {
@@ -600,7 +610,6 @@ export function removeUnusedExtractedImports(
         ...(property ? { property } : {}),
         members: reference.members,
         requests,
-        earlier,
         source: reference.source,
         later:
           originalOrder === undefined
