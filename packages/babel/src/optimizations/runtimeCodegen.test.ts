@@ -61,13 +61,15 @@ function analyze(source: string, modules: Record<string, string> = {}) {
 
 describe("runtime code generation", () => {
   it.each([
-    ["esm", false],
-    ["esm", true],
-    ["cjs", false],
-    ["cjs", true]
+    ["esm", false, false],
+    ["esm", true, false],
+    ["esm", true, true],
+    ["esm", false, true],
+    ["cjs", false, false],
+    ["cjs", true, false]
   ] as const)(
-    "finishes configured %s readers before deciding an extracted binding is dead (%s)",
-    async (format, configured) => {
+    "finishes configured %s readers before deciding an extracted binding is dead (reader=%s, separate pass=%s)",
+    async (format, configured, separate) => {
       const esm = format === "esm";
       const extension = esm ? "mjs" : "cjs";
       const source = esm
@@ -119,8 +121,18 @@ describe("runtime code generation", () => {
           babelrc: false,
           plugins: [
             [minchoBabelPlugin(), options],
-            ...(configured ? [plugin] : [])
-          ]
+            ...(configured && !separate ? [plugin] : [])
+          ],
+          ...(separate
+            ? {
+                passPerPreset: true,
+                presets: [
+                  () => ({
+                    plugins: [configured ? plugin : () => ({ visitor: {} })]
+                  })
+                ]
+              }
+            : {})
         })!.code!;
         const { result } = options;
         expect(visits).toBe(configured ? 1 : 0);
@@ -322,9 +334,9 @@ describe("runtime code generation", () => {
       true
     ],
     [
-      "dynamic import with a separately referenced options object",
+      "dynamic import with its existing options field reassigned to another empty record",
       'const options = {with:{}}; options.with = {}; export const load = () => import("@mincho-js/css", options);',
-      false
+      true
     ],
     [
       "dynamic import with empty options",

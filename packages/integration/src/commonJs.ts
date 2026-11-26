@@ -280,11 +280,7 @@ function reconcileEmittedCommonJsSites(
       ...site,
       declaration,
       ...(t.isObjectProperty(property) ? { property } : {}),
-      requests: requests.filter((call): call is t.CallExpression => !!call),
-      later: site.later.flatMap((entry) => {
-        const node = emittedRequests.get(entry.node);
-        return node ? [{ ...entry, node }] : [];
-      })
+      requests: requests.filter((call): call is t.CallExpression => !!call)
     });
   }
   return candidates;
@@ -554,14 +550,14 @@ export async function transformCommonJsToEsm(options: {
       live.add(node);
     });
     const kept = new Set<t.VariableDeclarator>();
+    let selected:
+      ReturnType<typeof internalSelectedRuntimeDependencies> | undefined;
     if (unchanged.some((site) => site.requests.length && !site.property)) {
       const ignored = new Set(
         unchanged.map((site) => site.property ?? site.declaration)
       );
       const requests = new Set(unchanged.flatMap((site) => site.requests));
       const extractCalls = staged.extractCalls;
-      let selected:
-        ReturnType<typeof internalSelectedRuntimeDependencies> | undefined;
       traverse(staged.ast, {
         Program(program) {
           selected = internalSelectedRuntimeDependencies(program, {
@@ -603,8 +599,7 @@ export async function transformCommonJsToEsm(options: {
     // A later eager child load can independently require the same initializer.
     // Check each live child against the existing runtime graph.
     const runtimeSource = staged.runtimeSource;
-    if (runtimeSource) {
-      const eager = new Set(owner.description.topLevelRequires);
+    if (runtimeSource && selected) {
       const runtimeViews = new Map<
         string,
         Awaited<ReturnType<typeof runtimeSource>>
@@ -612,8 +607,7 @@ export async function transformCommonJsToEsm(options: {
       for (const site of unchanged) {
         if (site.property || !live.has(site.declaration)) continue;
         const seen = new Set<string>();
-        for (const later of site.later) {
-          if (!live.has(later.node) || !eager.has(later.source)) continue;
+        for (const later of selected.eagerLoadsAfter(site.requests)) {
           const child = await resolveModule(owner.id, later.source);
           if (
             !child ||

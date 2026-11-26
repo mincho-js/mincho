@@ -160,6 +160,67 @@ describe("minchoBabelPlugin", () => {
     }
   );
 
+  it.each(["quoted", "expression", "duplicate"] as const)(
+    "keeps the winning %s ref for automatic JSX without an authored spread",
+    (variant) => {
+      const source = [
+        'const style = "style-a";',
+        "export function App() {",
+        '  return <div css={style} className="base" data-tail={mark("tail")} ' +
+          (variant === "duplicate" ? 'ref={mark("old")} ' : "") +
+          (variant === "expression"
+            ? `ref={mark("A\\n  B")} />;`
+            : 'ref="A\n  B" />;'),
+        "}"
+      ].join("\n");
+      const { code } = babelTransform(source, {
+        jsxCssProp: true,
+        optimize: { runtimeCodegen: false }
+      });
+      const run = (input: string) => {
+        const transpiled = transpileRuntimeJsx(input, "cjs", true);
+        expect(transpiled).toContain("react/jsx-runtime");
+        const module = { exports: {} as { App(): Record<string, unknown> } };
+        const trace: string[] = [];
+        new Function("module", "exports", "require", "mark", transpiled)(
+          module,
+          module.exports,
+          (specifier: string) => {
+            if (specifier === "@mincho-js/css/classname") return { cx };
+            expect(specifier).toBe("react/jsx-runtime");
+            return {
+              jsx(_tag: string, props: Record<string, unknown>) {
+                return props;
+              }
+            };
+          },
+          (marker: string) => {
+            trace.push(marker);
+            return marker;
+          }
+        );
+        return { props: module.exports.App(), trace };
+      };
+      const native = run(source);
+      expect(native.props.ref).toBe("A\n  B");
+      expect(run(code)).toEqual({
+        props: {
+          ref: native.props.ref,
+          className: "base style-a",
+          "data-tail": "tail"
+        },
+        trace: native.trace
+      });
+      expect(native.trace).toEqual(
+        variant === "duplicate"
+          ? ["tail", "old"]
+          : variant === "expression"
+            ? ["tail", "A\n  B"]
+            : ["tail"]
+      );
+    }
+  );
+
   it("normalizes quoted props and keeps precedence for an authored spread", () => {
     const props = runJsxCssPropRuntime(
       quotedStagedProps("{...{ id: 'spread' }}"),

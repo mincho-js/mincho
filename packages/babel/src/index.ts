@@ -40,26 +40,42 @@ import {
   finishCompilerClassStrategies
 } from "./optimizations/compilerClassStrategies.js";
 
-// Babel explodes each effective visitor before merging them, preserving
-// plugin order within the pass. A later exit visitor can publish a new reader.
-function hasLaterProgramExit(
-  plugins: readonly unknown[],
-  ownPost: unknown
-): boolean {
+// Babel normalizes effective same-pass plugins separately from pass-per-preset
+// plugins. This post runs after visitors in this pass, not after later passes.
+function configuredVisitorBoundaries(options: unknown, ownPost: unknown) {
   type EffectivePlugin = {
     post?: unknown;
-    visitor?: { exit?: unknown; Program?: { exit?: unknown } };
+    visitor?: Readonly<Record<string, unknown>> & {
+      exit?: unknown;
+      Program?: { exit?: unknown };
+    };
   };
-  const effective = plugins as readonly EffectivePlugin[];
-  const owner = effective.findIndex(({ post }) => post === ownPost);
-  return effective
-    .slice(owner + 1)
+  const { plugins = [], presets = [] } = options as {
+    plugins?: readonly EffectivePlugin[];
+    presets?: readonly { plugins?: readonly EffectivePlugin[] }[];
+  };
+  const passes = [plugins, ...presets.map((preset) => preset.plugins ?? [])];
+  const currentPass = passes.findIndex((pass) =>
+    pass.some(({ post }) => post === ownPost)
+  );
+  const current = passes[currentPass] ?? [];
+  const currentOwner = current.findIndex(({ post }) => post === ownPost);
+  const laterProgramExit = current
+    .slice(currentOwner + 1)
     .some(({ visitor }) =>
       [visitor?.exit, visitor?.Program?.exit].some(
         (exit) =>
           typeof exit === "function" || (Array.isArray(exit) && exit.length > 0)
       )
     );
+  const laterVisitorPass = passes
+    .slice(currentPass + 1)
+    .some((pass) =>
+      pass.some(({ visitor }) =>
+        Object.keys(visitor ?? {}).some((key) => !key.startsWith("_"))
+      )
+    );
+  return { laterProgramExit, laterVisitorPass };
 }
 
 export function minchoBabelPlugin(): PluginObj<PluginState> {
@@ -158,7 +174,10 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
             pruneRecipeMetadata(path);
           }
 
+          const { laterProgramExit, laterVisitorPass } =
+            configuredVisitorBoundaries(state.file.opts, finishDeferredCleanup);
           const canPublishAfterVisitors =
+            laterVisitorPass ||
             hasConfiguredPostHook(state.file.opts, finishDeferredCleanup) ||
             hasConfiguredGeneratorOverride(state.file.opts);
           const finish = () => {
@@ -198,13 +217,7 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
                 )
                   stagedEsm.requests.push(t.cloneNode(node));
           };
-          if (
-            !canPublishAfterVisitors &&
-            hasLaterProgramExit(
-              state.file.opts.plugins ?? [],
-              finishDeferredCleanup
-            )
-          )
+          if (!canPublishAfterVisitors && laterProgramExit)
             deferredCleanup.set(state, () => {
               if (path.node === state.file.ast.program) finish();
             });

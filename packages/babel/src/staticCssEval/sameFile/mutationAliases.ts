@@ -165,6 +165,11 @@ type ReturnedEffectInspector = {
   parameter?: ParameterReadInspector;
 };
 type UnresolvedEffect = (values: ObjectReference[]) => void;
+type NamedGetEffects = {
+  /** An unresolved own descriptor leaves a prototype getter only possible. */
+  inspect?: ReturnedEffectInspector;
+  unresolved: UnresolvedEffect;
+};
 
 function child(path: NodePath<t.Node>, key: string): NodePath<t.Node> {
   return path.get(key) as NodePath<t.Node>;
@@ -1287,6 +1292,20 @@ class ObjectReferences {
         }
         if (newerSetter && kind !== "get") return true;
         const data = !method ? child(property, "value") : undefined;
+        const definiteCallable =
+          (kind === "method" &&
+            method &&
+            !method.node.async &&
+            !method.node.generator) ||
+          ((data?.isFunctionExpression() ||
+            data?.isArrowFunctionExpression()) &&
+            !data.node.async &&
+            !data.node.generator);
+        const exactPrimitiveHook =
+          !iterator &&
+          definiteCallable &&
+          !openOwnSlot &&
+          this.freshOwnHookReceiver(origin, operand, symbol);
         // The exact own hook is still evaluated and inspected. The fallback
         // can only be omitted when GetMethod cannot produce a nullish result
         // for this fresh receiver and the other operand has no user effects.
@@ -1362,7 +1381,8 @@ class ObjectReferences {
                 origin,
                 inspectHook,
                 iterator ? [] : [{ origins: [], definitelyDefined: true }],
-                unresolved
+                unresolved,
+                exactPrimitiveHook
               );
             }
           }
@@ -1385,21 +1405,7 @@ class ObjectReferences {
             )
           );
         }
-        const definiteCallable =
-          (kind === "method" &&
-            method &&
-            !method.node.async &&
-            !method.node.generator) ||
-          ((data?.isFunctionExpression() ||
-            data?.isArrowFunctionExpression()) &&
-            !data.node.async &&
-            !data.node.generator);
-        return !(
-          counterpartSettled &&
-          definiteCallable &&
-          !openOwnSlot &&
-          this.freshOwnHookReceiver(origin, operand, symbol)
-        );
+        return !(counterpartSettled && exactPrimitiveHook);
       }
       return true;
     });
@@ -2320,7 +2326,7 @@ class ObjectReferences {
     name: string | null,
     seen = new Set<t.Node>(),
     ownOnly = false,
-    receiver?: ObjectReference[]
+    get?: NamedGetEffects
   ): ObjectReference[] {
     return this.selectProperties(
       objects,
@@ -2328,7 +2334,7 @@ class ObjectReferences {
       seen,
       ownOnly,
       name,
-      receiver
+      get
     );
   }
 
@@ -2338,14 +2344,18 @@ class ObjectReferences {
     seen: Set<t.Node>,
     ownOnly = false,
     name?: string | null,
-    receiver?: ObjectReference[]
+    get?: NamedGetEffects,
+    receiver?: ObjectReference
   ): ObjectReference[] {
     return objects.flatMap((reference) =>
       this.inReferenceFrame(reference, () => {
         this.visit();
 
         const object = reference.path;
-        if (reference.uncertainty) return [reference];
+        if (reference.uncertainty) {
+          get?.unresolved([reference]);
+          return [reference];
+        }
         if (reference.modulePrimitivePaths && name !== undefined) {
           if (
             name !== null &&
@@ -2413,7 +2423,7 @@ class ObjectReferences {
                 )
               : []
           );
-        const readReceiver = receiver ?? [reference];
+        const readReceiver = receiver ?? reference;
         // Opaque contents, including callable prototypes, need not come from
         // object literals. Keep their identity when following nested aliases.
         if (
@@ -2465,12 +2475,15 @@ class ObjectReferences {
         }
 
         if (object.isObjectExpression()) {
+          let unknownDescriptor = false;
           if (name !== undefined && name !== null) {
+            if (get) this.visit(object.node.properties.length);
             const selected = selectObjectLiteralMember(
               object.node,
               name,
               ownOnly
             );
+            unknownDescriptor = selected.kind === "unknown";
             if (selected.kind === "missing") return [];
             if (selected.kind === "prototype") {
               const prototype = this.resolve(
@@ -2481,35 +2494,60 @@ class ObjectReferences {
               // this is a possible alias, not proof of an own data property.
               return inherit([
                 ...(name === "__proto__" ? prototype : []),
-                ...this.select(prototype, name, next, false, readReceiver)
+                ...this.selectProperties(
+                  prototype,
+                  accepts,
+                  next,
+                  false,
+                  name,
+                  get,
+                  readReceiver
+                )
               ]);
             }
-            if (
-              selected.kind === "property" &&
-              !this.mayDelete(reference, name)
-            ) {
+            if (selected.kind === "property") {
               const property = child(object, selected.path);
-              if (property.isObjectMethod({ kind: "get" }))
-                return inherit(
-                  this.getterReturns(
+              // Get uses the original receiver even when the selected
+              // descriptor and its lexical frame belong to the prototype.
+              if (get && property.isObjectMethod({ kind: "get" })) {
+                if (get.inspect)
+                  this.inspectReturnedEffect(
+                    reference,
                     property,
-                    next,
-                    property.parentPath.node === object.node
-                      ? readReceiver
-                      : [
-                          {
-                            path: property.parentPath as NodePath<t.ObjectExpression>
-                          }
-                        ]
-                  )
+                    get.inspect,
+                    readReceiver,
+                    [],
+                    get.unresolved
+                  );
+                else
+                  get.unresolved([
+                    { ...reference, path: property },
+                    readReceiver
+                  ]);
+              }
+              if (!this.mayDelete(reference, name)) {
+                if (property.isObjectMethod({ kind: "get" }))
+                  return inherit(
+                    this.getterReturns(
+                      property,
+                      next,
+                      property.parentPath.node === object.node
+                        ? [readReceiver]
+                        : [
+                            {
+                              path: property.parentPath as NodePath<t.ObjectExpression>
+                            }
+                          ]
+                    )
+                  );
+                return inherit(
+                  property.isObjectProperty()
+                    ? this.resolve(property.get("value"), next)
+                    : property.isObjectMethod({ kind: "method" })
+                      ? [{ path: property }]
+                      : []
                 );
-              return inherit(
-                property.isObjectProperty()
-                  ? this.resolve(property.get("value"), next)
-                  : property.isObjectMethod({ kind: "method" })
-                    ? [{ path: property }]
-                    : []
-              );
+              }
             }
           }
           return inherit(
@@ -2539,6 +2577,9 @@ class ObjectReferences {
                     next,
                     false,
                     name,
+                    unknownDescriptor && get
+                      ? { unresolved: get.unresolved }
+                      : get,
                     readReceiver
                   )
                 ];
@@ -2557,8 +2598,14 @@ class ObjectReferences {
               if (
                 property.isObjectMethod({ kind: "get" }) &&
                 accepts(propertyName(property.node))
-              )
-                return this.getterReturns(property, next, readReceiver);
+              ) {
+                if (get && unknownDescriptor)
+                  get.unresolved([
+                    { ...reference, path: property },
+                    readReceiver
+                  ]);
+                return this.getterReturns(property, next, [readReceiver]);
+              }
 
               return [];
             })
@@ -4154,18 +4201,19 @@ function analyzeAliasedMutationUnchecked(
           observeComputedKey(site, key, false, activeOrigin);
       }
       const name = selectedMemberName(property);
-      references.inspectOwnGetters(
-        origins,
-        returnedEffects,
-        unresolved,
-        name ?? undefined
-      );
-      if (name !== null) excludedNames.add(name);
-
       const childPattern = property.get("value");
-      if (!bindingPatternReadsSource(childPattern.node)) continue;
-      if (name === null) unresolved(origins);
-      else inspectNested(childPattern, references.select(origins, name));
+      if (name === null) {
+        references.inspectOwnGetters(origins, returnedEffects, unresolved);
+        if (bindingPatternReadsSource(childPattern.node)) unresolved(origins);
+      } else {
+        excludedNames.add(name);
+        const values = references.select(origins, name, undefined, false, {
+          inspect: returnedEffects,
+          unresolved
+        });
+        if (bindingPatternReadsSource(childPattern.node))
+          inspectNested(childPattern, values);
+      }
     }
   };
 
@@ -4366,7 +4414,12 @@ function analyzeAliasedMutationUnchecked(
     steps = planEvaluation(path).steps,
     receipts?: OperandReceipts
   ) => {
-    if (sourceRuleTargets.size === 0 || isProvablyUnexecuted(path)) return;
+    if (
+      sourceRuleTargets.size === 0 ||
+      isProvablyUnexecuted(path) ||
+      (!activeOrigin && hasDormantLocalOwner(path))
+    )
+      return;
     const abstractEquality =
       path.isBinaryExpression() &&
       (path.node.operator === "==" || path.node.operator === "!=");
