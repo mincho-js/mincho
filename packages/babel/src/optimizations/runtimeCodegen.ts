@@ -108,6 +108,14 @@ function observeSelectedRuntimeConsumption(
         origin: ModuleReference
       ) => {
         for (const property of pattern.properties) {
+          if (t.isRestElement(property)) {
+            // CopyDataProperties consumes the underlying receiver even when
+            // no subsequent reference points back to it. A plain namespace
+            // has no user getter; a member descriptor or CJS export can.
+            if (origin.kind !== "import" || origin.members.length)
+              observe(origin, "access");
+            continue;
+          }
           if (!t.isObjectProperty(property)) continue;
           const member = staticPropertyName(property.key, property.computed);
           if (member === null) continue;
@@ -832,6 +840,18 @@ export function matchingDynamicRuntimeRequests(
 ): ReadonlySet<string> {
   const dynamicRequests = new Set<string>();
   if (firstOrdinarySources.size) {
+    const importOperands = (path: NodePath<t.Node>) => {
+      if (
+        path.isCallExpression() &&
+        t.isImport(path.node.callee) &&
+        path.node.arguments.length <= 2
+      ) {
+        const [source] = path.get("arguments");
+        return { source, options: path.node.arguments[1] };
+      }
+      if (path.isImportExpression() && path.node.phase == null)
+        return { source: path.get("source"), options: path.node.options };
+    };
     const evaluatesToUndefined = (path: NodePath<t.Node>, node: t.Node) =>
       (t.isIdentifier(node, { name: "undefined" }) &&
         !path.scope.getBinding("undefined")) ||
@@ -840,7 +860,8 @@ export function matchingDynamicRuntimeRequests(
       t.isUnaryExpression(node, { operator: "void" });
     const hasEmptyOptions = (
       path: NodePath<t.Node>,
-      node: t.Node | null | undefined
+      node: t.Node | null | undefined,
+      target: string
     ) => {
       if (node == null || evaluatesToUndefined(path, node)) return true;
       if (t.isIdentifier(node)) {
@@ -859,16 +880,20 @@ export function matchingDynamicRuntimeRequests(
         )
           return false;
         const initializer = declaration.node.init;
-        if (!hasEmptyOptions(declaration, initializer)) return false;
-        // Every reachable value is still empty when the fresh object is only
-        // read by this import or written directly to its existing own field
-        // with another empty record. Do not move either operation.
+        if (!hasEmptyOptions(declaration, initializer, target)) return false;
+        // The same import operation can read this record from more than one
+        // site. Only exact matching requests or a known empty own-field store
+        // keep it unescaped and empty; leave each authored evaluation in place.
         const hasOwnWith = initializer.properties.length === 1;
         return (
           binding.referencePaths.some((reference) => reference.node === node) &&
           binding.referencePaths.every((reference) => {
             if (reference.node === node) return true;
-            const member = reference.parentPath;
+            const parent = reference.parentPath;
+            const request = parent && importOperands(parent);
+            if (request?.options === reference.node)
+              return immutableRequestName(request.source) === target;
+            const member = parent;
             if (
               !hasOwnWith ||
               !member?.isMemberExpression({ computed: false }) ||
@@ -937,28 +962,17 @@ export function matchingDynamicRuntimeRequests(
       if (initializer.isExpression() && !initializer.isIdentifier())
         return closedRuntimeString(initializer);
     };
-    const retainDynamicRequest = (
-      path: NodePath<t.Node>,
-      source: NodePath<t.Node> | undefined
-    ) => {
-      if (isProvablyUnexecuted(path)) return;
-      const value = immutableRequestName(source);
-      if (value !== undefined && firstOrdinarySources.has(value))
-        dynamicRequests.add(JSON.stringify([value, null, []]));
-    };
     program.traverse({
-      CallExpression(path) {
-        if (!t.isImport(path.node.callee)) return;
-        const [source] = path.get("arguments");
+      "CallExpression|ImportExpression"(path) {
+        const request = importOperands(path);
+        if (!request || isProvablyUnexecuted(path)) return;
+        const value = immutableRequestName(request.source);
         if (
-          path.node.arguments.length <= 2 &&
-          hasEmptyOptions(path, path.node.arguments[1])
+          value !== undefined &&
+          firstOrdinarySources.has(value) &&
+          hasEmptyOptions(path, request.options, value)
         )
-          retainDynamicRequest(path, source);
-      },
-      ImportExpression(path) {
-        if (path.node.phase == null && hasEmptyOptions(path, path.node.options))
-          retainDynamicRequest(path, path.get("source"));
+          dynamicRequests.add(JSON.stringify([value, null, []]));
       }
     });
   }

@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { transformSync, types as t } from "@babel/core";
 import type { PluginObj } from "@babel/core";
 import { transformSync as compileModule } from "esbuild";
+import { babelTransform } from "../testUtils/plugin.js";
 import { minchoBabelPlugin } from "../index.js";
 import type { PluginOptions } from "../types.js";
 
@@ -65,6 +66,96 @@ function extract<T>(
     values: run(cssStub) as unknown[]
   };
 }
+
+describe("selected compound CommonJS declarators", () => {
+  const loadCss = '{css} = require("@mincho-js/css")';
+  const palette = 'palette = {color: "red"}';
+  const current = "exports.result = css({color: palette.color});";
+  const useClass = "exports.result = css({animationName: first});";
+  it.each([
+    [
+      "literal computed write",
+      `const ${palette}, gap = 2, updated = (palette["color"] = "green"), ${loadCss}; ${current}`,
+      ["class-green"],
+      { result: "class-green" }
+    ],
+    [
+      "different computed slot",
+      `const palette = {color: "red", size: 2}, updated = (palette["size"] = 4), ${loadCss}; ${current}`,
+      ["class-red"],
+      { result: "class-red" }
+    ],
+    [
+      "snapshot before a write",
+      `const ${loadCss}, ${palette}, prior = palette.color, updated = (palette.color = "green");
+       exports.original = css({color: prior}); exports.current = css({color: palette.color});`,
+      ["class-red", "class-green"],
+      { original: "class-red", current: "class-green" }
+    ],
+    [
+      "published compound initializer",
+      `const ${loadCss}, ${palette}, first = css(palette), dormant = () => observe(); ${useClass}`,
+      ["class-red", "animation-class-red"],
+      { result: "animation-class-red" }
+    ],
+    [
+      "separate published initializer",
+      `const ${loadCss}; const ${palette}; const first = css(palette); ${useClass}`,
+      ["class-red", "animation-class-red"],
+      { result: "animation-class-red" }
+    ]
+  ] as const)("%s", (_label, source, classes, expected) => {
+    const calls: string[] = [];
+    const css = (rule: { color?: string; animationName?: string }) => {
+      const name =
+        "animationName" in rule
+          ? "animation-" + rule.animationName
+          : "class-" + rule.color;
+      calls.push(name);
+      return name;
+    };
+    const native = {};
+    new Function("require", "exports", source)(() => ({ css }), native);
+    expect(native).toEqual(expected);
+    expect(calls).toEqual(classes);
+
+    calls.length = 0;
+    const {
+      code,
+      result: [artifact, sidecar]
+    } = babelTransform(source, {}, { sourceType: "script" });
+    const published = { exports: {} };
+    new Function(
+      "module",
+      "exports",
+      "require",
+      compileModule(sidecar, { format: "cjs" }).code
+    )(published, published.exports, (name: string) => {
+      expect(name).toBe("@mincho-js/css");
+      return { css };
+    });
+    expect(calls).toEqual(classes);
+    expect(sidecar).not.toMatch(/\b(?:gap|dormant|observe)\b/);
+    const runtime = {};
+    new Function("require", "exports", code)((name: string) => {
+      expect(name).toBe(artifact);
+      return published.exports;
+    }, runtime);
+    expect(runtime).toEqual(native);
+  });
+
+  it.each(["observer.color", "change(palette)"])(
+    "declines a write across an unproved initializer %s",
+    (gap) => {
+      const source = `const observer = {get color() {return "red";}};
+        const ${loadCss}, ${palette}, prior = ${gap}, updated = (palette.color = "green");
+        ${current}`;
+      expect(() =>
+        babelTransform(source, {}, { sourceType: "script" })
+      ).toThrow(/captures runtime binding palette/);
+    }
+  );
+});
 
 describe("closed try initializers consumed by finally", () => {
   it("extracts the actual guaranteed preceding native var value", () => {

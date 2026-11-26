@@ -169,6 +169,7 @@ type NamedGetEffects = {
   /** An unresolved own descriptor leaves a prototype getter only possible. */
   inspect?: ReturnedEffectInspector;
   unresolved: UnresolvedEffect;
+  selectedOwn?: (property: NodePath<t.Node>) => void;
 };
 
 function child(path: NodePath<t.Node>, key: string): NodePath<t.Node> {
@@ -760,7 +761,7 @@ class ObjectReferences {
     return nodes;
   }
 
-  keyHookCompletion(
+  conversionHookCompletion(
     slot: NodePath<t.Node> | undefined
   ): "primitive" | "fresh-object" | undefined {
     let value = slot?.isObjectProperty() ? slot.get("value") : slot;
@@ -1107,18 +1108,19 @@ class ObjectReferences {
     values: readonly ObjectReference[],
     inspect: ReturnedEffectInspector,
     unresolved: UnresolvedEffect,
-    call?:
-      NodePath<t.CallExpression | t.OptionalCallExpression> | "property-key"
+    call?: NodePath<t.CallExpression | t.OptionalCallExpression> | "conversion"
   ): void {
     const args =
-      call && call !== "property-key" ? this.observedInvocation(call) : [];
+      call && call !== "conversion" ? this.observedInvocation(call) : [];
     for (const value of values)
       this.inspectObservedCallable(
         value,
         receiver,
         inspect,
         args,
-        unresolved,
+        call === "conversion"
+          ? (candidates) => unresolved([receiver, ...candidates])
+          : unresolved,
         !!call
       );
   }
@@ -1439,61 +1441,52 @@ class ObjectReferences {
     return "unknown";
   }
 
-  inspectOwnGetters(
+  inspectGetters(
     origins: readonly ObjectReference[],
-    inspect: ReturnedEffectInspector,
-    unresolved: UnresolvedEffect,
-    selectedName?: string,
+    get: NamedGetEffects,
+    ownOnly: boolean,
     excludedNames?: ReadonlySet<string>
   ): void {
-    for (const origin of origins) {
-      if (origin.uncertainty) {
-        if (origin.parameterFrame) unresolved([origin]);
-        continue;
-      }
-      if (!origin.path.isObjectExpression()) continue;
-      const seen = new Set<string>();
-      for (const getter of origin.path.get("properties").reverse()) {
+    for (const receiver of origins) {
+      const names = new Set<string>();
+      const visited = new Set<object>();
+      // An unknown name can select a getter from the delivered object's
+      // explicit prototype chain. CopyDataProperties visits only own keys.
+      const discover = (origin: ObjectReference) => {
         this.visit();
-        if (!getter.isObjectMethod({ kind: "get" })) continue;
-        const name = propertyName(getter.node);
-        if (name === null) {
-          unresolved([{ ...origin, path: getter }]);
-          continue;
+        if (origin.uncertainty) {
+          if (origin !== receiver || origin.parameterFrame)
+            get.unresolved([origin, receiver]);
+          return;
         }
-        if (
-          (selectedName !== undefined && selectedName !== name) ||
-          excludedNames?.has(name) ||
-          seen.has(name)
-        )
-          continue;
-        seen.add(name);
-        // The shared descriptor selector walks the source slots again for
-        // each name. Charge that pass to the existing analysis budget.
-        this.visit(origin.path.node.properties.length);
-        const selected = selectObjectLiteralMember(
-          origin.path.node,
-          name,
-          true
-        );
-        if (selected.kind === "unknown") {
-          unresolved([{ ...origin, path: getter }]);
-        } else if (
-          selected.kind === "property" &&
-          selected.property === getter.node
-        ) {
-          // Both an own selected member read and CopyDataProperties call
-          // the actual getter with its source receiver, not a data method.
-          this.inspectReturnedEffect(
-            origin,
-            getter,
-            inspect,
-            true,
-            [],
-            unresolved
-          );
+        if (!origin.path.isObjectExpression()) return;
+        const identity = this.identity(origin);
+        if (visited.has(identity)) return;
+        visited.add(identity);
+        for (const property of origin.path.get("properties")) {
+          this.visit();
+          if (
+            !ownOnly &&
+            property.isObjectProperty() &&
+            isObjectPrototypeSetter(property.node)
+          ) {
+            this.inReferenceFrame(origin, () => {
+              for (const prototype of this.resolve(property.get("value")))
+                discover(prototype);
+            });
+          }
+          if (!property.isObjectMethod({ kind: "get" })) continue;
+          const name = propertyName(property.node);
+          if (name === null)
+            get.unresolved([{ ...origin, path: property }, receiver]);
+          else if (!excludedNames?.has(name)) names.add(name);
         }
-      }
+      };
+      discover(receiver);
+      // Select from the original receiver so own data and paired accessors
+      // shadow exactly as they do for a known name.
+      for (const name of names)
+        this.select([receiver], name, undefined, ownOnly, get);
     }
   }
 
@@ -2526,6 +2519,7 @@ class ObjectReferences {
                   ]);
               }
               if (!this.mayDelete(reference, name)) {
+                if (readReceiver === reference) get?.selectedOwn?.(property);
                 if (property.isObjectMethod({ kind: "get" }))
                   return inherit(
                     this.getterReturns(
@@ -3242,13 +3236,11 @@ function analyzeAliasedMutationUnchecked(
               );
               if (selected === false) continue;
               if (selected === undefined && !isProvablyUnexecuted(assignment))
-                references.inspectOwnGetters(
-                  [origin],
-                  returnedEffects,
-                  (values) =>
-                    observeUnresolved(path, values, sourceRuleTargets),
-                  name
-                );
+                references.select([origin], name, undefined, false, {
+                  inspect: returnedEffects,
+                  unresolved: (values) =>
+                    observeUnresolved(path, values, sourceRuleTargets)
+                });
               references.inspectReturnedMember(
                 [origin],
                 name,
@@ -3982,29 +3974,19 @@ function analyzeAliasedMutationUnchecked(
 
   // Before conversion a local literal can still have its original slots, or
   // the last direct data writes. Any other use may have exposed the receiver.
-  const currentKeyWrites = (
-    key: NodePath<t.Node>,
+  const currentConversionWrites = (
+    operand: NodePath<t.Node>,
     object: NodePath<t.ObjectExpression>
   ) => {
     const writes = new Map<string, NodePath<t.AssignmentExpression>>();
-    references.countEffectNode(object.node.properties.length);
+    if (operand.node === object.node) return writes;
     if (
-      object.node.properties.some(
-        (property) =>
-          t.isSpreadElement(property) ||
-          propertyName(property) === null ||
-          isObjectPrototypeSetter(property)
-      )
+      !operand.isIdentifier() ||
+      evaluation.initializedConst(operand)?.node !== object.node
     )
       return;
-    if (key.node === object.node) return writes;
-    if (
-      !key.isIdentifier() ||
-      evaluation.initializedConst(key)?.node !== object.node
-    )
-      return;
-    const binding = key.scope.getBinding(key.node.name);
-    const read = key.getStatementParent();
+    const binding = operand.scope.getBinding(operand.node.name);
+    const read = operand.getStatementParent();
     const declaration = binding?.path.parentPath;
     if (
       !binding ||
@@ -4017,8 +3999,8 @@ function analyzeAliasedMutationUnchecked(
       ) ||
       read.parentPath !== declaration.parentPath ||
       typeof read.key !== "number" ||
-      key.getFunctionParent() !== declaration.getFunctionParent() ||
-      key.findParent((parent) => parent.isClass())
+      operand.getFunctionParent() !== declaration.getFunctionParent() ||
+      operand.findParent((parent) => parent.isClass())
     )
       return;
     const evidence = (storeEvidence ??= collectRuntimeSourceEvidence(program));
@@ -4030,7 +4012,7 @@ function analyzeAliasedMutationUnchecked(
       return;
     for (const use of evidence.references(binding)) {
       references.countEffectNode();
-      if (use.node === key.node) continue;
+      if (use.node === operand.node) continue;
       const member = use.parentPath;
       const store = member?.parentPath;
       const statement = store?.parentPath;
@@ -4049,7 +4031,8 @@ function analyzeAliasedMutationUnchecked(
       const name = memberName(member.node);
       if (name !== "toString" && name !== "valueOf") return;
       references.countEffectNode(object.node.properties.length);
-      const own = selectObjectLiteralMember(object.node, name, true);
+      // A missing own slot with an explicit prototype could dispatch a setter.
+      const own = selectObjectLiteralMember(object.node, name);
       if (
         own.kind !== "missing" &&
         !(
@@ -4064,6 +4047,83 @@ function analyzeAliasedMutationUnchecked(
         writes.set(name, store);
     }
     return writes;
+  };
+
+  const observeStoredConversion = (
+    site: NodePath<t.Node>,
+    receiver: ObjectReference,
+    name: string,
+    hint: "string" | "default" | "number",
+    unresolved: UnresolvedEffect
+  ) => {
+    for (const stored of storedMemberValues(site, [receiver], name, {})) {
+      references.inspectDeliveredCall(
+        receiver,
+        stored,
+        returnedEffects,
+        unresolved,
+        hint === "string" ? "conversion" : undefined
+      );
+      // An unproved binary/compound store can still supply a callable
+      // that writes through the saved receiver.
+      if (
+        hint !== "string" &&
+        stored.some((value) => !value.parameterFrame || value.uncertainty)
+      )
+        unresolved([receiver, ...stored]);
+    }
+  };
+
+  const observeOrdinaryConversion = (
+    site: NodePath<t.Node>,
+    operand: NodePath<t.Node>,
+    receiver: ObjectReference,
+    hint: "string" | "default" | "number",
+    unresolved: UnresolvedEffect
+  ): boolean => {
+    const object = receiver.path;
+    if (!object.isObjectExpression() || receiver.uncertainty) return false;
+    references.countEffectNode(object.node.properties.length);
+    const namedSlots = object.node.properties.every(
+      (property) =>
+        !t.isSpreadElement(property) && propertyName(property) !== null
+    );
+    // The existing binary observer handles receivers with open or symbol slots.
+    if (hint !== "string" && !namedSlots) return false;
+    let writes = namedSlots
+      ? currentConversionWrites(operand, object)
+      : undefined;
+    const names =
+      hint === "string" ? ["toString", "valueOf"] : ["valueOf", "toString"];
+    for (const name of names) {
+      const written = writes?.get(name)?.get("right");
+      let slot: NodePath<t.Node> | undefined = written;
+      const selected = written
+        ? references.resolve(written)
+        : references.select([receiver], name, undefined, false, {
+            inspect: returnedEffects,
+            unresolved,
+            selectedOwn: (property) => {
+              slot = property;
+            }
+          });
+      references.inspectDeliveredCall(
+        receiver,
+        selected,
+        returnedEffects,
+        unresolved,
+        "conversion"
+      );
+      if (!writes)
+        observeStoredConversion(site, receiver, name, hint, unresolved);
+
+      if (name === names[0] && writes) {
+        const completion = references.conversionHookCompletion(slot);
+        if (completion === "primitive") break;
+        if (completion !== "fresh-object") writes = undefined;
+      }
+    }
+    return true;
   };
 
   const observeComputedKey = (
@@ -4088,51 +4148,7 @@ function analyzeAliasedMutationUnchecked(
         if (receiver.parameterFrame) unresolved([receiver]);
         continue;
       }
-      if (!receiver.path.isObjectExpression()) continue;
-      let writes = currentKeyWrites(key, receiver.path);
-      for (const name of ["toString", "valueOf"] as const) {
-        const written = writes?.get(name)?.get("right");
-        if (!written)
-          references.inspectOwnGetters(
-            [receiver],
-            returnedEffects,
-            unresolved,
-            name
-          );
-        const selected = written
-          ? references.resolve(written)
-          : references.select([receiver], name, new Set(), true);
-        const invoke = (candidates: ObjectReference[]) =>
-          references.inspectDeliveredCall(
-            receiver,
-            candidates,
-            returnedEffects,
-            unresolved,
-            "property-key"
-          );
-        invoke(selected);
-        if (!writes)
-          for (const candidates of storedMemberValues(
-            site,
-            [receiver],
-            name,
-            {}
-          ))
-            invoke(candidates);
-
-        if (name === "toString" && writes) {
-          references.countEffectNode(receiver.path.node.properties.length);
-          const own = selectObjectLiteralMember(receiver.path.node, name, true);
-          const slot =
-            written ??
-            (own.kind === "property"
-              ? child(receiver.path, own.path)
-              : undefined);
-          const completion = references.keyHookCompletion(slot);
-          if (completion === "primitive") break;
-          if (completion !== "fresh-object") writes = undefined;
-        }
-      }
+      observeOrdinaryConversion(site, key, receiver, "string", unresolved);
     }
   };
 
@@ -4179,11 +4195,10 @@ function analyzeAliasedMutationUnchecked(
     for (const property of pattern.get("properties")) {
       references.countEffectNode();
       if (property.isRestElement()) {
-        references.inspectOwnGetters(
+        references.inspectGetters(
           origins,
-          returnedEffects,
-          unresolved,
-          undefined,
+          { inspect: returnedEffects, unresolved },
+          true,
           excludedNames
         );
         if (patternObservesDelivery(property.node.argument))
@@ -4203,7 +4218,11 @@ function analyzeAliasedMutationUnchecked(
       const name = selectedMemberName(property);
       const childPattern = property.get("value");
       if (name === null) {
-        references.inspectOwnGetters(origins, returnedEffects, unresolved);
+        references.inspectGetters(
+          origins,
+          { inspect: returnedEffects, unresolved },
+          false
+        );
         if (bindingPatternReadsSource(childPattern.node)) unresolved(origins);
       } else {
         excludedNames.add(name);
@@ -4376,10 +4395,14 @@ function analyzeAliasedMutationUnchecked(
       return;
     }
     if (copy?.after.node === operand.node && !isProvablyUnexecuted(path)) {
-      references.inspectOwnGetters(
+      references.inspectGetters(
         observedOperandOrigins(operand, activeOrigin),
-        returnedEffects,
-        (values) => observeUnresolved(path, values, sourceRuleTargets)
+        {
+          inspect: returnedEffects,
+          unresolved: (values) =>
+            observeUnresolved(path, values, sourceRuleTargets)
+        },
+        true
       );
       return;
     }
@@ -4438,61 +4461,62 @@ function analyzeAliasedMutationUnchecked(
         counterpartSettled = counterpart === "primitive";
       }
       const receipt = receipts?.get(step.path.node);
-      const values = references.inspectOwnSymbolHook(
+      const unresolved = (values: ObjectReference[]) =>
+        observeUnresolved(path, values, sourceRuleTargets);
+      const ordinary = references.inspectOwnSymbolHook(
         receipt?.values ?? observedOperandOrigins(step.path, activeOrigin),
         step.path,
         counterpartSettled,
         returnedEffects,
-        (values) => observeUnresolved(path, values, sourceRuleTargets)
+        unresolved
       );
-      for (const name of step.valueConversion
-        ? ["valueOf", "toString"]
-        : ["toString", "valueOf"]) {
-        if (step.valueConversion && receipts?.has(step.path.node))
-          for (const receiver of values) {
-            if (!receiver.path.isObjectExpression()) continue;
-            for (const stored of storedMemberValues(
+      for (const receiver of ordinary) {
+        if (
+          receipt &&
+          step.valueConversion &&
+          path.isBinaryExpression() &&
+          !receiver.parameterFrame &&
+          observeOrdinaryConversion(
+            path,
+            step.path,
+            receiver,
+            step.valueConversion.hint,
+            unresolved
+          )
+        )
+          continue;
+
+        for (const name of step.valueConversion
+          ? ["valueOf", "toString"]
+          : ["toString", "valueOf"]) {
+          if (
+            step.valueConversion &&
+            receipt &&
+            receiver.path.isObjectExpression()
+          )
+            observeStoredConversion(
               path,
+              receiver,
+              name,
+              step.valueConversion.hint,
+              unresolved
+            );
+          if (
+            step.valueConversion &&
+            name === "valueOf" &&
+            (!path.isBinaryExpression() || receipt?.hasStoredMember)
+          )
+            references.inspectReturnedMember(
               [receiver],
               name,
-              {}
-            )) {
-              const unresolved = (relevant: ObjectReference[]) =>
-                observeUnresolved(path, relevant, sourceRuleTargets);
-              references.inspectDeliveredCall(
-                receiver,
-                stored,
-                returnedEffects,
-                unresolved
-              );
-              // A stored callable without a proven invocation frame can
-              // still write through this exact receiver. Do not replay it.
-              if (
-                stored.some(
-                  (value) => !value.parameterFrame || value.uncertainty
-                )
-              )
-                unresolved([receiver, ...stored]);
-            }
-          }
-        // Ordinary coercion calls the selected method with the operand as
-        // receiver. A method may read this.rule without capturing rule itself.
-        if (
-          step.valueConversion &&
-          name === "valueOf" &&
-          (!path.isBinaryExpression() || receipt?.hasStoredMember)
-        )
-          references.inspectReturnedMember(
-            values,
-            name,
-            "method",
-            returnedEffects,
-            (candidates) =>
-              observeUnresolved(path, candidates, sourceRuleTargets),
-            undefined,
-            []
-          );
-        observeReturned(path, references.select(values, name));
+              "method",
+              returnedEffects,
+              unresolved,
+              undefined,
+              []
+            );
+          observeReturned(path, references.select([receiver], name));
+        }
       }
     }
   };

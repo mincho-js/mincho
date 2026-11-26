@@ -44,6 +44,7 @@ import {
 // plugins. This post runs after visitors in this pass, not after later passes.
 function configuredVisitorBoundaries(options: unknown, ownPost: unknown) {
   type EffectivePlugin = {
+    pre?: unknown;
     post?: unknown;
     visitor?: Readonly<Record<string, unknown>> & {
       exit?: unknown;
@@ -68,14 +69,16 @@ function configuredVisitorBoundaries(options: unknown, ownPost: unknown) {
           typeof exit === "function" || (Array.isArray(exit) && exit.length > 0)
       )
     );
-  const laterVisitorPass = passes
+  const laterPublicationPass = passes
     .slice(currentPass + 1)
     .some((pass) =>
-      pass.some(({ visitor }) =>
-        Object.keys(visitor ?? {}).some((key) => !key.startsWith("_"))
+      pass.some(
+        ({ pre, visitor }) =>
+          typeof pre === "function" ||
+          Object.keys(visitor ?? {}).some((key) => !key.startsWith("_"))
       )
     );
-  return { laterProgramExit, laterVisitorPass };
+  return { laterProgramExit, laterPublicationPass };
 }
 
 export function minchoBabelPlugin(): PluginObj<PluginState> {
@@ -174,10 +177,10 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
             pruneRecipeMetadata(path);
           }
 
-          const { laterProgramExit, laterVisitorPass } =
+          const { laterProgramExit, laterPublicationPass } =
             configuredVisitorBoundaries(state.file.opts, finishDeferredCleanup);
           const canPublishAfterVisitors =
-            laterVisitorPass ||
+            laterPublicationPass ||
             hasConfiguredPostHook(state.file.opts, finishDeferredCleanup) ||
             hasConfiguredGeneratorOverride(state.file.opts);
           const finish = () => {
