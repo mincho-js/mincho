@@ -73,7 +73,20 @@ function observeSelectedRuntimeConsumption(
   config: PreparedExtractCalls | undefined,
   observe: (reference: ModuleReference, kind: SelectedOperation) => void
 ): void {
-  const read = (receiver: ModuleReference, member: string) => {
+  const read = (
+    receiver: ModuleReference,
+    key: NodePath<t.Expression | t.PrivateName>,
+    computed: boolean
+  ) => {
+    const member =
+      staticPropertyName(key.node, computed) ?? closedRuntimeString(key);
+    if (member === undefined) {
+      // An unresolved selected key can invoke a CommonJS accessor. This
+      // receipt can retain initialization, never prove a specific value.
+      if (receiver.kind === "require")
+        observe({ ...receiver, members: [...receiver.members, null] }, "read");
+      return;
+    }
     const selected = { ...receiver, members: [...receiver.members, member] };
     // Reading a binding from an ESM namespace cannot invoke a user getter.
     if (
@@ -85,12 +98,12 @@ function observeSelectedRuntimeConsumption(
   };
   if (path.isMemberExpression() || path.isOptionalMemberExpression()) {
     if (isWriteTarget(path)) return;
-    const member = staticPropertyName(path.node.property, path.node.computed);
     const memberPath: NodePath<
       t.MemberExpression | t.OptionalMemberExpression
     > = path;
     const receiver = getModuleRuntimeDemandOrigin(memberPath.get("object"));
-    if (member !== null && receiver && !receiver.unsafe) read(receiver, member);
+    if (receiver && !receiver.unsafe)
+      read(receiver, memberPath.get("property"), memberPath.node.computed);
     return;
   }
 
@@ -104,11 +117,11 @@ function observeSelectedRuntimeConsumption(
       delivery.pattern?.isObjectPattern()
     ) {
       const readPattern = (
-        pattern: t.ObjectPattern,
+        pattern: NodePath<t.ObjectPattern>,
         origin: ModuleReference
       ) => {
-        for (const property of pattern.properties) {
-          if (t.isRestElement(property)) {
+        for (const property of pattern.get("properties")) {
+          if (property.isRestElement()) {
             // CopyDataProperties consumes the underlying receiver even when
             // no subsequent reference points back to it. A plain namespace
             // has no user getter; a member descriptor or CJS export can.
@@ -116,15 +129,17 @@ function observeSelectedRuntimeConsumption(
               observe(origin, "access");
             continue;
           }
-          if (!t.isObjectProperty(property)) continue;
-          const member = staticPropertyName(property.key, property.computed);
-          if (member === null) continue;
-          const selected = read(origin, member);
-          if (t.isObjectPattern(property.value))
-            readPattern(property.value, selected);
+          if (!property.isObjectProperty()) continue;
+          const selected = read(
+            origin,
+            property.get("key"),
+            property.node.computed
+          );
+          const value = property.get("value");
+          if (selected && value.isObjectPattern()) readPattern(value, selected);
         }
       };
-      readPattern(delivery.pattern.node, receiver);
+      readPattern(delivery.pattern, receiver);
     }
     return;
   }
@@ -132,19 +147,26 @@ function observeSelectedRuntimeConsumption(
   const target = invocationStep(path)?.invocation?.callee;
   if (!target) return;
   const tag = path.isTaggedTemplateExpression();
-  const reference = tag
-    ? getModuleRuntimeDemandOrigin(target)
-    : getModuleReference(target);
+  const reference =
+    tag || path.isNewExpression()
+      ? getModuleRuntimeDemandOrigin(target)
+      : getModuleReference(target);
   if (reference && !reference.unsafe)
     observe(reference, tag ? "access" : "call");
 }
 
-/** Only an observed, surviving callback can demand startup after the owner
- * returns. Merely defining a local read is not a runtime consumer. */
-function survivesDeferredCommonJsRead(path: NodePath): boolean {
-  if (isProvablyUnexecuted(path)) return false;
+/** A local read is consumed at a surviving direct call, or may be consumed
+ * after the owner returns if its callable was published. A declaration alone
+ * is neither. Keep lexical binding proof independent of the call's order. */
+function deferredCommonJsReadConsumer(path: NodePath):
+  | {
+      calls: NodePath[];
+      published: boolean;
+    }
+  | undefined {
+  if (isProvablyUnexecuted(path)) return;
   const owner = path.getFunctionParent();
-  if (!owner?.isFunction()) return false;
+  if (!owner?.isFunction()) return;
   const isPublished = (value: NodePath): boolean => {
     const assignment = value.parentPath;
     if (
@@ -159,7 +181,7 @@ function survivesDeferredCommonJsRead(path: NodePath): boolean {
     );
     return target.kind === "property" || target.kind === "module-replacement";
   };
-  if (isPublished(owner)) return true;
+  if (isPublished(owner)) return { calls: [], published: true };
 
   const declaration = owner.parentPath;
   const name = owner.isFunctionDeclaration()
@@ -169,15 +191,28 @@ function survivesDeferredCommonJsRead(path: NodePath): boolean {
         owner.key === "init"
       ? declaration.node.id.name
       : undefined;
-  if (!name) return false;
+  if (!name) return;
   const binding = declaration?.scope.getBinding(name);
   if (
     !binding?.constant ||
     (binding.path.node !== owner.node &&
       binding.path.node !== declaration?.node)
   )
-    return false;
-  return binding.referencePaths.some((reference) => isPublished(reference));
+    return;
+  return {
+    calls:
+      owner.node.async || owner.node.generator
+        ? []
+        : binding.referencePaths.flatMap((reference) => {
+            const call = reference.parentPath;
+            return (call?.isCallExpression() ||
+              call?.isOptionalCallExpression()) &&
+              invocationStep(call)?.invocation?.callee.node === reference.node
+              ? [call]
+              : [];
+          }),
+    published: binding.referencePaths.some(isPublished)
+  };
 }
 
 /** The require, initializer and selected operation must occur in that order.
@@ -214,9 +249,16 @@ export function selectedRuntimeDependencies(
       path.findParent((parent) => ignored.has(parent.node)));
   const lastUse = new Map<string, number>();
   const deferredReads = new Map<string, Map<string, ModuleReference>>();
+  const eagerPositions = new Map<t.Node, number>();
+  const anchoredReads: {
+    reference: ModuleReference;
+    call: NodePath;
+  }[] = [];
   let order = 0;
   const visit = (path: NodePath) => {
     order++;
+    if (path.isCallExpression() || path.isOptionalCallExpression())
+      eagerPositions.set(path.node, order);
     if (path.isCallExpression() && (requests?.has(path.node) || normalized)) {
       const source = getStaticCssEvalLiteralRequireImportPath(
         path.node,
@@ -234,22 +276,28 @@ export function selectedRuntimeDependencies(
       }
     }
     observeSelectedRuntimeConsumption(path, extractCalls, (reference, kind) => {
-      if (reference.members.includes(null) || isIgnored(path)) return;
+      if (
+        isIgnored(path) ||
+        (reference.members.includes(null) &&
+          !(kind === "read" && reference.kind === "require"))
+      )
+        return;
       const ordered =
         relativeRequest.test(reference.source) && isEagerProgramExecution(path);
       if (reference.kind === "require") {
-        if (normalized && path.isNewExpression()) return;
+        if (normalized && path.isNewExpression() && !ordered) return;
         if (kind !== "read")
           onCommonJsInvocation?.(reference, kind, path, ordered);
         if (ordered) lastUse.set(reference.source, order);
-        else if (
-          kind === "read" &&
-          relativeRequest.test(reference.source) &&
-          survivesDeferredCommonJsRead(path)
-        ) {
-          const members = deferredReads.get(reference.source) ?? new Map();
-          members.set(JSON.stringify(reference.members), reference);
-          deferredReads.set(reference.source, members);
+        else if (kind === "read" && relativeRequest.test(reference.source)) {
+          const consumer = deferredCommonJsReadConsumer(path);
+          for (const call of consumer?.calls ?? [])
+            anchoredReads.push({ reference, call });
+          if (consumer?.published) {
+            const members = deferredReads.get(reference.source) ?? new Map();
+            members.set(JSON.stringify(reference.members), reference);
+            deferredReads.set(reference.source, members);
+          }
         }
       } else if (ordered) esmSources.add(reference.source);
     });
@@ -258,6 +306,18 @@ export function selectedRuntimeDependencies(
     "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement|MemberExpression|OptionalMemberExpression|VariableDeclarator|AssignmentExpression":
       { exit: visit }
   });
+  for (const { reference, call } of anchoredReads) {
+    const position = eagerPositions.get(call.node);
+    if (
+      position !== undefined &&
+      isEagerProgramExecution(call) &&
+      !isIgnored(call)
+    )
+      lastUse.set(
+        reference.source,
+        Math.max(lastUse.get(reference.source) ?? -1, position)
+      );
+  }
   return {
     esmSources,
     deferredReads,

@@ -1005,8 +1005,9 @@ function prepareCxArgument(
     // elements can be lowered as scalar class values.
     prepareCxArgument(path.get("argument"), next, true);
   } else if (path.isConditionalExpression()) {
-    prepareCxArgument(path.get("consequent"), next, spreadOperand);
-    prepareCxArgument(path.get("alternate"), next, spreadOperand);
+    for (const branch of [path.get("consequent"), path.get("alternate")])
+      if (!isProvablyUnexecuted(branch))
+        prepareCxArgument(branch, next, spreadOperand);
   } else if (path.isLogicalExpression()) {
     if (path.node.operator === "||" && !spreadOperand) {
       const right = path.get("right");
@@ -1017,10 +1018,7 @@ function prepareCxArgument(
         return;
       }
       const left = unwrapCxArgument(path.get("left"));
-      if (
-        left === path.get("left") &&
-        left.isLogicalExpression({ operator: "||" })
-      ) {
+      if (left.isLogicalExpression({ operator: "||" })) {
         // Group the scalar chain to the right so each tested value uses the
         // same authored-truthiness lowering and the later operands stay lazy.
         path.replaceWith(
