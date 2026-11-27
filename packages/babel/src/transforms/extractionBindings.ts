@@ -11,6 +11,7 @@ import {
 } from "../staticCssEval/propertySelection.js";
 import {
   initializationDominatesRead,
+  isProvablyUnexecuted,
   proveEvaluationOrder
 } from "../extractionCalls/evaluation.js";
 import {
@@ -26,8 +27,11 @@ import {
 } from "../extractionCalls/replayAnalysis.js";
 import type { ProgramScope } from "../types.js";
 import { isSupportedStaticCssPrimitiveLiteral } from "../staticCssEval/sameFile/primitives.js";
+import { patternSelectionEnvironment } from "../jsxCssProp/patternExpressions.js";
+import { hasRuntimeBinding } from "../optimizations/runtimeSourceReference.js";
 
 interface ExtractionBindings {
+  applicationRoots?: ReadonlySet<t.Node>;
   completed: Set<t.Node>;
   names: Map<Binding, string>;
   owners: Map<string, Binding>;
@@ -35,6 +39,7 @@ interface ExtractionBindings {
   extractedReferences: WeakSet<t.Node>;
   executedBranches: WeakMap<t.Node, readonly string[]>;
   selectedRoots: WeakSet<t.VariableDeclaration>;
+  writeStatements: WeakSet<t.Node>;
   selfInitializers: WeakMap<t.VariableDeclarator, t.VariableDeclaration>;
   initializerDependencies: WeakMap<t.VariableDeclarator, t.VariableDeclarator>;
 }
@@ -56,6 +61,7 @@ function getState(program: ProgramScope): ExtractionBindings {
       extractedReferences: new WeakSet(),
       executedBranches: new WeakMap(),
       selectedRoots: new WeakSet(),
+      writeStatements: new WeakSet(),
       selfInitializers: new WeakMap(),
       initializerDependencies: new WeakMap()
     };
@@ -63,6 +69,13 @@ function getState(program: ProgramScope): ExtractionBindings {
   }
 
   return state;
+}
+
+export function protectApplicationRoots(
+  program: ProgramScope,
+  roots: ReadonlySet<t.Node>
+) {
+  getState(program).applicationRoots = roots;
 }
 
 function getRoot(path: NodePath<t.Node>): NodePath<t.Node> {
@@ -117,22 +130,150 @@ function isClosedInitializer(path: NodePath<t.Expression | null | undefined>) {
   );
 }
 
-/** Own only stores that reach this read within the compound declaration. */
+type DataWrite = Binding | NodePath<t.ExpressionStatement>;
+
+/** Only the write itself may execute again on the sidecar's private object. */
+function isOnlyWrite(expression: t.Node | null | undefined, write: t.Node) {
+  if (expression === write) return true;
+  if (!t.isCallExpression(expression) || expression.arguments.length !== 0)
+    return false;
+  const fn = expression.callee;
+  if (
+    !(t.isArrowFunctionExpression(fn) || t.isFunctionExpression(fn)) ||
+    fn.async ||
+    fn.generator ||
+    fn.params.length !== 0
+  )
+    return false;
+  const body = fn.body;
+  if (body === write) return true;
+  if (!t.isBlockStatement(body) || body.body.length !== 1) return false;
+  const [statement] = body.body;
+  return (
+    (t.isExpressionStatement(statement) && statement.expression === write) ||
+    (t.isReturnStatement(statement) && statement.argument === write)
+  );
+}
+
+function ownDataLiteral(node: t.Node): boolean {
+  if (isPrimitiveLiteral(node)) return true;
+  if (t.isArrayExpression(node))
+    return node.elements.every((item) => item !== null && ownDataLiteral(item));
+  return t.isObjectExpression(node) && literalDataFields(node) !== undefined;
+}
+
+// A slot can be a closed nested literal without being safe for coercion.
+function literalDataFields(object: t.ObjectExpression) {
+  const fields = new Map<string, boolean>();
+  for (const property of object.properties) {
+    if (
+      !t.isObjectProperty(property) ||
+      property.computed ||
+      !ownDataLiteral(property.value)
+    )
+      return;
+    const key = staticPropertyName(property.key, false);
+    if (key === null || key === "__proto__") return;
+    fields.set(key, isPrimitiveLiteral(property.value));
+  }
+  return fields;
+}
+
+function localAlias(value: NodePath<t.Node>): Binding | undefined {
+  const declaration = value.parentPath;
+  if (
+    !declaration?.isVariableDeclarator() ||
+    value.key !== "init" ||
+    !declaration.parentPath.isVariableDeclaration({ kind: "const" }) ||
+    !declaration.parentPath.parentPath.isProgram()
+  )
+    return;
+  const id = declaration.get("id");
+  if (!id.isIdentifier()) return;
+  const binding = id.scope.getBinding(id.node.name);
+  if (binding?.constant && binding.path === declaration) return binding;
+}
+
+function ownDataCopy(reference: NodePath<t.Node>, analysis: ReplayAnalysis) {
+  const call = reference.parentPath;
+  if (
+    !call?.isCallExpression() ||
+    call.node.arguments[0] !== reference.node ||
+    call.node.arguments.length !== 2
+  )
+    return;
+  // Only a discarded copy or an immutable local result is still private.
+  if (!call.parentPath.isExpressionStatement() && !localAlias(call)) return;
+  const source = call.node.arguments[1];
+  const callee = call.get("callee");
+  if (
+    !t.isObjectExpression(source) ||
+    !callee.isMemberExpression({ computed: false }) ||
+    !callee.get("object").isIdentifier({ name: "Object" }) ||
+    !callee.get("property").isIdentifier({ name: "assign" }) ||
+    hasRuntimeBinding(call, "Object")
+  )
+    return;
+  const program = call.scope.getProgramParent().path;
+  if (
+    !program.isProgram() ||
+    patternSelectionEnvironment(program, analysis.environment)
+      .prototypeMutationKeys == null
+  )
+    return;
+  const fields = literalDataFields(source);
+  if (fields) return { call, fields };
+}
+
+// Resolve only a stable, already initialized local alias. The consumer's
+// position stays attached to the read even across a chain of aliases.
+function capturedDataOwner(binding: Binding, analysis: ReplayAnalysis) {
+  let owner = binding;
+  while (owner.path.isVariableDeclarator()) {
+    const init = owner.path.get("init");
+    if (init.isObjectExpression()) return owner;
+    if (!init.isExpression() || localAlias(init) !== owner) return;
+    let source = init;
+    if (init.isCallExpression()) {
+      const first = init.get("arguments")[0];
+      if (!first?.isIdentifier() || !ownDataCopy(first, analysis)) return;
+      source = first;
+    }
+    if (!source.isIdentifier()) return;
+    const prior = source.scope.getBinding(source.node.name);
+    if (
+      !prior?.path.isVariableDeclarator() ||
+      !initializationDominatesRead(prior.path, source)
+    )
+      return;
+    owner = prior;
+  }
+}
+
+/** Follow private object identity through direct, immutable aliases. A handoff
+ * with no closed data operation remains an unknown effect at its position. */
 function precedingOwnDataWrites(
   binding: Binding,
   root: NodePath<t.Node>,
-  read: NodePath<t.Identifier | t.JSXIdentifier>
-): Binding[] | null {
+  read: NodePath<t.Identifier | t.JSXIdentifier>,
+  commonJsCall: boolean,
+  extraction: NodePath<t.Node>,
+  analysis: ReplayAnalysis
+): DataWrite[] | null {
   if (
     !binding.constant ||
     !binding.path.isVariableDeclarator() ||
     !t.isIdentifier(binding.path.node.id) ||
     !t.isObjectExpression(binding.path.node.init) ||
     !root.isVariableDeclaration({ kind: "const" }) ||
-    !isCompoundBuiltinCommonJs(root)
+    !root.parentPath.isProgram() ||
+    !(isCompoundBuiltinCommonJs(root) || commonJsCall)
   )
     return [];
 
+  // Creating a direct alias only captures the identity. Its value consumers
+  // are checked at their own locations.
+  if (localAlias(read)) return [];
   const member = read.parentPath;
   const readsMember =
     member?.isMemberExpression() && member.node.object === read.node;
@@ -141,74 +282,209 @@ function precedingOwnDataWrites(
     member.parentPath.isAssignmentExpression({ operator: "=" }) &&
     member.parentPath.node.left === member.node
   )
-    return []; // Forming the write reference does not read its old value.
-  const fields = new Set<string>();
-  for (const property of binding.path.node.init.properties) {
-    if (
-      !t.isObjectProperty(property) ||
-      property.computed ||
-      !t.isIdentifier(property.key) ||
-      property.key.name === "__proto__" ||
-      !isPrimitiveLiteral(property.value)
-    )
-      return [];
-    fields.add(property.key.name);
+    return [];
+  const name = readsMember
+    ? staticPropertyName(member.node.property, member.node.computed)
+    : null;
+  const fields = literalDataFields(binding.path.node.init);
+
+  const aliases = new Set([binding]);
+  const references: NodePath[] = [];
+  const copies = new Map<t.Node, NonNullable<ReturnType<typeof ownDataCopy>>>();
+  for (const owner of aliases) {
+    for (const ref of owner.referencePaths) {
+      const alias = localAlias(ref);
+      if (alias) {
+        aliases.add(alias);
+        continue;
+      }
+      const copy = ownDataCopy(ref, analysis);
+      if (copy) {
+        copies.set(ref.node, copy);
+        const result = localAlias(copy.call);
+        if (result) aliases.add(result);
+      }
+      references.push(ref);
+    }
   }
-  const ownField = (member: NodePath<t.Node | null | undefined>) => {
-    if (!member.isMemberExpression()) return null;
-    const receiver = member.get("object");
-    const name = staticPropertyName(member.node.property, member.node.computed);
-    return receiver.isIdentifier() &&
-      receiver.scope.getBinding(receiver.node.name) === binding &&
-      name !== null &&
-      fields.has(name)
-      ? name
+  references.sort((a, b) => (a.node.start ?? 0) - (b.node.start ?? 0));
+  const writes: DataWrite[] = [];
+  let previous = binding.path;
+  for (const reference of references) {
+    const slot = reference.parentPath;
+    if (!slot || reference.node === read.node) continue;
+    const receiver =
+      slot.isMemberExpression() && slot.node.object === reference.node;
+    const field = receiver
+      ? staticPropertyName(slot.node.property, slot.node.computed)
       : null;
-  };
-  const name = readsMember ? ownField(member) : null;
+    const use = slot.parentPath;
+    if (!use) return null;
+    const store =
+      receiver && use.isAssignmentExpression() && use.node.left === slot.node
+        ? use
+        : undefined;
+    const update = receiver && use.isUpdateExpression() ? use : undefined;
+    const copy = copies.get(reference.node);
+    if (
+      receiver &&
+      !store &&
+      !update &&
+      field !== null &&
+      fields?.get(field) === true &&
+      slot.isReferenced() &&
+      !use.isUnaryExpression({ operator: "delete" })
+    )
+      continue;
+    const write = store ?? update ?? copy?.call ?? slot;
+    if (isInside(read, write)) continue;
+    // The ordinary CSS consumer reads its argument synchronously.
+    if (
+      slot.isCallExpression() &&
+      slot.node.arguments.includes(reference.node as t.Expression)
+    ) {
+      const callee = getModuleReference(slot.get("callee"));
+      if (
+        callee?.source === "@mincho-js/css" &&
+        !callee.unsafe &&
+        callee.members.length === 1 &&
+        callee.members[0] === "css"
+      )
+        continue;
+    }
+    // Different keys are independent only on a closed private receiver.
+    // A setter or an unproved handoff can affect the selected key as well.
+    const closedWrite =
+      fields &&
+      (copy
+        ? [...copy.fields.keys()].every((key) => fields.has(key))
+        : field !== null &&
+          field !== "__proto__" &&
+          (store
+            ? isPrimitiveLiteral(store.node.right) &&
+              (store.node.operator === "=" || fields.get(field) === true)
+            : update && fields.get(field) === true));
+    const relevant =
+      !closedWrite ||
+      name === null ||
+      (copy ? copy.fields.has(name) : field === name);
 
-  const writes: Binding[] = [];
-  const siblings = root.get("declarations");
-  let previous = siblings.findIndex(({ node }) => node === binding.path.node);
-  if (previous < 0) return null;
-  for (let i = previous + 1; i < siblings.length; i++) {
-    const sibling = siblings[i]!;
-    const write = sibling.get("init");
-    if (!write.isAssignmentExpression({ operator: "=" })) continue;
-    const field = ownField(write.get("left"));
-    if (field === null) continue;
-
-    const relevant = name === null || field === name;
-    if (!initializationDominatesRead(sibling, read)) {
-      // A primitive read in an earlier initializer is already complete.
-      // A handoff of the object itself could still observe the later store.
-      if (name !== null && initializationDominatesRead(binding.path, read))
-        break;
+    // A publication already owns its arguments. It must not acquire a second
+    // owner just because another initializer also reads this object.
+    if (isExtractedReference(reference) || isInside(write, extraction))
+      continue;
+    const statement = write.findParent(
+      (parent) => parent.parentPath?.isProgram() === true
+    );
+    if (!statement) return null;
+    const consumer = read.findParent(
+      (parent) => parent.parentPath?.isProgram() === true
+    );
+    if (
+      !consumer ||
+      typeof statement.key !== "number" ||
+      typeof consumer.key !== "number"
+    )
+      return null;
+    const declaration = statement.isVariableDeclaration()
+      ? statement.get("declarations").find((d) => isInside(write, d))
+      : undefined;
+    if (declaration && isInside(read, declaration)) continue;
+    if (
+      statement.key > consumer.key ||
+      (declaration && !initializationDominatesRead(declaration, read))
+    ) {
       if (!relevant) continue;
+      // A scalar is a snapshot. The stock css call also consumes its rule
+      // immediately; another whole-object handoff could observe a later write.
+      const css =
+        read.parentPath === extraction && extraction.isCallExpression()
+          ? getModuleReference(extraction.get("callee"))
+          : undefined;
+      // A private data copy consumes its receiver at this point. Reads
+      // through its returned alias are checked separately at their own use.
+      const snapshot =
+        name !== null ||
+        copies.has(read.node) ||
+        (css?.source === "@mincho-js/css" &&
+          !css.unsafe &&
+          css.members.length === 1 &&
+          css.members[0] === "css");
+      if (snapshot && initializationDominatesRead(binding.path, read)) continue;
       return null;
     }
-
-    const id = sibling.get("id");
-    const owner = id.isIdentifier() && id.scope.getBinding(id.node.name);
-    // A closed initializer or a read of an initialized own primitive slot
-    // between writes cannot change the descriptor.
-    // Check the gap only when a later store might contribute to this read.
-    const proven =
-      owner &&
-      owner.path === sibling &&
-      isPrimitiveLiteral(write.node.right) &&
-      siblings.slice(previous + 1, i).every((gap) => {
-        const init = gap.get("init");
-        return (
-          gap.get("id").isIdentifier() &&
-          (ownField(init) !== null || isClosedInitializer(init))
+    // Only include operations that execute unconditionally before the read.
+    // A proven disjoint store can close a gap without entering the sidecar.
+    if (read.getFunctionParent() !== root.getFunctionParent()) return null;
+    const expression =
+      declaration?.node.init ??
+      (statement.isExpressionStatement()
+        ? statement.node.expression
+        : undefined);
+    if (isProvablyUnexecuted(write)) continue;
+    // Creating an unused local function never executes its body.
+    const localId = declaration?.get("id");
+    if (
+      (t.isArrowFunctionExpression(expression) ||
+        t.isFunctionExpression(expression)) &&
+      localId?.isIdentifier() &&
+      localId.scope.getBinding(localId.node.name)?.referenced === false
+    )
+      continue;
+    if (!closedWrite || !isOnlyWrite(expression, write.node)) return null;
+    if (!relevant && !declaration) continue;
+    if (declaration) {
+      const id = declaration.get("id");
+      const owner = id.isIdentifier() && id.scope.getBinding(id.node.name);
+      if (!owner || owner.path !== declaration) return null;
+      if (declaration.parentPath === previous.parentPath) {
+        const siblings = declaration.parentPath.get(
+          "declarations"
+        ) as NodePath<t.VariableDeclarator>[];
+        const gap = siblings.slice(
+          siblings.indexOf(previous) + 1,
+          siblings.indexOf(declaration)
         );
-      });
-    if (proven) previous = i;
-    if (relevant) {
-      if (!proven) return null;
-      writes.push(owner);
-    }
+        if (
+          !gap.every((sibling) => {
+            if (!sibling.get("id").isIdentifier()) return false;
+            const init = sibling.get("init");
+            if (isClosedInitializer(init)) return true;
+            if (init.isIdentifier()) {
+              const source = init.scope.getBinding(init.node.name);
+              if (source && aliases.has(source)) return true;
+            }
+            if (!init.isMemberExpression()) return false;
+            const receiver = init.get("object");
+            const key = staticPropertyName(
+              init.node.property,
+              init.node.computed
+            );
+            return (
+              receiver.isIdentifier() &&
+              receiver.scope.getBinding(receiver.node.name) === binding &&
+              key !== null &&
+              fields.has(key)
+            );
+          })
+        ) {
+          if (!relevant) continue;
+          return null;
+        }
+      }
+      if (relevant) writes.push(owner);
+      previous = declaration;
+    } else if (statement.isExpressionStatement()) {
+      const receiverBinding =
+        reference.isIdentifier() &&
+        reference.scope.getBinding(reference.node.name);
+      if (receiverBinding && receiverBinding !== binding)
+        writes.push(receiverBinding);
+      writes.push(statement);
+    } else return null;
+    if (store && field !== null) fields.set(field, true);
+    if (copy)
+      for (const [key, primitive] of copy.fields) fields.set(key, primitive);
   }
   return writes;
 }
@@ -229,6 +505,80 @@ function isCompoundWithDeferredSiblings(path: NodePath<t.VariableDeclaration>) {
     if (++eager > 1 || !isClosedInitializer(initializer)) return false;
   }
   return eager === 1;
+}
+
+/** A literal class decoration reads one value and introduces no other work. */
+function decoratedClassValue(value: NodePath<t.Node>) {
+  if (value.isBinaryExpression({ operator: "+" })) {
+    const left = value.get("left");
+    const right = value.get("right");
+    if (right.isStringLiteral()) return left;
+    if (left.isStringLiteral()) return right;
+  }
+  if (value.isTemplateLiteral() && value.node.expressions.length === 1)
+    return value.get("expressions")[0];
+}
+
+/** A closed compound declaration can supply just the rule to this CSS call.
+ * Only a sidecar consumer of the resulting class needs its dependent bindings. */
+function compoundClassInput(call: NodePath<t.Node>, program: ProgramScope) {
+  if (!call.isCallExpression() || call.node.arguments.length !== 1) return;
+  const arg = call.get("arguments")[0];
+  if (!arg?.isIdentifier()) return;
+  const result =
+    decoratedClassValue(call.parentPath) === call ? call.parentPath : call;
+  const output = result.parentPath;
+  if (!output?.isVariableDeclarator() || result.key !== "init") return;
+  const root = output.parentPath;
+  if (
+    !root.isVariableDeclaration({ kind: "const" }) ||
+    !root.parentPath.isProgram() ||
+    root.node.declarations.length < 2 ||
+    getState(program).completed.has(root.node)
+  )
+    return;
+  const input = arg.scope.getBinding(arg.node.name);
+  if (
+    !input?.constant ||
+    !input.path.isVariableDeclarator() ||
+    input.path.parentPath !== root ||
+    !input.path.get("init").isObjectExpression() ||
+    !initializationDominatesRead(input.path, arg)
+  )
+    return;
+  const ref = getModuleReference(call.get("callee"));
+  if (
+    ref?.kind !== "require" ||
+    ref.unsafe ||
+    ref.source !== "@mincho-js/css" ||
+    ref.members.length !== 1 ||
+    ref.members[0] !== "css"
+  )
+    return;
+
+  let decorated = result !== call;
+  const classes = new Set<Binding>();
+  const dependencies = new Map<t.VariableDeclarator, t.VariableDeclarator>();
+  for (const item of root.get("declarations")) {
+    const id = item.get("id");
+    const init = item.get("init");
+    if (!id.isIdentifier() || !init.isExpression()) return;
+    const binding = id.scope.getBinding(id.node.name);
+    if (!binding?.constant || binding.path !== item) return;
+    if (item !== output) {
+      const value = decoratedClassValue(init) ?? init;
+      const prior =
+        value.isIdentifier() && value.scope.getBinding(value.node.name);
+      if (!prior || !classes.has(prior)) {
+        if (!isClosedInitializer(init)) return;
+        continue;
+      }
+      decorated ||= value !== init;
+      dependencies.set(item.node, output.node);
+    }
+    classes.add(binding);
+  }
+  return decorated ? { root, output, dependencies } : undefined;
 }
 
 function capturesSelectedDeclarators(
@@ -528,11 +878,18 @@ export function planExtractionBindings(
   analysis = createReplayAnalysis(path.scope)
 ) {
   const program = path.scope.getProgramParent() as ProgramScope;
+  const applicationRoots = getState(program).applicationRoots;
+  const classInput = compoundClassInput(path, program);
+  const selects = (root: NodePath<t.Node>) =>
+    root === classInput?.root || capturesSelectedDeclarators(program, root);
   const visited = new Set<t.Node>();
   const requiredDeclarators = new Set<t.Node>();
   const declarations: Array<{ binding: Binding; root: NodePath<t.Node> }> = [];
   const bindings: Binding[] = [];
   const branches = new Map<t.Node, readonly string[]>();
+  const writeStatements = new Set<NodePath<t.ExpressionStatement>>();
+  // Only expand standalone-write capture for an actual CommonJS consumer.
+  let commonJsCall: boolean | undefined;
   let runtimeBinding: Binding | undefined;
   const collect = (
     binding: Binding,
@@ -540,6 +897,7 @@ export function planExtractionBindings(
   ) => {
     const root = getRoot(binding.path);
     if (
+      applicationRoots?.has(root.node) ||
       !root.isStatement() ||
       !sharesExecutionContext(root, path, analysis, binding) ||
       (binding.path.isVariableDeclarator() &&
@@ -552,12 +910,37 @@ export function planExtractionBindings(
       return;
     }
     requiredDeclarators.add(binding.path.node);
-    const selected = capturesSelectedDeclarators(program, root);
+    const selected = selects(root);
     const visitKey = selected ? binding.path.node : root.node;
-    if (selected && read) {
-      const writes = precedingOwnDataWrites(binding, root, read);
-      if (!writes) runtimeBinding ??= binding;
-      else for (const write of writes) collect(write);
+    if (
+      read &&
+      binding.path.isVariableDeclarator() &&
+      root.isVariableDeclaration({ kind: "const" }) &&
+      root.parentPath.isProgram()
+    ) {
+      commonJsCall ??=
+        path.isCallExpression() &&
+        getModuleReference(path.get("callee"))?.kind === "require";
+      const owner =
+        selected || commonJsCall
+          ? capturedDataOwner(binding, analysis)
+          : undefined;
+      if (owner) {
+        const writes = precedingOwnDataWrites(
+          owner,
+          getRoot(owner.path),
+          read,
+          commonJsCall,
+          path,
+          analysis
+        );
+        if (!writes) runtimeBinding ??= owner;
+        else
+          for (const write of writes) {
+            if ("identifier" in write) collect(write);
+            else writeStatements.add(write);
+          }
+      }
     }
     if (completed.has(visitKey) || visited.has(visitKey)) return;
 
@@ -613,12 +996,15 @@ export function planExtractionBindings(
   const initializerDependencies = new Map<
     t.VariableDeclarator,
     t.VariableDeclarator
-  >();
+  >(classInput?.dependencies);
   for (const { root, binding } of declarations) {
+    if (!root.isVariableDeclaration() || root.node.declarations.length <= 1)
+      continue;
+    const selected = selects(root);
+    const { selfInitializers } = getState(program);
     if (
-      !root.isVariableDeclaration() ||
-      root.node.declarations.length <= 1 ||
-      capturesSelectedDeclarators(program, root)
+      selected &&
+      !root.node.declarations.some((node) => selfInitializers.has(node))
     )
       continue;
     // Track the actual initialization boundary of each closed binding. An
@@ -630,7 +1016,6 @@ export function planExtractionBindings(
         usesOutput: boolean;
       }
     >();
-    const { selfInitializers } = getState(program);
     let lastPublication: t.VariableDeclarator | undefined;
     const siblings = root.get("declarations");
     const positions = new Map(siblings.map(({ node }, index) => [node, index]));
@@ -660,7 +1045,12 @@ export function planExtractionBindings(
       );
     };
     for (const sibling of siblings) {
-      const required = requiredDeclarators.has(sibling.node);
+      // Only emitted declarators participate in a partial capture. Include
+      // earlier captures when a later consumer selects another sibling.
+      const required =
+        requiredDeclarators.has(sibling.node) ||
+        (selected && completed.has(sibling.node));
+      if (selected && !required) continue;
       const id = sibling.get("id");
       const initializer = sibling.get("init");
       if (!initializer.node) continue;
@@ -796,11 +1186,13 @@ export function planExtractionBindings(
     }
   }
   return {
+    classInput,
     declarations,
     bindings,
     branches,
     runtimeBinding,
     copiedSiblingEffects,
+    writeStatements,
     initializerDependencies
   };
 }
@@ -827,7 +1219,10 @@ export function hasExtractableBindings(
 }
 
 /** Collect declarations by lexical binding, retaining nested locals in their owner. */
-export function collectExtractionBindings(path: NodePath<t.Node>): t.Node[] {
+export function collectExtractionBindings(
+  path: NodePath<t.Node>,
+  alias?: t.VariableDeclaration
+): t.Node[] {
   const program = path.scope.getProgramParent() as ProgramScope;
   const state = getState(program);
   for (const binding of program.minchoData.bindings) {
@@ -857,6 +1252,20 @@ export function collectExtractionBindings(path: NodePath<t.Node>): t.Node[] {
     );
   // Exact sibling nodes still have to pass their own ordinary lowering and
   // capture checks. The Program cannot publish if any obligation survives.
+  if (plan.classInput) state.selectedRoots.add(plan.classInput.root.node);
+  // A later sidecar consumer must initialize a copied class or its decoration
+  // after this exact publication. Runtime-only consumers need no sidecar copy.
+  const output =
+    plan.classInput?.output ??
+    (path.key === "init" ? path.parentPath : undefined);
+  if (
+    alias &&
+    output?.isVariableDeclarator() &&
+    output.get("id").isIdentifier() &&
+    output.parentPath.isVariableDeclaration() &&
+    output.parentPath.node.declarations.length > 1
+  )
+    state.selfInitializers.set(output.node, alias);
   for (const call of nextOutputs) requireExtractionPublication(call);
   for (const [dependent, predecessor] of plan.initializerDependencies)
     state.initializerDependencies.set(dependent, predecessor);
@@ -899,26 +1308,15 @@ export function collectExtractionBindings(path: NodePath<t.Node>): t.Node[] {
     state.completed.add(root.node);
     if (!selected) program.minchoData.bindings.push(binding.path);
   }
+  for (const statement of plan.writeStatements) {
+    if (!state.completed.has(statement.node)) {
+      recordReferences(statement, state);
+      state.writeStatements.add(statement.node);
+      state.completed.add(statement.node);
+      published.push(statement.node);
+    }
+  }
   return published;
-}
-
-/** Place a copied output initializer after the alias it will read. */
-export function recordExtractionInitializer(
-  path: NodePath<t.CallExpression>,
-  alias: t.VariableDeclaration
-): void {
-  const declarator = path.parentPath;
-  const program = path.scope.getProgramParent() as ProgramScope;
-  if (
-    !declarator.isVariableDeclarator() ||
-    !t.isIdentifier(declarator.node.id) ||
-    declarator.node.init !== path.node ||
-    !declarator.parentPath.isVariableDeclaration() ||
-    declarator.parentPath.node.declarations.length < 2
-  )
-    return;
-  // A later extraction can select this individual declarator for copying.
-  getState(program).selfInitializers.set(declarator.node, alias);
 }
 
 /** Rename only sidecar clones, after other visitors finish rewriting source nodes. */
@@ -1012,7 +1410,10 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
   // Source positions order the remaining captures around those units.
   const destinationStarts = new Map<t.Node, number>();
   for (const node of nodes) {
-    if (compoundDeclarations.has(node) && node.start != null)
+    if (
+      (compoundDeclarations.has(node) || state.writeStatements.has(node)) &&
+      node.start != null
+    )
       destinationStarts.set(node, node.start);
     if (
       t.isExportNamedDeclaration(node) &&
@@ -1029,7 +1430,9 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
   const movedTo = new Map<t.Node, t.Node>();
   for (const node of [...nodes]) {
     if (
-      (!t.isVariableDeclaration(node) && !t.isClassDeclaration(node)) ||
+      (!t.isVariableDeclaration(node) &&
+        !t.isClassDeclaration(node) &&
+        !state.writeStatements.has(node)) ||
       node.end == null
     )
       continue;
@@ -1059,7 +1462,8 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
         break;
       if (
         (t.isVariableDeclaration(candidate) ||
-          t.isClassDeclaration(candidate)) &&
+          t.isClassDeclaration(candidate) ||
+          state.writeStatements.has(candidate)) &&
         candidate.end != null &&
         candidate.end <= destinationStart &&
         (candidate.start ?? candidate.end) > position

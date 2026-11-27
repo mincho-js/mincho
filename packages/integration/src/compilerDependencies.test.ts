@@ -1,9 +1,16 @@
 import { internalResolveFromModule as resolveFromModule } from "@mincho-js/babel";
+import { build } from "esbuild";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, expect, it } from "vitest";
-import { fingerprintCompilerDependencies } from "./compilerDependencies.js";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  captureBuildAliases,
+  cssCompilerDependencyNames,
+  fingerprintCompilerDependencies,
+  plainBuildAliases
+} from "./compilerDependencies.js";
 import { CompilationDiskCache, getCompilerIdentity } from "./diskCache.js";
 
 const directories: string[] = [];
@@ -151,3 +158,101 @@ it("handles a subpath-only dependency in a native Node installation", async () =
     await fingerprintCompilerDependencies([join(parent, "index.js")])
   ).not.toBe(first);
 });
+
+it("reads ordinary esbuild alias data without observing opaque aliases", () => {
+  const alias = { "test-preset": "/app/preset.css.ts" };
+  const names = [["test-preset", "/app/preset.css.ts"]];
+  const read = vi.fn(() => "/incorrect");
+  expect(plainBuildAliases({})).toEqual([]);
+  expect(plainBuildAliases({ alias })).toEqual(names);
+  expect(
+    plainBuildAliases({ alias: Object.assign(Object.create(null), alias) })
+  ).toEqual(names);
+  expect(plainBuildAliases({ alias: Object.create(alias) })).toBeUndefined();
+  expect(
+    plainBuildAliases({
+      alias: new Proxy(alias, {
+        ownKeys: () => {
+          read();
+          return [];
+        }
+      })
+    })
+  ).toBeUndefined();
+  expect(
+    plainBuildAliases({
+      alias: Object.defineProperty({}, "test-preset", {
+        enumerable: true,
+        get: read
+      })
+    })
+  ).toBeUndefined();
+  expect(plainBuildAliases(Object.create({ alias }))).toBeUndefined();
+  expect(
+    plainBuildAliases(Object.defineProperty({}, "alias", { get: read }))
+  ).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("includes the exact CSS installation and stock transitive requests in alias checks", async () => {
+  const names = await cssCompilerDependencyNames(
+    join(process.cwd(), "src", "compilerDependencies.test.ts")
+  );
+  expect([...names]).toEqual(
+    expect.arrayContaining([
+      "@mincho-js/css",
+      "@vanilla-extract/css",
+      "@mincho-js/transform-to-vanilla",
+      "clsx",
+      "postcss-selector-parser"
+    ])
+  );
+});
+
+it.each([
+  { changeInSetup: false, expected: "y" },
+  { changeInSetup: true, expected: 0 }
+])(
+  "uses native flags rather than live alias options (later setup=$changeInSetup)",
+  async ({ changeInSetup, expected }) => {
+    const alias = { preset: "node:path" };
+    const result = await build({
+      stdin: {
+        contents:
+          "import * as p from 'preset'; export const name = typeof p.basename === 'function' ? p.basename('/x/y') : p.constants.F_OK;"
+      },
+      alias,
+      platform: "node",
+      format: "cjs",
+      bundle: true,
+      write: false,
+      plugins: [
+        {
+          name: "inspect-flag-drift",
+          setup({ initialOptions, onStart }) {
+            const capture = captureBuildAliases(initialOptions)!;
+            expect(capture.matches(initialOptions)).toBe(true);
+            onStart(() => {
+              alias.preset = changeInSetup ? "node:path" : "node:fs";
+              expect(capture.alias?.preset).toBe("node:path");
+              expect(capture.matches(initialOptions)).toBe(changeInSetup);
+            });
+          }
+        },
+        {
+          name: "later-setup",
+          async setup() {
+            await Promise.resolve();
+            if (changeInSetup) alias.preset = "node:fs";
+          }
+        }
+      ]
+    });
+    const output = { exports: {} };
+    new Function("module", "require", result.outputFiles[0]!.text)(
+      output,
+      createRequire(join(process.cwd(), "package.json"))
+    );
+    expect(output.exports).toEqual({ name: expected });
+  }
+);

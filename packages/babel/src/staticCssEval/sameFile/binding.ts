@@ -140,14 +140,13 @@ export function resolveSameFileBindingExpression(
     return { kind: "not-candidate" };
   }
 
-  // A bare value alias has no new rule authority. If the existing terminal
-  // binding analysis declines the producer, leave the alias to the same
-  // runtime class path as a direct reference.
+  // A value or static member alias does not establish a rule origin. Only
+  // decline when the producer itself (before any member selection) declines.
   if (
     mutationProof.kind === "unknown" &&
     mutationProof.reason === "unsupported-origin" &&
     options.memberPath.length === 0 &&
-    t.isIdentifier(unwrappedInit) &&
+    (t.isIdentifier(unwrappedInit) || t.isMemberExpression(unwrappedInit)) &&
     initReference?.kind === "supported"
   ) {
     const binding = options.binding.scope.getBinding(initReference.bindingName);

@@ -1,4 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+import { css } from "@mincho-js/css";
+import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
+import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
 import { transformSync, types as t } from "@babel/core";
 import type { PluginObj } from "@babel/core";
 import { transformSync as compileModule } from "esbuild";
@@ -74,6 +77,98 @@ describe("selected compound CommonJS declarators", () => {
   const useClass = "exports.result = css({animationName: first});";
   it.each([
     [
+      "array-valued sibling slot",
+      `const ${loadCss}, palette={color:"red", shades:["red"]}, updated=(palette.color="green"); ${current}`,
+      ["class-green"],
+      { result: "class-green" }
+    ],
+    [
+      "local alias store",
+      `const ${loadCss}, ${palette}, alias=palette, updated=(alias.color="blue"); exports.result=css(palette);`,
+      ["class-blue"],
+      { result: "class-blue" }
+    ],
+    [
+      "standalone alias write and alias read",
+      `const ${loadCss}; const ${palette}; const alias=palette; alias.color="blue"; exports.result=css({color:alias.color});`,
+      ["class-blue"],
+      { result: "class-blue" }
+    ],
+    ...[
+      `const ${loadCss}, ${palette}, updated = Object.assign(palette,{color:"green"});`,
+      `const ${loadCss}; const ${palette}; Object.assign(palette,{color:"green"});`
+    ].map(
+      (source) =>
+        [
+          "own data copy",
+          source + current,
+          ["class-green"],
+          { result: "class-green" }
+        ] as const
+    ),
+    [
+      "return identity of a private data copy",
+      `const ${loadCss}, ${palette}, same=Object.assign(palette, {color:"green"}); same.color="blue"; exports.result=css({color:same.color});`,
+      ["class-blue"],
+      { result: "class-blue" }
+    ],
+    [
+      "postfix update",
+      `const ${loadCss}, palette={padding:4}, previous=palette.padding++; exports.result=css({padding:palette.padding});`,
+      ["class-5"],
+      { result: "class-5" }
+    ],
+    [
+      "new slot on whole object",
+      `const ${loadCss}, ${palette}, updated = (palette.padding = 4); exports.result = css(palette);`,
+      ["class-red-4"],
+      { result: "class-red-4" }
+    ],
+    [
+      "quoted own slot",
+      `const ${loadCss}, palette = {"color":"red"}, updated = (palette.color = "green"); ${current}`,
+      ["class-green"],
+      { result: "class-green" }
+    ],
+    ...[
+      `const ${loadCss}, palette = {padding:4}, updated = (palette.padding += 2);`,
+      `const ${loadCss}; const palette = {padding:4}; palette.padding += 2;`
+    ].map(
+      (declaration) =>
+        [
+          "compound write",
+          declaration + "exports.result = css({padding:palette.padding});",
+          ["class-6"],
+          { result: "class-6" }
+        ] as const
+    ),
+    [
+      "write inside intervening initializer",
+      `const ${loadCss}, ${palette}, updated = (()=>{palette.color="green";})(); ${current}`,
+      ["class-green"],
+      { result: "class-green" }
+    ],
+    [
+      "whole rule consumed before and after a standalone write",
+      `const ${loadCss}; const ${palette}; exports.before = css(palette);
+       palette.padding = 4; exports.after = css(palette);`,
+      ["class-red", "class-red-4"],
+      { before: "class-red", after: "class-red-4" }
+    ],
+    [
+      "standalone snapshots around an update",
+      `const ${loadCss}; const palette = {padding:4}; const prior = palette.padding;
+       palette.padding += 2; exports.current = css({padding:palette.padding}); exports.prior = css({padding:prior});`,
+      ["class-6", "class-4"],
+      { current: "class-6", prior: "class-4" }
+    ],
+    [
+      "disjoint write before a relevant update",
+      `const ${loadCss}, palette = {color:"red", padding:4}, other = (palette.padding = 8), updated = (palette.color="green"); ${current}`,
+      ["class-green"],
+      { result: "class-green" }
+    ],
+    [
       "literal computed write",
       `const ${palette}, gap = 2, updated = (palette["color"] = "green"), ${loadCss}; ${current}`,
       ["class-green"],
@@ -93,6 +188,12 @@ describe("selected compound CommonJS declarators", () => {
       { original: "class-red", current: "class-green" }
     ],
     [
+      "uncalled writer does not change a captured slot",
+      `const ${loadCss}, ${palette}, dormant = () => { palette.color = "green"; }; ${current}`,
+      ["class-red"],
+      { result: "class-red" }
+    ],
+    [
       "published compound initializer",
       `const ${loadCss}, ${palette}, first = css(palette), dormant = () => observe(); ${useClass}`,
       ["class-red", "animation-class-red"],
@@ -106,11 +207,18 @@ describe("selected compound CommonJS declarators", () => {
     ]
   ] as const)("%s", (_label, source, classes, expected) => {
     const calls: string[] = [];
-    const css = (rule: { color?: string; animationName?: string }) => {
+    const css = (rule: {
+      color?: string;
+      padding?: number;
+      animationName?: string;
+    }) => {
       const name =
         "animationName" in rule
           ? "animation-" + rule.animationName
-          : "class-" + rule.color;
+          : "class-" +
+            [rule.color, rule.padding]
+              .filter((value) => value !== undefined)
+              .join("-");
       calls.push(name);
       return name;
     };
@@ -142,6 +250,158 @@ describe("selected compound CommonJS declarators", () => {
       return published.exports;
     }, runtime);
     expect(runtime).toEqual(native);
+  });
+
+  it.each([
+    ["direct", "", "base", false],
+    ["split declaration", "; const copy = base", "copy", false],
+    ["same declaration", ", copy = base", "copy", false],
+    ["alias chain", ", copy = base, again = copy", "again", false],
+    [
+      "two published classes",
+      ", copy = base, padded = css([copy, { margin: 8 }]), again = padded",
+      "again",
+      true
+    ],
+    [
+      "both earlier publications",
+      ", copy = base, padded = css([copy, { margin: 8 }]), both = [padded, copy]",
+      "...both",
+      true
+    ]
+  ] as const)(
+    "composes an initialized CommonJS class (%s)",
+    (_variant, siblings, selected, hasMargin) => {
+      const source = `const ${loadCss}, base = css({color: "red"}), untouched = mark()${siblings};
+      exports.button = css([${selected}, {padding: 4}]);`;
+      const {
+        code,
+        result: [artifact, sidecar]
+      } = babelTransform(source, {}, { sourceType: "script" });
+      const local = new Map<string, object>();
+      setAdapter({
+        appendCss(block) {
+          if (block.type === "local") local.set(block.selector, block.rule);
+        },
+        registerClassName() {},
+        registerComposition() {},
+        markCompositionUsed() {},
+        onEndFileScope() {},
+        getIdentOption: () => "short"
+      });
+      setFileScope("composition.css.ts", "cjs-init-order");
+      try {
+        const published = { exports: {} };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          compileModule(sidecar, { format: "cjs" }).code
+        )(published, published.exports, (id: string) => {
+          expect(id).toBe("@mincho-js/css");
+          return { css };
+        });
+        const runtime = { button: "" };
+        const mark = vi.fn();
+        new Function("exports", "require", "mark", code)(
+          runtime,
+          (id: string) => {
+            expect(id).toBe(artifact);
+            return published.exports;
+          },
+          mark
+        );
+        expect(mark).toHaveBeenCalledOnce();
+        const applied = runtime.button
+          .split(/\s+/)
+          .map((token) => local.get(token));
+        expect(applied).toContainEqual({ color: "red" });
+        expect(applied).toContainEqual({ padding: 4 });
+        if (hasMargin) expect(applied).toContainEqual({ margin: 8 });
+      } finally {
+        endFileScope();
+        removeAdapter();
+      }
+    }
+  );
+
+  it.each([
+    ["binary", 'base = css(rule), button = base + " active"'],
+    ["inline", 'button = css(rule) + " active"'],
+    ["template", "base = css(rule), button = `${base} active`"],
+    ["parenthesized template", "button = `${(css(rule))} active`"]
+  ])("keeps the %s class decoration at its consumer", (_name, declaration) => {
+    for (const compose of [false, true]) {
+      const use = compose ? "css([button, { padding: 4 }])" : "button";
+      const {
+        code,
+        result: [artifact, sidecar]
+      } = babelTransform(
+        `const { css } = require("@mincho-js/css");
+         const rule = {color:"red"}, ${declaration}; exports.button = ${use};`,
+        {},
+        { sourceType: "script" }
+      );
+      const css = vi.fn(
+        (rule: { color: string } | [string, { padding: number }]) =>
+          Array.isArray(rule)
+            ? `padding-${rule[1].padding} ${rule[0]}`
+            : rule.color
+      );
+      const published = { exports: {} };
+      new Function(
+        "module",
+        "exports",
+        "require",
+        compileModule(sidecar, { format: "cjs" }).code
+      )(published, published.exports, (id: string) => {
+        expect(id).toBe("@mincho-js/css");
+        return { css };
+      });
+      expect(css.mock.calls.map(([rule]) => rule)).toEqual(
+        compose
+          ? [{ color: "red" }, ["red active", { padding: 4 }]]
+          : [{ color: "red" }]
+      );
+      expect(sidecar.includes(" active")).toBe(compose);
+      const runtime = { button: "" };
+      new Function("require", "exports", code)((id: string) => {
+        expect(id).toBe(artifact);
+        return published.exports;
+      }, runtime);
+      expect(runtime.button).toBe(
+        compose ? "padding-4 red active" : "red active"
+      );
+      expect(css).toHaveBeenCalledTimes(compose ? 2 : 1);
+    }
+  });
+
+  it("requires own data before treating another field as disjoint", () => {
+    const source = `const ${loadCss}, palette={color:"red", set padding(value) {this.color="green";}};
+      palette.padding=4; ${current}`;
+    const native = {};
+    new Function("require", "exports", source)(
+      () => ({ css: (rule: { color: string }) => rule.color }),
+      native
+    );
+    expect(native).toEqual({ result: "green" });
+    expect(() => babelTransform(source, {}, { sourceType: "script" })).toThrow(
+      /captures runtime binding palette/
+    );
+  });
+
+  it.each([
+    "const alias=palette; change(alias);",
+    "change(palette);",
+    "const Object={assign: change}; Object.assign(palette,{color:'green'});"
+  ])("refuses an unproved object handoff before its read: %s", (effect) => {
+    expect(() =>
+      babelTransform(
+        `const ${loadCss}, ${palette}; ${effect} ${current}`,
+        {},
+        { sourceType: "script" }
+      )
+    ).toThrow(/captures runtime binding palette/);
   });
 
   it.each(["observer.color", "change(palette)"])(

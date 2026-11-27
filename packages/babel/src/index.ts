@@ -22,6 +22,8 @@ import postprocess from "./transforms/postprocess.js";
 import preprocess from "./transforms/preprocess.js";
 import type { PluginState } from "./types.js";
 import { prepareExtractCalls } from "./extractionCalls/index.js";
+import { retainLocalApplicationPhase } from "./extractionCalls/localApplicationPhase.js";
+export { hasLocalApplicationPattern as internalHasLocalApplicationPattern } from "./extractionCalls/localApplicationPhase.js";
 
 import { normalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 import {
@@ -82,6 +84,31 @@ function configuredVisitorBoundaries(options: unknown, ownPost: unknown) {
 }
 
 export function minchoBabelPlugin(): PluginObj<PluginState> {
+  return createMinchoBabelPlugin();
+}
+
+/** @internal Authority is local to the compiler instance created here. */
+export function internalNativeApplicationPass() {
+  const staged = new WeakSet<t.Program>();
+  let applied = false;
+  return {
+    plugin: createMinchoBabelPlugin(
+      (node) => staged.delete(node),
+      () => {
+        applied = true;
+      }
+    ),
+    authorize(node: t.Program) {
+      staged.add(node);
+    },
+    applied: () => applied
+  };
+}
+
+function createMinchoBabelPlugin(
+  admit?: (node: t.Program) => boolean,
+  didReserve?: () => void
+): PluginObj<PluginState> {
   const started = new WeakMap<PluginState, number>();
   const originalModuleRequests = new WeakMap<
     PluginState,
@@ -152,7 +179,10 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
             state.file.metadata.minchoPureFunctions = prepared.diagnostics;
           }
 
-          preprocess(path, prepareExtractCalls(path, state));
+          const prepared = prepareExtractCalls(path, state);
+          preprocess(path, prepared);
+          if (admit?.(path.node) && retainLocalApplicationPhase(path, prepared))
+            didReserve?.();
           if (state.opts.optimize?.styledComponents === true)
             lowerLayoutJsx(path);
           prepareCompilerClassStrategies(path, state);

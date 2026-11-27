@@ -20,6 +20,8 @@ export {
 export {
   babelTransform,
   babelTransformSource,
+  createNativeApplicationTransform as internalCreateNativeApplicationTransform,
+  possibleNativeApplicationInput as internalPossibleNativeApplicationInput,
   type BabelOptions,
   type BabelTransformResult,
   type BabelTransformSourceOptions,
@@ -35,6 +37,10 @@ export {
   compile,
   currentPackageInfo as internalGetCurrentPackageInfo
 } from "./compile.js";
+export {
+  captureBuildAliases as internalCaptureBuildAliases,
+  cssCompilerDependencyNames as internalCssCompilerDependencyNames
+} from "./compilerDependencies.js";
 export { canSkipMinchoTransform as internalCanSkipMinchoTransform } from "./transformEligibility.js";
 export {
   collectDefineRulesPackageGraph,
@@ -44,6 +50,7 @@ export {
   type DefineRulesPackageGraph,
   type DefineRulesPackageGraphArtifact
 } from "./defineRulesPackageGraph.js";
+export { nativeApplicationEvaluationOptions as internalNativeApplicationEvaluationOptions } from "./evaluationResultCache.js";
 export { serializeDefaultCssImport as internalSerializeDefaultCssImport } from "./vanillaEvaluation.js";
 export {
   getDefineRulesAncestorStyleSpecifiers,

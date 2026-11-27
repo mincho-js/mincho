@@ -7,6 +7,7 @@ import {
   recordCompilationDiagnostic
 } from "./diagnostics.js";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { jsxSyntaxPluginPath, typescriptPresetPath } from "./babelPreset.js";
@@ -38,6 +39,8 @@ import {
   internalSelectedEagerEsmSources,
   internalParseModuleProgram,
   internalNormalizeTypeScriptCommonJs,
+  internalNativeApplicationPass,
+  internalHasLocalApplicationPattern,
   minchoBabelPlugin,
   minchoStyledComponentPlugin,
   InternalExtractCallsError,
@@ -515,6 +518,8 @@ export type BabelTransformResult = {
   commonJsTransformed?: boolean;
   runtimeOptimized?: boolean;
   code: string;
+  /** @internal Fresh or cached exact outputs of an authorized native pass. */
+  readonly nativeApplicationPhase?: true;
   readonly map?: BabelFileResult["map"];
   readonly jsxCssPropTransformed?: boolean;
   result: [string, string];
@@ -676,9 +681,77 @@ function mergeIntrinsicObservations(
   };
 }
 
-export async function babelTransformSource(
+export function babelTransformSource(
   options: BabelTransformSourceOptions
 ): Promise<BabelTransformResult> {
+  return transformSourceWithPolicy(options, false);
+}
+
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore Rollup rewrites import.meta for CommonJS.
+const compilerRequire = createRequire(import.meta.url);
+
+function sameInstalledCssPackage(filename: string) {
+  try {
+    // This only excludes another installed CSS package copy. The authorized
+    // lexical proof must still keep the actual runtime cell out of its CSS.
+    return (
+      createRequire(filename).resolve("@mincho-js/css") ===
+      compilerRequire.resolve("@mincho-js/css")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** @internal A preview can only withhold a speculative view, not authorize one. */
+export function possibleNativeApplicationInput(
+  filename: string,
+  source: string,
+  registered: readonly string[]
+): boolean {
+  try {
+    return (
+      sameInstalledCssPackage(filename) &&
+      internalHasLocalApplicationPattern(
+        internalParseModuleProgram(filename, source, false),
+        registered
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** @internal This entry is separate from the public plain Babel API. */
+export function createNativeApplicationTransform() {
+  return (options: BabelTransformSourceOptions) =>
+    transformSourceWithPolicy(
+      options,
+      sameInstalledCssPackage(options.filename)
+    );
+}
+
+async function transformSourceWithPolicy(
+  options: BabelTransformSourceOptions,
+  nativeApplication: boolean
+): Promise<BabelTransformResult> {
+  const { babel } = options;
+  if (nativeApplication)
+    options = {
+      ...options,
+      keepRuntimeSourceInProcess: true,
+      ...(babel?.compilationCache && {
+        babel: {
+          ...babel,
+          compilationContext: JSON.stringify([
+            babel.compilationContext,
+            "native-local-application/r8"
+          ])
+        }
+      })
+    };
+
   // Discover receipts after configured parsing, but before cache/worker
   // observation. Custom Babel configurations run inline without transform
   // caching, so cache validation still uses the caller's parser options.
@@ -704,7 +777,12 @@ export async function babelTransformSource(
     reuseSourceAst = false
   ) =>
     executeTransform(input, () =>
-      transformSourceUncached(input, reuseSourceAst, runtimeParserOptions)
+      transformSourceUncached(
+        input,
+        reuseSourceAst,
+        runtimeParserOptions,
+        nativeApplication
+      )
     );
 
   return cache
@@ -727,7 +805,8 @@ export async function transformSourceUncached(
   reuseSourceAst = false,
   runtimeParserOptions?: {
     plugins: NonNullable<BabelOptions["parserOpts"]>["plugins"];
-  }
+  },
+  nativeApplication = false
 ): Promise<BabelTransformResult> {
   const {
     compilationCache,
@@ -826,6 +905,14 @@ export async function transformSourceUncached(
     ...(optimize ? { optimize } : {})
   };
 
+  const applicationPass =
+    nativeApplication &&
+    !commonJsToEsm &&
+    loader === "js" &&
+    !Object.keys(babelCoreOptions).length
+      ? internalNativeApplicationPass()
+      : undefined;
+  let authorizeApplication = false;
   let result: BabelFileResult;
   let commonJsTransformed = false;
   let stagedWithGenerator = false;
@@ -1096,6 +1183,8 @@ export async function transformSourceUncached(
         {
           visitor: {
             Program(program: NodePath<t.Program>) {
+              if (authorizeApplication)
+                applicationPass?.authorize(program.node);
               if (!preparedSyntax) return;
 
               // A prepared fold can read local syntax as well as imported
@@ -1168,7 +1257,7 @@ export async function transformSourceUncached(
           }
         },
         minchoStyledComponentPlugin(),
-        [minchoBabelPlugin(), options],
+        [applicationPass?.plugin ?? minchoBabelPlugin(), options],
         {
           parserOverride(
             _source: string,
@@ -1199,6 +1288,7 @@ export async function transformSourceUncached(
       ...(inputSourceMap !== undefined ? { inputSourceMap } : {})
     };
 
+    const compilerPlugins = transformOptions.plugins;
     const parseConfiguredProgram = async () => {
       let configuredOptions = transformOptions;
       // Observe the final parser options after every preset/plugin has run
@@ -1507,7 +1597,42 @@ export async function transformSourceUncached(
       }
     }
 
+    if (
+      applicationPass &&
+      compilerPlugins &&
+      options.preparedExtractCalls?.localBindings.length
+    ) {
+      // Use actual post-prepass discovery exactly once, including an ignored
+      // file or a newly created external Babel config. Do not authorize them.
+      const configured = await loadPartialConfigAsync(transformOptions);
+      if (!configured) throw new Error(`Failed to transform ${path}`);
+      transformOptions = configured.options;
+      const items = configured.options.plugins ?? [];
+      authorizeApplication =
+        !configured.hasFilesystemConfig() &&
+        "files" in configured &&
+        configured.files instanceof Set &&
+        !configured.files.size &&
+        !configured.options.presets?.length &&
+        items.length === compilerPlugins.length &&
+        items.every((item, index) => {
+          if (
+            typeof item !== "object" ||
+            item === null ||
+            !("value" in item) ||
+            !("options" in item)
+          )
+            return false;
+          const before = compilerPlugins[index];
+          const [value, opts] = Array.isArray(before)
+            ? before
+            : [before, undefined];
+          return item.value === value && item.options === opts;
+        });
+    }
+
     const transformed = await measureCompilationPhase("babel", () =>
+      !authorizeApplication &&
       preparedProgram &&
       (preparedWithBabel ||
         (reuseSourceAst &&
@@ -1657,6 +1782,7 @@ export async function transformSourceUncached(
     });
 
   return {
+    ...(applicationPass?.applied() ? { nativeApplicationPhase: true } : {}),
     ...(parserPlugins ? { parserPlugins: [...parserPlugins] } : {}),
     ...(result.ast?.type === "File"
       ? { runtimeCandidates: internalCollectRuntimeCandidates(result.ast) }

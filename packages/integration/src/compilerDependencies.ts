@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Module, { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { types } from "node:util";
 
 interface CompilerPackage {
   name: string;
@@ -73,12 +74,12 @@ async function packageManifest(file: string): Promise<string> {
 }
 
 /** Resolve from each issuer, including PnP peer contexts, without hashing checkout paths. */
-export async function fingerprintCompilerDependencies(
+async function compilerDependencyGraph(
   entries: readonly string[],
-  resolve: typeof resolveFromModule = resolveFromModule
-): Promise<string> {
+  resolve: typeof resolveFromModule
+) {
   const manifests = new Map<string, number>();
-  const packages: unknown[] = [];
+  const packages: [string, string, [string, number | null][]][] = [];
   const visit = async (manifest: string): Promise<number> => {
     const previous = manifests.get(manifest);
     if (previous !== undefined) return previous;
@@ -139,7 +140,87 @@ export async function fingerprintCompilerDependencies(
   const roots: number[] = [];
   for (const entry of entries)
     roots.push(await visit(await packageManifest(entry)));
+  return { roots, packages };
+}
+
+export async function fingerprintCompilerDependencies(
+  entries: readonly string[],
+  resolve: typeof resolveFromModule = resolveFromModule
+): Promise<string> {
+  const { roots, packages } = await compilerDependencyGraph(entries, resolve);
   return createHash("sha256")
     .update(JSON.stringify([roots, packages]))
     .digest("hex");
+}
+
+/** Undefined denotes an alias shape whose native meaning cannot be proven. */
+export function plainBuildAliases(options: {
+  alias?: Readonly<Record<string, string>>;
+}): [string, string][] | undefined {
+  if (types.isProxy(options)) return;
+  const property = Object.getOwnPropertyDescriptor(options, "alias");
+  if (!property) return "alias" in options ? undefined : [];
+  if (!Object.prototype.hasOwnProperty.call(property, "value")) return;
+  const alias: unknown = property.value;
+  if (alias === undefined) return [];
+  if (alias === null || typeof alias !== "object" || types.isProxy(alias))
+    return;
+  const prototype = Object.getPrototypeOf(alias);
+  if (prototype !== null && prototype !== Object.prototype) return;
+  const result: [string, string][] = [];
+  // esbuild enumerates with for..in; inherited enumerable aliases are real.
+  for (const name in alias) {
+    const property = Object.getOwnPropertyDescriptor(alias, name);
+    if (
+      !property ||
+      !Object.prototype.hasOwnProperty.call(property, "value") ||
+      typeof property.value !== "string"
+    )
+      return;
+    result.push([name, property.value]);
+  }
+  return result;
+}
+
+export async function cssCompilerDependencyNames(
+  owner: string
+): Promise<ReadonlySet<string>> {
+  const entry = resolveFromModule(owner, "@mincho-js/css");
+  const { packages } = await compilerDependencyGraph(
+    [entry],
+    resolveFromModule
+  );
+  return new Set([
+    "@mincho-js/css",
+    ...packages.flatMap(([name, , edges]) => [
+      name,
+      ...edges.map(([request]) => request)
+    ])
+  ]);
+}
+
+export function captureBuildAliases(
+  options: Parameters<typeof plainBuildAliases>[0]
+) {
+  const entries = plainBuildAliases(options);
+  if (!entries) return;
+  const alias = entries.length
+    ? (Object.freeze(
+        Object.assign(Object.create(null), Object.fromEntries(entries))
+      ) as Readonly<Record<string, string>>)
+    : undefined;
+  return {
+    entries,
+    alias,
+    matches(options: Parameters<typeof plainBuildAliases>[0]) {
+      const actual = plainBuildAliases(options);
+      return (
+        actual?.length === entries.length &&
+        entries.every(
+          ([name, target], i) =>
+            actual[i]?.[0] === name && actual[i]?.[1] === target
+        )
+      );
+    }
+  };
 }

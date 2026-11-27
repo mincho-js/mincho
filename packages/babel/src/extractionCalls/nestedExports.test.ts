@@ -87,6 +87,105 @@ describe("nested preset extraction exports", () => {
     return module.exports;
   };
 
+  function transformInitializer(body: string) {
+    const root = mkdtempSync(join(tmpdir(), "mincho-initializer-"));
+    try {
+      writeFileSync(
+        join(root, "preset.ts"),
+        'import { style } from "@vanilla-extract/css"; export function css(rule) { return style(rule); }'
+      );
+      return babelTransform(
+        `import { css } from "./preset.ts"; ${body}`,
+        { extractCalls: { "./preset.ts": ["css"] } },
+        { root, filename: join(root, "entry.ts") }
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it.each([{ colors: ["red"] }, { colors: ["red", "blue"] }])(
+    "publishes registered calls in a single module initializer in order: $colors",
+    ({ colors }) => {
+      const calls = colors.map((color) => `css({color: "${color}"})`);
+      const { code, result } = transformInitializer(
+        `function render() { return [${calls.join(",")}]; }
+         export const styles = render();`
+      );
+      const css = vi.fn(({ color }: { color: string }) => `class-${color}`);
+      const modules = { "./preset.ts": { css } };
+      const sidecar = executeModule(result[1], modules);
+      expect(css.mock.calls.map(([rule]) => rule.color)).toEqual(colors);
+      const runtime = executeModule(code, { ...modules, [result[0]]: sidecar });
+      expect(runtime.styles).toEqual(colors.map((color) => `class-${color}`));
+      expect(css).toHaveBeenCalledTimes(colors.length);
+    }
+  );
+
+  it.each([
+    [
+      "unselected",
+      "const styles = false ? render() : []; export {styles};",
+      []
+    ],
+    ["repeated", "export const styles = [render(),render()];", ["red", "red"]]
+  ] as const)(
+    "retains %s initializer invocations at runtime",
+    (_name, use, colors) => {
+      const { code, result } = transformInitializer(
+        `function render() { return css({color:"red"}); } ${use}`
+      );
+      const calls: string[] = [];
+      const modules = {
+        "./preset.ts": {
+          css: ({ color }: { color: string }) => {
+            calls.push(color);
+            return `class-${color}-${calls.length}`;
+          }
+        }
+      };
+      const sidecar = executeModule(result[1], modules);
+      expect(calls).toEqual([]);
+      expect(
+        executeModule(code, { ...modules, [result[0]]: sidecar }).styles
+      ).toEqual(colors.map((color, i) => `class-${color}-${i + 1}`));
+      expect(calls).toEqual(colors);
+    }
+  );
+
+  it.each([
+    'const alias = later; function render() { return css({color:"red"}); } export const styles = render(); const later = "red"; export { alias };',
+    'function render() { return css({color: later}); } export const styles = render(); const later = "red";'
+  ])(
+    "preserves a TDZ before the initializer's authoring call: %s",
+    (source) => {
+      const { code, result } = transformInitializer(source);
+      const css = vi.fn(() => "class-red");
+      const modules = { "./preset.ts": { css } };
+      const sidecar = executeModule(result[1], modules);
+      expect(css).not.toHaveBeenCalled();
+      expect(() =>
+        executeModule(code, { ...modules, [result[0]]: sidecar })
+      ).toThrow(ReferenceError);
+      expect(css).not.toHaveBeenCalled();
+    }
+  );
+
+  it("leaves a provider call after a preceding fallible declarator", () => {
+    const { code, result } = transformInitializer(`
+      function readColor() { throw new Error("no color"); }
+      function render() { const first = readColor(), second = css({color:"red"}); return [first,second]; }
+      export const styles = render();`);
+    const css = vi.fn(() => "class-red");
+    const modules = { "./preset.ts": { css } };
+    const sidecar = executeModule(result[1], modules);
+    expect(css).not.toHaveBeenCalled();
+    expect(() =>
+      executeModule(code, { ...modules, [result[0]]: sidecar })
+    ).toThrow("no color");
+    expect(css).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["captured first", 'const color = "red", marker = report();', false],
     ["captured last", 'const marker = report(), color = "red";', false],

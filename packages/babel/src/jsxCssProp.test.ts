@@ -1108,6 +1108,19 @@ describe("minchoBabelPlugin", () => {
     expect(result[1]).not.toContain("_css(");
   });
 
+  it("keeps a static member alias of a runtime class provider on the class path", () => {
+    const { code, result } = babelTransform(
+      `import { getClasses } from "./classes";
+       const classes = getClasses();
+       const activeClass = classes.root;
+       export function App() { return <div css={activeClass} />; }`,
+      { jsxCssProp: true }
+    );
+    expect(code).toContain("const activeClass = classes.root;");
+    expect(code).toContain("className={_cx(activeClass)}");
+    expect(result[1]).not.toContain("_css(");
+  });
+
   it("preserves unresolved top-level css prop references as class values", () => {
     const { result, code } = babelTransform(
       `

@@ -5,10 +5,7 @@ import {
 } from "./extractionPublication.js";
 import { NodePath, types as t } from "@babel/core";
 import type { ProgramScope } from "../types.js";
-import {
-  collectExtractionBindings,
-  recordExtractionInitializer
-} from "./extractionBindings.js";
+import { collectExtractionBindings } from "./extractionBindings.js";
 import { getNearestIdentifier, registerImportMethod } from "../utils.js";
 import {
   isExtractionCall,
@@ -75,7 +72,14 @@ export function transformCallExpression(path: NodePath<t.CallExpression>) {
     programParent.minchoData.cssFile
   );
 
-  programParent.minchoData.nodes.push(...collectExtractionBindings(path));
+  // Creates an alias for the imported identifier
+  // because other transforms use the imported ident as reference
+  const alias = t.variableDeclaration("var", [
+    t.variableDeclarator(importedIdentifier, identifier)
+  ]);
+  programParent.minchoData.nodes.push(
+    ...collectExtractionBindings(path, alias)
+  );
 
   // Creates an export declaration for the CSS
   programParent.minchoData.nodes.push(
@@ -86,13 +90,7 @@ export function transformCallExpression(path: NodePath<t.CallExpression>) {
     )
   );
 
-  // Creates an alias for the imported identifier
-  // because other transforms use the imported ident as reference
-  const alias = t.variableDeclaration("var", [
-    t.variableDeclarator(importedIdentifier, identifier)
-  ]);
   programParent.minchoData.nodes.push(alias);
-  recordExtractionInitializer(path, alias);
   const publishedCall = path.node;
   path.replaceWith(importedIdentifier);
   completeExtractionPublication(programParent, publishedCall);

@@ -9,7 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { css, defineRules, mincho$, rules } from "@mincho-js/css";
 import { cx } from "@mincho-js/css/classname";
 import { createCompiledDefineRulesCxRuntime } from "@mincho-js/css/defineRules/createDefineRulesCxRuntime";
+import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
 import { endFileScope, setFileScope } from "@vanilla-extract/css/fileScope";
+import { serializeVanillaModule } from "@vanilla-extract/integration";
 import { babelTransform } from "../testUtils/plugin.js";
 import { types as t } from "@babel/core";
 import { parseModuleProgram } from "../moduleGraph.js";
@@ -3205,20 +3207,249 @@ describe("configured JSX callable values", () => {
       "custom-preset": { cx: plainCx, css: definition.css },
       "./theme.css.js": { getStyles }
     });
+    const runtimeSidecar = executeModule(
+      serializeVanillaModule([], sidecar, null),
+      {}
+    );
     const runtime = executeModule(code, {
       "@mincho-js/css/classname": { cx },
-      [result[0]]: sidecar
+      [result[0]]: runtimeSidecar
     });
     const Box = runtime.Box as () => { props: { className: string } };
 
     expect(Box().props.className).toBe(
       cx("external", definition.css({ padding: 12 }))
     );
-    expect(Object.values(sidecar)).not.toContain(plainCx);
-    expect(Object.values(sidecar)).toContain(null);
+    expect(Object.values(runtimeSidecar)).toContainEqual({ value: null });
     expect(getStyles).toHaveBeenCalledOnce();
     expect(plainCx).not.toHaveBeenCalled();
   });
+
+  it.each(["class", "rule"])(
+    "keeps a returned %s alongside a factory class",
+    (kind) => {
+      const { code, result } = babelTransform(
+        `import { first, last } from "./palette.css.js";
+       export const Box = () => <div css={[first(), last()]} />;`,
+        { jsxCssProp }
+      );
+      const definition = defineRules({ properties: { padding: [4] } });
+      const css = vi.fn(definition.css);
+      const rule = { padding: 4 } as const;
+      const first = vi.fn(() => "manual");
+      const last = vi.fn(() => (kind === "class" ? "other" : rule));
+      const sidecar = executeModule(result[1], {
+        "@mincho-js/css": { mincho$ },
+        "custom-preset": { css },
+        "./palette.css.js": { first, last }
+      });
+      const runtime = executeModule(code, {
+        "@mincho-js/css/classname": { cx },
+        [result[0]]: sidecar
+      });
+      const Box = runtime.Box as () => { props: { className: string } };
+      expect(Box().props.className).toBe(
+        cx("manual", kind === "class" ? "other" : definition.css(rule))
+      );
+      expect(css.mock.calls).toEqual(kind === "class" ? [] : [[rule]]);
+      expect(first).toHaveBeenCalledOnce();
+      expect(last).toHaveBeenCalledOnce();
+    }
+  );
+
+  it.each([
+    ['["external"]', [], "external"],
+    ['["external", [false, "manual"]]', [], "external manual"],
+    ["getClasses()", ["classes"], "external manual"],
+    ["[getClasses(), empty()]", ["classes", "empty"], "external manual"],
+    ["empty()", ["empty"], ""],
+    ["numberClass(0)", ["number"], ""],
+    ["numberClass(12)", ["number"], "12"]
+  ] as const)(
+    "composes class leaves without compiling a rule in %s",
+    (expression, expected, className) => {
+      const definition = defineRules({ properties: { padding: [4] } });
+      const calls: string[] = [];
+      const css = vi.fn(definition.css);
+      const { code, result } = babelTransform(
+        `import { getClasses, empty, numberClass } from "./theme.css.js"; export const Box=()=> <div css={${expression}}/>;`,
+        { jsxCssProp }
+      );
+      const modules = {
+        "@mincho-js/css": { mincho$ },
+        "@mincho-js/css/classname": { cx },
+        "custom-preset": { css },
+        "./theme.css.js": {
+          getClasses() {
+            calls.push("classes");
+            return ["external", [false, "manual"]];
+          },
+          numberClass(value: number) {
+            calls.push("number");
+            return value;
+          },
+          empty() {
+            calls.push("empty");
+            return [];
+          }
+        }
+      };
+      const sidecar = executeModule(result[1], modules);
+      const { Box } = executeModule(code, {
+        ...modules,
+        [result[0]]: sidecar
+      }) as { Box(): { props: { className: string } } };
+      expect(Box().props.className).toBe(className);
+      expect(Box().props.className).toBe(className);
+      expect(calls).toEqual(expected);
+      expect(css).not.toHaveBeenCalled();
+    }
+  );
+
+  it("evaluates the complete input before compiling classes with the preset merger", () => {
+    const definition = defineRules({ properties: { padding: [4, 12] } });
+    const shared = { padding: 4 as 4 | 12 };
+    const trace: string[] = [];
+    const { code, result } = babelTransform(
+      'import {first,last} from "./theme.css.js"; export const Box=()=> <div css={[first(),last()]}/>;',
+      { jsxCssProp, extractCalls: { "custom-preset": ["css", "cx"] } }
+    );
+    const modules = {
+      "@mincho-js/css": { mincho$ },
+      "@mincho-js/css/classname": { cx },
+      "custom-preset": {
+        css: (value: typeof shared) => {
+          trace.push("css:" + value.padding);
+          return definition.css(value);
+        },
+        cx: definition.cx
+      },
+      "./theme.css.js": {
+        first() {
+          trace.push("first");
+          return shared;
+        },
+        last() {
+          trace.push("last");
+          shared.padding = 12;
+          return "manual";
+        }
+      }
+    };
+    const sidecar = executeModule(result[1], modules);
+    const { Box } = executeModule(code, {
+      ...modules,
+      [result[0]]: sidecar
+    }) as { Box(): { props: { className: string } } };
+    expect(Box().props.className).toBe(
+      definition.cx(definition.css({ padding: 12 }), "manual")
+    );
+    expect(trace).toEqual(["first", "last", "css:12"]);
+  });
+
+  it.each([
+    ["[wide(), narrow()]", ["wide", "narrow"], 4],
+    ["[narrow(), wide()]", ["narrow", "wide"], 12],
+    ["[[narrow()], [wide()]]", ["narrow", "wide"], 12],
+    ["[narrow(), false, wide()]", ["narrow", "wide"], 12],
+    ["[narrow(), inactive(), wide()]", ["narrow", "inactive", "wide"], 12],
+    ["[wide(), manual(), narrow()]", ["wide", "manual", "narrow"], 4],
+    ["[narrow(), manual(), wide()]", ["narrow", "manual", "wide"], 12],
+    ['[wide(), "external", narrow()]', ["wide", "narrow"], 4],
+    ['[narrow(), "external", wide()]', ["narrow", "wide"], 12],
+    [
+      "[[narrow(), false], [manual(), wide()]]",
+      ["narrow", "manual", "wide"],
+      12
+    ]
+  ] as const)(
+    "keeps css-only factory order in %s",
+    (array, order, paddingLeft) => {
+      const emitted: Array<{ selector: string; rule: object }> = [];
+      setAdapter({
+        appendCss(rule) {
+          if (rule.type === "local") emitted.push(rule);
+        },
+        registerClassName() {},
+        registerComposition() {},
+        markCompositionUsed() {},
+        onEndFileScope() {},
+        getIdentOption: () => "short"
+      });
+      try {
+        const definition = defineRules({
+          properties: { paddingLeft: [4, 12], paddingRight: [12] },
+          shortcuts: { px: ["paddingLeft", "paddingRight"] }
+        });
+        const rules = { wide: { px: 12 }, narrow: { paddingLeft: 4 } } as const;
+        const configuredCss = vi.fn(definition.css);
+        // Previously emitted selectors retain stylesheet order across uses.
+        definition.css(rules.wide);
+        definition.css(rules.narrow);
+        const calls: string[] = [];
+        const { code, result } = babelTransform(
+          `import {wide, narrow, inactive, manual} from "./palette.css.js";
+         export const Box = () => <div css={${array}} />;`,
+          { jsxCssProp }
+        );
+        const sidecar = executeModule(result[1], {
+          "@mincho-js/css": { mincho$ },
+          "custom-preset": { css: configuredCss },
+          "./palette.css.js": {
+            manual() {
+              calls.push("manual");
+              return "external";
+            },
+            inactive() {
+              calls.push("inactive");
+              return false;
+            },
+            wide() {
+              calls.push("wide");
+              return rules.wide;
+            },
+            narrow() {
+              calls.push("narrow");
+              return rules.narrow;
+            }
+          }
+        });
+        const runtime = executeModule(code, {
+          "@mincho-js/css/classname": { cx },
+          [result[0]]: sidecar
+        });
+        const Box = runtime.Box as () => { props: { className: string } };
+        const actual = Box().props.className;
+        expect(Box().props.className).toBe(actual);
+        expect(calls).toEqual(order);
+        const classes = actual.split(" ");
+        expect(
+          Object.assign(
+            {},
+            ...emitted
+              .filter((row) => classes.includes(row.selector))
+              .map((row) => row.rule)
+          )
+        ).toEqual({ paddingLeft, paddingRight: 12 });
+        const external =
+          array.includes("manual()") || array.includes('"external"');
+        const inputs = order
+          .filter((key) => key !== "manual")
+          .map((key) => (key === "inactive" ? (false as const) : rules[key]));
+        if (!external && array.includes("false")) inputs.splice(1, 0, false);
+        const authored =
+          !external && array.startsWith("[[")
+            ? inputs.map((rule) => [rule])
+            : inputs;
+        expect(actual).toBe(
+          cx(definition.css(authored), external && "external")
+        );
+        expect(configuredCss).toHaveBeenCalledExactlyOnceWith(authored);
+      } finally {
+        removeAdapter();
+      }
+    }
+  );
 
   it.each([
     ["[getWide(), getNarrowLeft()]", false],
@@ -3256,11 +3487,13 @@ describe("configured JSX callable values", () => {
       const compiledCx = createCompiledDefineRulesCxRuntime(
         ...serializedCx.args
       );
-      const runtimeSidecar = Object.fromEntries(
-        Object.entries(sidecar).map(([name, value]) => [
-          name,
-          value === definition.cx ? compiledCx : value
-        ])
+      const runtimeSidecar = executeModule(
+        serializeVanillaModule([], sidecar, null),
+        {
+          "@mincho-js/css/defineRules/createDefineRulesCxRuntime": {
+            createCompiledDefineRulesCxRuntime
+          }
+        }
       );
       const runtime = executeModule(code, {
         "@mincho-js/css/classname": { cx },
@@ -7376,17 +7609,27 @@ describe("destructuring owner families", () => {
 });
 
 describe("unreachable JSX CSS arms", () => {
-  it.each([false, true])(
-    "only prepares a selectable rule in configured cx (selected=%s)",
-    (selected) => {
+  it.each([
+    ['false ? rule : "ok"', false, "base ok"],
+    ['true ? rule : "ok"', true, ""],
+    ["false && rule", false, "base"],
+    ["true && rule", true, ""],
+    ["disabled && rule", false, "base"],
+    ["enabled && rule", true, ""]
+  ] as const)(
+    "only prepares a selectable rule in configured cx (%s)",
+    (expression, selected, expected) => {
       const source = `
         import {cx} from "custom-preset";
+        const disabled = false, enabled = true;
         const rule = {padding: 12}; rule.padding = 24;
-        export const Box = base => <div css={cx(base, ${selected} ? rule : "ok")} />;
+        export const Box = base => <div css={cx(base, ${expression})} />;
       `;
       const transform = () => babelTransform(source, { jsxCssProp });
       if (selected) {
-        expect(transform).toThrow(/CSS factory values must not be mutated/);
+        expect(transform).toThrow(
+          "CSS factory values must not be mutated or passed to mutable consumers before extraction."
+        );
         return;
       }
       const { code, result } = transform();
@@ -7400,10 +7643,34 @@ describe("unreachable JSX CSS arms", () => {
         ...modules,
         [result[0]]: sidecar
       }) as { Box(base: string): { props: { className: string } } };
-      expect(Box("base").props.className).toBe("base ok");
+      expect(Box("base").props.className).toBe(expected);
       expect(result[1]).not.toContain("padding");
     }
   );
+
+  it("keeps the feature flag read when it precedes initialization", () => {
+    const { code, result } = babelTransform(
+      `import {cx} from "custom-preset";
+       const rule = {padding: 12}; rule.padding = 24;
+       export function Box(base) {
+         const element = <div css={cx(base, disabled && rule)} />;
+         const disabled = false;
+         return element;
+       }`,
+      { jsxCssProp }
+    );
+    const modules = {
+      "custom-preset": { css, cx },
+      "@mincho-js/css/classname": { cx },
+      "@mincho-js/css": { mincho$ }
+    };
+    const { Box } = executeModule(code, {
+      ...modules,
+      [result[0]]: executeModule(result[1], modules)
+    }) as { Box(base: string): unknown };
+    expect(() => Box("base")).toThrow(ReferenceError);
+    expect(result[1]).not.toContain("padding");
+  });
 
   it.each([false, true])(
     "does not lower CSS operands in a dead JSX element (%s)",

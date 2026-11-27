@@ -5,6 +5,8 @@ import {
   CompilationDiagnostics,
   InternalCompilationCache,
   internalCanSkipMinchoTransform,
+  internalCssCompilerDependencyNames,
+  internalCaptureBuildAliases,
   internalCanBypassJsxRuntimeGuards,
   InternalCompilationExecution,
   type MinchoExecutionOptions,
@@ -22,6 +24,9 @@ import {
   type InternalStaticCssEvalMetadataLike as StaticCssEvalMetadata,
   type InternalStaticCssEvalSourceResolution as StaticCssEvalSourceResolution,
   babelTransformSource,
+  internalCreateNativeApplicationTransform,
+  internalPossibleNativeApplicationInput,
+  internalNativeApplicationEvaluationOptions,
   internalPreparationGraph as PreparationGraph,
   internalCollectStaticCssEvalDependencyIds as collectStaticCssEvalDependencyIds,
   compile,
@@ -49,6 +54,8 @@ import type { BuildOptions, ResolveOptions } from "esbuild";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
+import { types } from "node:util";
 import {
   dirname,
   isAbsolute,
@@ -75,7 +82,51 @@ import {
 } from "./staticCssEvalSourceProvider.js";
 import { appendInlineSourceMap } from "./inlineSourceMap.js";
 
+function hasExactBuildPlugins(
+  options: BuildOptions,
+  expected: readonly EsbuildPlugin[]
+): boolean {
+  if (types.isProxy(options)) return false;
+  const list = Object.getOwnPropertyDescriptor(options, "plugins");
+  if (!list || !Object.prototype.hasOwnProperty.call(list, "value"))
+    return false;
+  const plugins: unknown = list.value;
+  if (
+    !Array.isArray(plugins) ||
+    types.isProxy(plugins) ||
+    plugins.length !== expected.length
+  )
+    return false;
+  return expected.every((plugin, i) => {
+    const entry = Object.getOwnPropertyDescriptor(plugins, i);
+    return (
+      entry !== undefined &&
+      Object.prototype.hasOwnProperty.call(entry, "value") &&
+      entry.value === plugin
+    );
+  });
+}
+
 const sidecarCssImports = Symbol("Mincho sidecar CSS imports");
+const residentOrigin = Symbol("native application sidecar");
+const deferredApplicationView = Symbol("native application view unavailable");
+
+type SidecarOwner = {
+  path: string;
+  mainFilePath: string;
+  parserPlugins?: BabelTransformResult["parserPlugins"];
+};
+
+type ResidentOrigin = SidecarOwner &
+  Readonly<{
+    id: string;
+    file: string;
+    suffix: string;
+    contents: string;
+    generation: object;
+  }>;
+
+type SidecarData = SidecarOwner & { [residentOrigin]?: ResidentOrigin };
 type NativeCssImport = {
   specifier: string;
   resolveDir: string;
@@ -348,7 +399,8 @@ function createMinchoEsbuildPlugin(
   }: MinchoEsbuildPluginOptions = {},
   getRuntimeBridge?: (build: PluginBuild) => NativeCssRuntimeBridge,
   ownsNativeTail?: (build: PluginBuild, args: OnLoadArgs) => boolean,
-  nativeCss = false
+  nativeCss = false,
+  ownsBuildSetup?: (build: PluginBuild) => boolean
 ): EsbuildPlugin {
   const plugin: EsbuildPlugin = {
     name: "mincho-js-esbuild",
@@ -399,6 +451,109 @@ function createMinchoEsbuildPlugin(
 
       const runtimeOptimizations = new InternalRuntimeOptimizations();
       const scriptOwners = new AsyncLocalStorage<ReadonlySet<string>>();
+      const speculativeScript = new AsyncLocalStorage<true>();
+      const residentSidecars = new Map<string, ResidentOrigin>();
+      let residentGeneration = {};
+      const residentPackageNames = new Map<
+        string,
+        Promise<ReadonlySet<string> | undefined>
+      >();
+
+      const setupAliases = internalCaptureBuildAliases(build.initialOptions);
+      const ownsAliasSetup = () =>
+        ownsBuildSetup?.(build) ??
+        hasExactBuildPlugins(build.initialOptions, [plugin]);
+      const ownedAliasSetupAtRegistration = ownsAliasSetup();
+      const residentAliasInputs = new Map<string, readonly string[]>();
+      async function aliasesPreserveNativeOwner(
+        path: string,
+        generation: object
+      ): Promise<boolean> {
+        // esbuild snapshots flags before onStart. A subsequently observed
+        // change is not permission to reinterpret the native resolution.
+        if (!setupAliases?.matches(build.initialOptions)) return false;
+        const aliases = setupAliases.entries;
+        if (!aliases.length) return true;
+        // An unknown later setup can change a flag and restore it in onStart.
+        // Snapshot equality proves a configured alias only on the owned path.
+        if (!ownedAliasSetupAtRegistration || !ownsAliasSetup()) return false;
+        const configuredSource =
+          typeof jsxCssProp === "object" && jsxCssProp
+            ? jsxCssProp.importSource
+            : undefined;
+        const [name, target] = aliases[0]!;
+        // Only a single configured bare-package alias to a separate physical
+        // preset can coexist with the closed plain JS owner.
+        if (
+          aliases.length !== 1 ||
+          name !== configuredSource ||
+          !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name) ||
+          isBuiltin(name) ||
+          !(
+            isAbsolute(target) ||
+            target.startsWith("./") ||
+            target.startsWith("../")
+          )
+        )
+          return false;
+        try {
+          const targetPath = resolvePath(
+            build.initialOptions.absWorkingDir ?? process.cwd(),
+            target
+          );
+          const [owner, preset] = await Promise.all([
+            fs.promises.realpath(path),
+            fs.promises.realpath(targetPath)
+          ]);
+          // esbuild can read returned watch paths even for one-shot builds.
+          // Never hand it an unused alias that resolved to a special file.
+          if (!(await fs.promises.stat(preset)).isFile()) return false;
+          if (generation === residentGeneration)
+            residentAliasInputs.set(path, [targetPath, preset]);
+          if (preset === owner) return false;
+          // The declaration graph is traversed once per selected CSS package
+          // key and watch generation (including PnP's virtual issuer context).
+          const css = createRequire(path).resolve("@mincho-js/css");
+          let pending = residentPackageNames.get(css);
+          if (!pending) {
+            pending = internalCssCompilerDependencyNames(path).catch(
+              () => undefined
+            );
+            residentPackageNames.set(css, pending);
+          }
+          const names = await pending;
+          return (
+            generation === residentGeneration &&
+            setupAliases.matches(build.initialOptions) &&
+            names !== undefined &&
+            !names.has(name)
+          );
+        } catch {
+          return false;
+        }
+      }
+      function clearResidentOrigins() {
+        residentGeneration = {};
+        residentSidecars.clear();
+        localCandidates.clear();
+        residentPackageNames.clear();
+        residentAliasInputs.clear();
+      }
+      const localRequests = new Map(
+        Object.entries(extractCalls ?? {})
+          .filter(([request]) => request.startsWith(".") || isAbsolute(request))
+          .map(
+            ([request, names]) =>
+              [
+                resolvePath(
+                  build.initialOptions.absWorkingDir ?? process.cwd(),
+                  request
+                ),
+                names
+              ] as const
+          )
+      );
+      const localCandidates = new Map<string, boolean>();
       const preparationGraph = new PreparationGraph();
       build.onStart(() => runtimeBridge?.begin());
       const preparedScripts = new Map<
@@ -426,6 +581,7 @@ function createMinchoEsbuildPlugin(
         preparationGraph.clear();
         sidecarOwners.clear();
         sidecarLoads.clear();
+        clearResidentOrigins();
       });
 
       const diagnostics = new CompilationDiagnostics(
@@ -444,6 +600,7 @@ function createMinchoEsbuildPlugin(
         };
       }
 
+      let nativeApplicationTransform: typeof babelTransformSource | undefined;
       const traced = {
         compile: (options: Parameters<typeof compile>[0]) =>
           diagnostics.run(options.originalPath, "sidecar-compile", () =>
@@ -457,18 +614,23 @@ function createMinchoEsbuildPlugin(
           ),
 
         babelTransformSource: (
-          options: Parameters<typeof babelTransformSource>[0]
+          options: Parameters<typeof babelTransformSource>[0],
+          resident: boolean
         ) =>
           diagnostics.run(options.filename, "transform", () =>
             execution.run(() =>
-              integrationHelpers.babelTransformSource(options)
+              resident
+                ? (nativeApplicationTransform ??=
+                    internalCreateNativeApplicationTransform())(options)
+                : integrationHelpers.babelTransformSource(options)
             )
           ),
 
         processDefineRulesPresetRegistryFile: (
-          options: Parameters<typeof internalProcessManagedRegistryFile>[0]
+          options: Parameters<typeof internalProcessManagedRegistryFile>[0],
+          diagnosticId = options.filePath
         ) =>
-          diagnostics.run(options.filePath, "css-evaluation", () =>
+          diagnostics.run(diagnosticId, "css-evaluation", () =>
             execution.run(() =>
               integrationHelpers.processDefineRulesPresetRegistryFile({
                 ...options,
@@ -524,6 +686,7 @@ function createMinchoEsbuildPlugin(
         preparationGraph.clear();
         sidecarOwners.clear();
         sidecarLoads.clear();
+        clearResidentOrigins();
         assets.beginBuild();
       });
       build.onResolve({ filter: /.*/ }, (args) =>
@@ -565,6 +728,7 @@ function createMinchoEsbuildPlugin(
         preparationGraph.clear();
         sidecarOwners.clear();
         sidecarLoads.clear();
+        clearResidentOrigins();
         runtimeOptimizations.clear();
 
         try {
@@ -582,7 +746,36 @@ function createMinchoEsbuildPlugin(
         }
       });
 
+      const currentOrigin = (origin: ResidentOrigin) =>
+        origin.generation === residentGeneration &&
+        residentSidecars.get(origin.id) === origin;
+      const staleOrigin = (file: string) => ({
+        errors: [
+          {
+            text: "Mincho native application sidecar changed during publication"
+          }
+        ],
+        watchFiles: [file]
+      });
+      const originData = (origin: ResidentOrigin): SidecarData => ({
+        path: origin.path,
+        mainFilePath: origin.mainFilePath,
+        [residentOrigin]: origin
+      });
+
       build.onResolve({ filter: /^extracted_(.*)\.css\.ts$/ }, async (args) => {
+        const origin: ResidentOrigin | undefined =
+          args.pluginData?.[residentOrigin];
+        if (origin && args.path === origin.path) {
+          if (!currentOrigin(origin) || args.importer !== origin.mainFilePath)
+            return staleOrigin(origin.mainFilePath);
+          return {
+            namespace: "extracted-css",
+            path: origin.file,
+            suffix: origin.suffix,
+            pluginData: originData(origin)
+          };
+        }
         if (!resolvers.has(args.path)) {
           return;
         }
@@ -601,10 +794,14 @@ function createMinchoEsbuildPlugin(
 
       async function compileSidecar(
         path: string,
-        pluginData: { path: string; mainFilePath: string }
+        pluginData: SidecarData
       ): Promise<OnLoadResult> {
-        const resolverContents = resolvers.get(pluginData.path)!;
-        const parserPlugins = sidecarOwners.get(path)?.parserPlugins;
+        const origin = pluginData[residentOrigin];
+        const resolverContents =
+          origin?.contents ?? resolvers.get(pluginData.path)!;
+        const parserPlugins = origin
+          ? origin.parserPlugins
+          : sidecarOwners.get(path)?.parserPlugins;
         const assetWatchFiles = new Set<string>();
         const assetBridge = assets.createCompileBridge(assetWatchFiles);
         const {
@@ -620,9 +817,14 @@ function createMinchoEsbuildPlugin(
           externals: [],
           cwd: build.initialOptions.absWorkingDir,
           loader: assets.getCompileLoaders(),
-          alias: build.initialOptions.alias,
+          alias: origin ? setupAliases?.alias : build.initialOptions.alias,
           plugins: [assetBridge.plugin],
-          cacheBridge: assetBridge.cacheBridge,
+          cacheBridge: origin
+            ? {
+                ...assetBridge.cacheBridge,
+                key: JSON.stringify([assetBridge.cacheBridge.key, origin.id])
+              }
+            : assetBridge.cacheBridge,
           cache: compilationCache,
           readFileBytes: transaction?.snapshot.readFile.bind(
             transaction.snapshot
@@ -637,6 +839,8 @@ function createMinchoEsbuildPlugin(
           ...(parserPlugins ? { parserPlugins } : {})
         });
 
+        if (origin && !currentOrigin(origin))
+          return staleOrigin(origin.mainFilePath);
         const cssImports = new Map<string, NativeCssImport>();
 
         try {
@@ -645,8 +849,14 @@ function createMinchoEsbuildPlugin(
             source: registrySource,
             symbolicTokens,
             packageGraph
-          } = await integrationHelpers.runDefineRulesPresetRegistryStep(() =>
-            traced.processDefineRulesPresetRegistryFile({
+          } = await integrationHelpers.runDefineRulesPresetRegistryStep(() => {
+            if (origin && !currentOrigin(origin))
+              throw new Error(
+                "Mincho native application sidecar changed before CSS evaluation"
+              );
+            const evaluation: Parameters<
+              typeof internalProcessManagedRegistryFile
+            >[0] = {
               source,
               cssScopeOrigins,
               filePath: path,
@@ -658,8 +868,17 @@ function createMinchoEsbuildPlugin(
                 )
               }),
               identOption: internalResolveIdentifiers(mode, identifiers)
-            })
-          );
+            };
+            return origin
+              ? traced.processDefineRulesPresetRegistryFile(
+                  internalNativeApplicationEvaluationOptions(
+                    evaluation,
+                    origin.id
+                  ),
+                  origin.file + origin.suffix
+                )
+              : traced.processDefineRulesPresetRegistryFile(evaluation);
+          });
 
           if (transaction) {
             if (!packageGraph)
@@ -720,35 +939,48 @@ function createMinchoEsbuildPlugin(
 
       async function loadSidecar(
         path: string,
-        supplied?: { path: string; mainFilePath: string }
+        supplied?: SidecarData,
+        suffix = ""
       ): Promise<OnLoadResult> {
-        const cached = sidecarLoads.get(path);
-        if (cached) return cached;
-
-        const owner = sidecarOwners.get(path) ?? supplied;
+        const origin = supplied?.[residentOrigin];
+        if (
+          origin &&
+          (!currentOrigin(origin) ||
+            origin.file !== path ||
+            origin.suffix !== suffix)
+        )
+          return staleOrigin(origin.mainFilePath);
+        const key = origin?.id ?? path;
+        const cached = sidecarLoads.get(key);
+        if (cached && !origin) return cached;
+        const owner = origin ? supplied : (sidecarOwners.get(path) ?? supplied);
         if (!owner) return {};
-
-        const pending = compileSidecar(path, owner);
-        sidecarLoads.set(path, pending);
+        const pending = cached ?? compileSidecar(path, owner);
+        if (!cached) sidecarLoads.set(key, pending);
+        const discard = () => {
+          if (sidecarLoads.get(key) === pending) sidecarLoads.delete(key);
+        };
 
         try {
           const result = await pending;
-
-          if (result.errors?.length) sidecarLoads.delete(path);
-
-          return result;
+          if (result.errors?.length) discard();
+          return origin && !currentOrigin(origin)
+            ? staleOrigin(origin.mainFilePath)
+            : result;
         } catch (error) {
-          sidecarLoads.delete(path);
-
+          discard();
+          if (origin && !currentOrigin(origin))
+            return staleOrigin(origin.mainFilePath);
           throw error;
         }
       }
 
       build.onLoad({ filter: /.*/, namespace: "extracted-css" }, (args) =>
-        loadSidecar(args.path, args.pluginData)
+        loadSidecar(args.path, args.pluginData, args.suffix)
       );
 
-      async function prepareScript(path: string) {
+      async function prepareScript(path: string, native = false) {
+        const generation = residentGeneration;
         if (scriptOwners.getStore()?.has(path)) return;
         const loader = getMinchoScriptLoader(path, build.initialOptions.loader);
         if (!loader) return;
@@ -774,22 +1006,59 @@ function createMinchoEsbuildPlugin(
               ).toString("utf8")
             : await fs.promises.readFile(path, "utf8");
 
-        const key = path + "\0" + source;
+        let resident = false;
+        const registered = localRequests.get(path);
+        if (
+          loader === "js" &&
+          registered?.length &&
+          !transaction &&
+          build.initialOptions.plugins?.[0] === plugin &&
+          build.esbuild.build === nativeBuild &&
+          /\blet\b/.test(source) &&
+          /\bfunction\b/.test(source) &&
+          (await aliasesPreserveNativeOwner(path, generation))
+        ) {
+          const candidateKey = path + "\0" + source;
+          const previous = localCandidates.get(candidateKey);
+          if (previous !== undefined) resident = previous;
+          else {
+            resident = internalPossibleNativeApplicationInput(
+              path,
+              source,
+              registered
+            );
+            if (generation === residentGeneration)
+              localCandidates.set(candidateKey, resident);
+          }
+        }
+        // A speculative import cannot get a final native occurrence in advance.
+        // Do not let it publish a legacy sidecar or wait for the host scanner.
+        if (resident && (!native || generation !== residentGeneration))
+          return deferredApplicationView;
+        const key = path + "\0" + (resident ? "resident\0" : "") + source;
         const cached = preparedScripts.get(key);
         const owner = [...(scriptOwners.getStore() ?? [])].at(-1);
-        if (cached) return preparationGraph.wait(owner, path, () => cached);
+        const observe = async (
+          pending: ReturnType<typeof prepareUncachedScript>
+        ) => {
+          const value = await preparationGraph.wait(owner, path, () => pending);
+          return resident && generation !== residentGeneration
+            ? deferredApplicationView
+            : value;
+        };
+        if (cached) return observe(cached);
 
         const owners = new Set(scriptOwners.getStore());
         owners.add(path);
         const pending = scriptOwners.run(owners, () =>
-          prepareUncachedScript(path, source, loader)
+          prepareUncachedScript(path, source, loader, resident, generation)
         );
         preparedScripts.set(key, pending);
 
         try {
-          return await preparationGraph.wait(owner, path, () => pending);
+          return await observe(pending);
         } catch (error) {
-          preparedScripts.delete(key);
+          if (preparedScripts.get(key) === pending) preparedScripts.delete(key);
 
           throw error;
         }
@@ -798,7 +1067,9 @@ function createMinchoEsbuildPlugin(
       async function prepareUncachedScript(
         path: string,
         source: string,
-        loader: NonNullable<ReturnType<typeof getScriptLoader>>
+        loader: NonNullable<ReturnType<typeof getScriptLoader>>,
+        resident: boolean,
+        generation: object
       ) {
         const ownerGeneration = jsxGuardGeneration;
         const ownerSourceHash = createHash("sha256")
@@ -1140,7 +1411,9 @@ function createMinchoEsbuildPlugin(
               if (!ownedLoad) return { watchFiles: [file], authoringId: file };
 
               const generation = jsxGuardGeneration;
-              const loaded = await ownedLoad(args);
+              const loaded = await speculativeScript.run(true, () =>
+                ownedLoad(args)
+              );
               if (!loaded) {
                 const registration = getBuildTransaction(
                   build.initialOptions
@@ -1194,11 +1467,17 @@ function createMinchoEsbuildPlugin(
                 result: ["", ""],
                 runtimeCandidates: { recipes: false, styled: false }
               }
-            : await traced.babelTransformSource(options);
+            : await traced.babelTransformSource(options, resident);
 
         const [file, cssExtract] = result.result;
 
-        if (file && cssExtract && cssExtract !== result.code) {
+        if (
+          file &&
+          cssExtract &&
+          cssExtract !== result.code &&
+          !result.nativeApplicationPhase &&
+          (!resident || generation === residentGeneration)
+        ) {
           if (resolvers.get(file) !== cssExtract)
             sidecarLoads.delete(join(path, "..", file));
 
@@ -1234,16 +1513,64 @@ function createMinchoEsbuildPlugin(
         if (args.with?.type === "json" || args.with?.type === "bytes") return;
 
         const loadGeneration = jsxGuardGeneration;
-        const prepared = await prepareScript(args.path);
+        const generation = residentGeneration;
+        const native =
+          args.namespace === "file" && !speculativeScript.getStore();
+        const prepared = await prepareScript(args.path, native);
+        if (prepared === deferredApplicationView)
+          return native ? staleOrigin(args.path) : { watchFiles: [args.path] };
         if (!prepared) return;
 
         const { options, loader, provider } = prepared;
+        const [request, contents] = prepared.result.result;
+        let origin: ResidentOrigin | undefined;
+        if (prepared.result.nativeApplicationPhase && request && contents) {
+          if (!native || generation !== residentGeneration)
+            return staleOrigin(args.path);
+          const attributes = Object.entries(args.with ?? {}).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0
+          );
+          const file = join(args.path, "..", request);
+          const digest = createHash("sha256")
+            .update(
+              JSON.stringify([
+                args.path,
+                file,
+                args.suffix,
+                attributes,
+                options.source,
+                contents
+              ])
+            )
+            .digest("hex");
+          const id = "mincho-native-application:" + digest;
+          origin = residentSidecars.get(id);
+          if (!origin) {
+            origin = Object.freeze({
+              id,
+              generation,
+              file,
+              contents,
+              path: request,
+              mainFilePath: args.path,
+              suffix: "#mincho-application-" + digest,
+              parserPlugins: prepared.result.parserPlugins
+            });
+            residentSidecars.set(id, origin);
+          }
+        }
         const result = await diagnostics.run(
           args.path,
           "runtime-optimization",
           () =>
             runtimeOptimizations.transform(options, prepared.result, {
               resolve: (importer, specifier, options) => {
+                if (
+                  origin &&
+                  importer === origin.mainFilePath &&
+                  specifier === origin.path
+                )
+                  return currentOrigin(origin) ? { id: origin.id } : null;
                 const sidecar = join(importer, "..", specifier);
 
                 return sidecarOwners.has(sidecar)
@@ -1252,8 +1579,15 @@ function createMinchoEsbuildPlugin(
               },
 
               load: async (id) => {
-                if (sidecarOwners.has(id)) {
-                  const loaded = await loadSidecar(id);
+                const nativeSidecar = residentSidecars.get(id);
+                if (nativeSidecar || sidecarOwners.has(id)) {
+                  const loaded = nativeSidecar
+                    ? await loadSidecar(
+                        nativeSidecar.file,
+                        originData(nativeSidecar),
+                        nativeSidecar.suffix
+                      )
+                    : await loadSidecar(id);
 
                   return loaded.errors?.length ||
                     typeof loaded.contents !== "string"
@@ -1268,11 +1602,14 @@ function createMinchoEsbuildPlugin(
 
                 const script = await prepareScript(id);
 
-                return script ? { source: script.result.code } : null;
+                return script && script !== deferredApplicationView
+                  ? { source: script.result.code }
+                  : null;
               }
             })
         );
 
+        if (origin && !currentOrigin(origin)) return staleOrigin(args.path);
         const { code, map, staticCssEval } = result;
         const bypassJsxGuards =
           loadGeneration === jsxGuardGeneration &&
@@ -1296,20 +1633,28 @@ function createMinchoEsbuildPlugin(
           loader,
           pluginData: {
             mainFilePath: args.path,
+            ...(origin ? { [residentOrigin]: origin } : {}),
             ...(bypassJsxGuards ? { jsxGuardGeneration: loadGeneration } : {})
           },
-          watchFiles: getWatchableStaticCssEvalDependencyFiles(
-            await rootRealpath,
-            {
-              dependencyFiles: [
-                ...new Set([
-                  ...existingDependencies,
-                  ...collectStaticCssEvalDependencyIds(staticCssEval)
-                ])
-              ]
-            },
-            args.path
-          )
+          watchFiles: [
+            ...new Set([
+              ...getWatchableStaticCssEvalDependencyFiles(
+                await rootRealpath,
+                {
+                  dependencyFiles: [
+                    ...new Set([
+                      ...existingDependencies,
+                      ...collectStaticCssEvalDependencyIds(staticCssEval)
+                    ])
+                  ]
+                },
+                args.path
+              ),
+              ...(generation === residentGeneration
+                ? (residentAliasInputs.get(args.path) ?? [])
+                : [])
+            ])
+          ]
         };
       }
 
@@ -1368,7 +1713,9 @@ export const minchoEsbuildPlugins = (
       build.initialOptions.plugins?.at(-2) === scriptPlugin &&
       build.initialOptions.plugins.at(-1) === nativePlugin &&
       getRuntimeBridge(build).declinesScript(args),
-    true
+    true,
+    ({ initialOptions }) =>
+      hasExactBuildPlugins(initialOptions, [scriptPlugin, nativePlugin])
   );
   const nativePlugin: EsbuildPlugin = {
     name: vanillaExtractPlugin().name,

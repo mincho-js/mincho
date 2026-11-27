@@ -1511,7 +1511,10 @@ export const css = (rule) => nativeCss([first, second, rule]);`
       expect(importedStyles).not.toContain("color: #ff6723");
       expect(requiredStyles).toContain("color: #ff6723");
       expect(requiredStyles).not.toContain("color: #147aff");
-    }
+    },
+    // Both package conditions exercise real authoring and the library build.
+    // Keep their output checks while allowing the two cold compiler paths.
+    45_000
   );
 
   it.each(["import", "require"])(

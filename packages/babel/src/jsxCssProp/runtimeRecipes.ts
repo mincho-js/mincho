@@ -9,11 +9,12 @@ import {
 } from "../transforms/extractionPublication.js";
 import type { ProgramScope } from "../types.js";
 import {
+  crossesWithEnvironment,
   initializationDominatesRead,
   isProvablyUnexecuted
 } from "../extractionCalls/evaluation.js";
 import { arrayIncludesResultProof } from "../extractionCalls/arrayMapResult.js";
-import { types as t, type NodePath } from "@babel/core";
+import { template, types as t, type NodePath } from "@babel/core";
 import { addNamespace } from "@babel/helper-module-imports";
 import type { Binding } from "@babel/traverse";
 import {
@@ -35,7 +36,10 @@ import {
 } from "../extractionCalls/mathResult.js";
 import { recipeRuntimeFactories } from "../optimizations/recipeFactories.js";
 import { hasDynamicScope } from "../optimizations/dynamicScope.js";
-import { collectRuntimeSourceEvidence } from "../optimizations/runtimeSourceReference.js";
+import {
+  collectRuntimeSourceEvidence,
+  isRuntimeSourceReference
+} from "../optimizations/runtimeSourceReference.js";
 import { isSupportedStaticCssPrimitiveLiteral } from "../staticCssEval/sameFile/primitives.js";
 import {
   getDestructuredBindingSource,
@@ -55,6 +59,7 @@ import {
 } from "../staticCssEval/propertySelection.js";
 import { registerImportMethod } from "../utils.js";
 import { analyzeCssPropSidecarHoistability } from "./modeAnalysis.js";
+import { cssModuleName } from "./constants.js";
 import { cssPropImportSource } from "./options.js";
 import { isSidecarSafeCssRuleExpression } from "./sidecarSafety.js";
 
@@ -128,9 +133,9 @@ function visitCssValue(path: NodePath<t.Node>, prepare: boolean): boolean {
     return true;
   });
 
-  // Keep complete style arrays in their existing atomic compilation path.
-  // Only the JSX consumer is visited; shared array initializers stay intact.
-  if (!supported || callables.length === 0) return false;
+  // Literal class lists need no style publication. Leave their values in
+  // the JSX consumer, which already composes nested class leaves.
+  if (!supported || callables.length === 0) return isStaticClassBranch(value);
   if (
     hasTemplate &&
     !callables.every(
@@ -143,17 +148,129 @@ function visitCssValue(path: NodePath<t.Node>, prepare: boolean): boolean {
     return false;
 
   if (prepare) {
-    for (const element of elements) {
-      if (element.isExpression()) visitCssValue(element, true);
+    const role = runtimeCxBinding(
+      value,
+      cssPropImportSource(value.scope),
+      true
+    );
+    const factories: NodePath<t.CallExpression>[] = [];
+    const allFactories = collectStaticArrayFactories(value, factories);
+    let argument: t.Expression;
+    if (allFactories && factories.length > 1) {
+      // A css-only preset needs the complete rule list to resolve conflicts.
+      // A real recipe merger still receives the individually compiled classes.
+      const css = registerImportMethod(
+        value,
+        "css",
+        cssPropImportSource(value.scope)
+      );
+      for (const factory of factories)
+        normalizeClosedOptionalFactoryArguments(factory);
+      const compile = compileFactoryValue(
+        value,
+        t.cloneNode(value.node),
+        css,
+        t.cloneNode(role)
+      );
+      argument = markBuildEvaluation(
+        t.callExpression(registerImportMethod(value, "mincho$"), [
+          t.arrowFunctionExpression([], compile)
+        ])
+      );
+    } else {
+      for (const element of elements) {
+        if (element.isExpression()) visitCssValue(element, true);
+      }
+      argument = t.cloneNode(value.node);
     }
-
-    // These elements are already classes. Avoid interpreting a runtime recipe
-    // call inside an array branch as a second style factory during lowering.
-    const cx = runtimeCxBinding(value, cssPropImportSource(value.scope), true);
-    value.replaceWith(t.callExpression(cx, [t.cloneNode(value.node)]));
+    const cx = t.logicalExpression(
+      "??",
+      role,
+      registerImportMethod(value, "cx", "@mincho-js/css/classname")
+    );
+    value.replaceWith(t.callExpression(cx, [argument]));
     preparedClassValues.add(value.node);
   }
 
+  return true;
+}
+
+// Evaluate the whole authored input before compiling any rule. In a
+// css-only preset the complete ordered list owns the cascade. A recipe cx
+// receives individual classes and resolves their conflicts at the consumer.
+const factoryCompilerDeclaration = template.statement(`
+  function %%id%%(input, css, separate) {
+    const isClass = value => value == null || value === false ||
+      typeof value === "string" || typeof value === "number";
+    const asClass = value => isClass(value) ? value : css(value);
+    if (!Array.isArray(input)) return asClass(input);
+    if (separate) {
+      const leaves = [input].flat(1 / 0);
+      return leaves.every(isClass) ? input : leaves.map(asClass);
+    }
+    const classes = [];
+    const rules = [];
+    let firstRule;
+    const collect = value => {
+      if (Array.isArray(value)) return Array.prototype.map.call(value, collect);
+      if (isClass(value)) classes.push(value);
+      else {
+        if (!rules.length) firstRule = classes.length;
+        rules.push(value);
+      }
+      return value;
+    };
+    const ordered = collect(input);
+    if (!rules.length) return ordered;
+    if (rules.some(value => typeof value !== "object"))
+      return ordered.flat(1 / 0).map(asClass);
+    if (classes.every(value => value == null || value === false))
+      return css(ordered);
+    classes.splice(firstRule, 0, css(rules.length === 1 ? rules[0] : rules));
+    return classes;
+  }
+`);
+const factoryCompilers = new WeakMap<
+  ProgramScope["minchoData"],
+  t.Identifier
+>();
+function compileFactoryValue(
+  path: NodePath<t.Node>,
+  input: t.Expression,
+  css: t.Identifier,
+  separate: t.Expression
+) {
+  const program = path.scope.getProgramParent() as ProgramScope;
+  let id = factoryCompilers.get(program.minchoData);
+  if (!id) {
+    id = program.generateUidIdentifier("compileFactoryValue");
+    program.minchoData.nodes.push(factoryCompilerDeclaration({ id }));
+    factoryCompilers.set(program.minchoData, id);
+  }
+  const call = t.callExpression(t.cloneNode(id), [input, css, separate]);
+  // JSX lowering clones this expression before checking later consumers.
+  call.extra = { minchoFactoryCompiler: true };
+  return call;
+}
+
+function collectStaticArrayFactories(
+  element: NodePath<t.Node | null>,
+  factories: NodePath<t.CallExpression>[]
+): boolean {
+  if (!element.isExpression()) return false;
+  const value = unwrapCxArgument(element);
+  if (value.isArrayExpression())
+    return value
+      .get("elements")
+      .every((item) => collectStaticArrayFactories(item, factories));
+  if (isStaticClassBranch(value)) return true;
+  if (
+    !value.isCallExpression() ||
+    !isImportedCssFactory(getModuleReference(value.get("callee"))) ||
+    !isStaticCall(value)
+  )
+    return false;
+  factories.push(value);
   return true;
 }
 
@@ -597,6 +714,32 @@ function isLiteralFalsyOperand(path: NodePath<t.Expression>): boolean {
   );
 }
 
+// Keep the guard expression in the generated code. Even when its read is
+// before initialization, it cannot complete normally with a truthy value.
+function readsFalsyConst(path: NodePath<t.Expression>): boolean {
+  const guard = unwrapCxArgument(path);
+  if (!guard.isIdentifier()) return false;
+  const binding = guard.scope.getBinding(guard.node.name);
+  if (
+    binding?.kind !== "const" ||
+    !binding.constant ||
+    !binding.path.isVariableDeclarator() ||
+    binding.path.node.id !== binding.identifier
+  )
+    return false;
+  const init = binding.path.get("init");
+  if (!init.isExpression() || !isLiteralFalsyOperand(init)) return false;
+  const program = guard.scope.getProgramParent().path;
+  if (!program.isProgram() || crossesWithEnvironment(guard)) return false;
+  const evidence = collectRuntimeSourceEvidence(program);
+  return (
+    evidence.bindingsCurrent &&
+    !evidence.hasGlobalEval &&
+    guard.scope.getBinding(guard.node.name) === binding &&
+    isRuntimeSourceReference(binding.path)
+  );
+}
+
 function containsStaticFactory(
   path: NodePath<t.Node>,
   seen = new Set<t.Node>(),
@@ -764,6 +907,18 @@ function analyzeFactoryValueMutation(
       if (preparedClassValues.has(call.node)) return true;
 
       const callee = call.get("callee") as NodePath<t.Node>;
+      // The sidecar helper has a reserved program UID and receives the same
+      // value and configured css that a direct rule compilation would use.
+      const compiler = factoryCompilers.get(
+        (program.scope as ProgramScope).minchoData
+      );
+      if (
+        call.node.extra?.minchoFactoryCompiler === true &&
+        compiler &&
+        callee.isIdentifier({ name: compiler.name }) &&
+        !call.scope.getBinding(compiler.name)
+      )
+        return true;
       const reference = getModuleReference(callee);
       if (
         reference &&
@@ -1157,9 +1312,14 @@ function prepareCxArgument(
       preparedClassValues.add(path.node);
       return;
     }
-    if (path.node.operator !== "&&")
-      prepareCxArgument(path.get("left"), next, spreadOperand);
-    prepareCxArgument(path.get("right"), next, spreadOperand);
+    const left = path.get("left");
+    const right = path.get("right");
+    if (path.node.operator === "&&") {
+      if (isProvablyUnexecuted(right) || readsFalsyConst(left)) return;
+    } else {
+      prepareCxArgument(left, next, spreadOperand);
+    }
+    prepareCxArgument(right, next, spreadOperand);
   } else if (path.isIdentifier()) {
     const binding = path.scope.getBinding(path.node.name);
     const initializer =
@@ -2169,24 +2329,11 @@ function lowerStaticFactory(
     "css",
     cssPropImportSource(path.scope)
   );
-  const classValue = t.logicalExpression(
-    "||",
-    t.binaryExpression(
-      "===",
-      t.unaryExpression("typeof", value),
-      t.stringLiteral("string")
-    ),
-    t.logicalExpression(
-      "||",
-      t.binaryExpression("==", value, t.nullLiteral()),
-      t.binaryExpression("===", value, t.booleanLiteral(false))
-    )
-  );
-
-  const compiled = t.conditionalExpression(
-    classValue,
-    value,
-    t.callExpression(css, [value])
+  const compiled = compileFactoryValue(
+    path,
+    t.cloneNode(value),
+    css,
+    t.booleanLiteral(false)
   );
   const truthyValue = captureTruthyResult
     ? t.conditionalExpression(
@@ -2377,23 +2524,42 @@ function runtimeCxBinding(
       ? t.memberExpression(addNamespace(path, source), t.identifier("cx"))
       : registerImportMethod(path, "cx", source);
     const value = t.identifier("cx");
+    const capability =
+      allowMissing && source !== cssModuleName
+        ? program.scope.generateUidIdentifier("prepareImplicitCxRole")
+        : undefined;
+    const legacyMerger = t.conditionalExpression(
+      t.logicalExpression(
+        "&&",
+        t.binaryExpression(
+          "===",
+          t.unaryExpression("typeof", t.cloneNode(value)),
+          t.stringLiteral("function")
+        ),
+        ownDataValue(value, "__recipe__")
+      ),
+      t.cloneNode(value),
+      t.nullLiteral()
+    );
     const body = allowMissing
       ? t.blockStatement([
           t.variableDeclaration("const", [t.variableDeclarator(value, cx)]),
           t.returnStatement(
-            t.conditionalExpression(
-              t.logicalExpression(
-                "&&",
-                t.binaryExpression(
-                  "===",
-                  t.unaryExpression("typeof", t.cloneNode(value)),
-                  t.stringLiteral("function")
-                ),
-                ownDataValue(value, "__recipe__")
-              ),
-              t.cloneNode(value),
-              t.nullLiteral()
-            )
+            capability
+              ? t.conditionalExpression(
+                  t.binaryExpression(
+                    "===",
+                    t.unaryExpression("typeof", t.cloneNode(capability)),
+                    t.stringLiteral("function")
+                  ),
+                  t.callExpression(t.cloneNode(capability), [
+                    t.cloneNode(value)
+                  ]),
+                  t.objectExpression([
+                    t.objectProperty(t.identifier("value"), legacyMerger)
+                  ])
+                )
+              : legacyMerger
           )
         ])
       : cx;
@@ -2405,7 +2571,12 @@ function runtimeCxBinding(
         t.variableDeclarator(
           identifier,
           markBuildEvaluation(
-            t.callExpression(marker, [t.arrowFunctionExpression([], body)])
+            t.callExpression(marker, [
+              t.arrowFunctionExpression(capability ? [capability] : [], body),
+              ...(capability
+                ? [t.stringLiteral("mincho:implicit-array-cx:v2")]
+                : [])
+            ])
           )
         )
       ])
@@ -2413,13 +2584,8 @@ function runtimeCxBinding(
     bindings.set(key, identifier);
   }
 
-  // Only scoped cx needs serialization; other sources keep class-name arrays.
-  return allowMissing
-    ? t.logicalExpression(
-        "??",
-        t.cloneNode(identifier),
-        registerImportMethod(path, "cx", "@mincho-js/css/classname")
-      )
+  return allowMissing && source !== cssModuleName
+    ? t.memberExpression(t.cloneNode(identifier), t.identifier("value"))
     : t.cloneNode(identifier);
 }
 

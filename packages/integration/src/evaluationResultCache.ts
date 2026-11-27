@@ -26,7 +26,19 @@ import {
   type VanillaOptions
 } from "./vanillaEvaluation.js";
 
-type Options = VanillaOptions;
+const nativeApplicationEvaluation = Symbol(
+  "native application evaluation origin"
+);
+
+type Options = VanillaOptions & { [nativeApplicationEvaluation]?: string };
+
+/** @internal Keep native occurrence identity out of ordinary CSS cache keys. */
+export function nativeApplicationEvaluationOptions<T extends VanillaOptions>(
+  options: T,
+  origin: string
+): T {
+  return { ...options, [nativeApplicationEvaluation]: origin };
+}
 
 function copyRegistry<T>(value: T): T {
   return compilationDiagnosticsEnabled()
@@ -68,6 +80,7 @@ export async function processCachedEvaluation<T>(
     ...options,
     cssScopeOrigins: snapshotCssScopeOrigins(options.cssScopeOrigins)
   };
+  const nativeOwner = options[nativeApplicationEvaluation];
   const runtimeRegistration = validateCssScopeRuntimeOrigins(
     options.source,
     options.cssScopeOrigins
@@ -197,6 +210,7 @@ export async function processCachedEvaluation<T>(
         options.identOption,
         options.staticStyles,
         options.symbolicTokens,
+        ...(nativeOwner ? [["native-application/r8", nativeOwner]] : []),
         evaluationEnvironment(),
         [...inputs]
       ])
