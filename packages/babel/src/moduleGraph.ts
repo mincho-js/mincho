@@ -49,8 +49,8 @@ import {
 } from "./optimizations/recipeFactories.js";
 import {
   getModuleReference,
-  isWriteFreeImportAlias,
   hasLocalValueMutation,
+  isWriteFreeImportAlias,
   staticMemberName,
   type ModuleReference
 } from "./commonjs/bindings.js";

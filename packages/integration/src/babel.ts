@@ -32,6 +32,8 @@ import {
   internalCollectRuntimeCandidates,
   internalGetStaticCssEvalLiteralRequireImportPath,
   internalHasConfiguredGeneratorOverride,
+  internalIsWriteFreeImportAlias,
+  internalMatchingDynamicRuntimeRequests,
   internalParseModuleProgram,
   internalNormalizeTypeScriptCommonJs,
   minchoBabelPlugin,
@@ -370,10 +372,24 @@ async function reconcileEmittedEsmImports(
   const ranges: { start: number; end: number }[] = [];
   traverse(ast, {
     Program(program) {
+      const dynamicRequests = internalMatchingDynamicRuntimeRequests(
+        program,
+        new Set(
+          cleanup.sites
+            .filter(
+              (node) =>
+                node.phase == null &&
+                !(node.attributes ?? node.assertions)?.length
+            )
+            .map((node) => node.source.value)
+        )
+      );
       const imports = program
         .get("body")
         .filter((path) => path.isImportDeclaration());
       for (const site of cleanup.sites) {
+        const request = requestKey(site);
+        if (request && dynamicRequests.has(request)) continue;
         const matches = imports.filter((path) =>
           t.isNodesEquivalent(path.node, site)
         );
@@ -392,11 +408,11 @@ async function reconcileEmittedEsmImports(
           ) ||
           node.specifiers.some((specifier) => {
             const binding = program.scope.getBinding(specifier.local.name);
-            return (
-              !binding?.constant ||
-              binding.path.node !== specifier ||
-              binding.referenced
-            );
+            if (binding?.path.node !== specifier || binding.referenced)
+              return true;
+            return t.isImportNamespaceSpecifier(specifier)
+              ? !binding.constant
+              : !internalIsWriteFreeImportAlias(binding);
           })
         )
           continue;

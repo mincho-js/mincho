@@ -26,6 +26,7 @@ import { prepareExtractCalls } from "./extractionCalls/index.js";
 import { normalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 import {
   hasConfiguredGeneratorOverride,
+  hasConfiguredPostHook,
   optimizeRuntimeCodegen,
   removeUnusedExtractedImports,
   removeUnusedGeneratedImports,
@@ -141,7 +142,8 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
                       })
                     : undefined
                 }
-              : undefined
+              : undefined,
+            !optionalSites && hasConfiguredPostHook(state.file.opts)
           );
           removeUnusedJsxCssPropCssModuleImports(path);
           removeUnusedGeneratedImports(path);
@@ -240,8 +242,14 @@ export {
   inspectCommonJs as internalInspectCommonJs,
   commonJsToEsmPlugin as internalCommonJsToEsmPlugin
 } from "./commonjs/esm.js";
-export { getModuleReference as internalGetModuleReference } from "./commonjs/bindings.js";
-export { hasConfiguredGeneratorOverride as internalHasConfiguredGeneratorOverride } from "./optimizations/runtimeCodegen.js";
+export {
+  getModuleReference as internalGetModuleReference,
+  isWriteFreeImportAlias as internalIsWriteFreeImportAlias
+} from "./commonjs/bindings.js";
+export {
+  hasConfiguredGeneratorOverride as internalHasConfiguredGeneratorOverride,
+  matchingDynamicRuntimeRequests as internalMatchingDynamicRuntimeRequests
+} from "./optimizations/runtimeCodegen.js";
 export { normalizeTypeScriptCommonJs as internalNormalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 
 export {

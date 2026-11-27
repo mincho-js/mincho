@@ -49,6 +49,31 @@ function* parameterDecorators(
     yield* parameterDecorators(path.get("parameter"));
 }
 
+function isDeferredInstanceValue(parent: NodePath, child: NodePath): boolean {
+  return (
+    (parent.isClassProperty() ||
+      parent.isClassPrivateProperty() ||
+      parent.isClassAccessorProperty()) &&
+    !parent.node.static &&
+    parent.node.value === child.node
+  );
+}
+
+/** Class definition is eager; instance values and callable bodies are not. */
+export function isEagerProgramExecution(path: NodePath<t.Node>): boolean {
+  for (
+    let child = path, parent = path.parentPath;
+    parent;
+    child = parent, parent = parent.parentPath
+  ) {
+    if (parent.isFunction() || isDeferredInstanceValue(parent, child))
+      return false;
+    if (parent.isClass() && isProvablyUnexecuted(parent)) return false;
+    if (parent.isProgram()) return !isProvablyUnexecuted(path);
+  }
+  return false;
+}
+
 export function buildEvaluationOwner(
   path: NodePath<t.Node>
 ): NodePath<t.CallExpression> | undefined {
@@ -64,14 +89,7 @@ export function buildEvaluationOwner(
     if (child.isDecorator()) decorator = child.node;
     // Instance values are evaluated by construction, not class creation.
     // Computed keys remain eager, as do static fields/blocks and extends.
-    if (
-      (parent.isClassProperty() ||
-        parent.isClassPrivateProperty() ||
-        parent.isClassAccessorProperty()) &&
-      !parent.node.static &&
-      parent.node.value === child.node
-    )
-      return;
+    if (isDeferredInstanceValue(parent, child)) return;
     if (parent.isFunction()) {
       // Decorator expressions run while defining the class, not invoking its method.
       if (
@@ -1163,9 +1181,9 @@ function proveStableResult(
 /** Source position alone does not establish execution order across functions
  * or switch cases. Only a preceding declaration in the same statement list
  * (possibly enclosing the read) supplies this local initialization evidence. */
-function initializationDominatesRead(
+export function initializationDominatesRead(
   declaration: NodePath<t.VariableDeclarator>,
-  identifier: NodePath<t.Identifier>
+  identifier: NodePath<t.Identifier | t.JSXIdentifier>
 ): boolean {
   let statement: NodePath<t.Node> = declaration.parentPath;
   if (statement.parentPath?.isExportNamedDeclaration())
@@ -1196,12 +1214,23 @@ function initializationDominatesRead(
       const read = list.declarations.indexOf(parent.node);
       return declared >= 0 && read > declared;
     }
-    if (parent.node === container.node)
+    if (parent.node === container.node) {
+      if (container.isProgram()) {
+        const body: readonly t.Node[] = container.node.body;
+        const position = ({ key, node }: NodePath<t.Node>) =>
+          typeof key === "number" && body[key] === node
+            ? key
+            : body.indexOf(node);
+        const declared = position(statement);
+        const read = position(child);
+        return declared >= 0 && read >= declared;
+      }
       return (
         typeof child.key === "number" &&
         typeof statement.key === "number" &&
         child.key >= statement.key
       );
+    }
     if (
       parent.isFunction() &&
       !(
@@ -1211,14 +1240,7 @@ function initializationDominatesRead(
       )
     )
       return false;
-    if (
-      (parent.isClassProperty() ||
-        parent.isClassPrivateProperty() ||
-        parent.isClassAccessorProperty()) &&
-      !parent.node.static &&
-      parent.node.value === child.node
-    )
-      return false;
+    if (isDeferredInstanceValue(parent, child)) return false;
   }
   return false;
 }
