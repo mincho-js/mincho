@@ -628,171 +628,201 @@ describe("bundle-size application integrations", () => {
     }
   );
 
-  it.each([false, true])(
-    "merges usage from repeated compiled recipe IDs (unknown: %s)",
-    async (unknown) => {
-      const root = await fixture({
-        "main.js":
-          'import {button} from "./button.js"; globalThis.first=button({size:"small"});',
-        "button.js":
-          'import {rules} from "@mincho-js/css"; export const button=rules({base:{display:"flex"},variants:{size:{small:{color:"red"},large:{color:"blue"},unused:{color:"green"}}}});'
-      });
-      const baseline = await compile(root, { appCss: { optimize: false } });
-      const base = /\.([\w-]+)\s*\{\s*display: flex;/.exec(baseline.text)?.[1];
-      const variants = Object.fromEntries(
-        [
-          ["small", "red"],
-          ["large", "blue"],
-          ["unused", "green"]
-        ].map(([name, color]) => [
-          name,
-          new RegExp(`\\.([\\w-]+)\\s*\\{\\s*color: ${color};`).exec(
-            baseline.text
-          )?.[1]
-        ])
+  describe.sequential("repeated compiled recipe IDs", () => {
+    let root: string;
+    let baseline: string;
+
+    beforeAll(async () => {
+      root = await fixture(
+        {
+          "main.js":
+            'import {button} from "./button.js"; globalThis.first=button({size:"small"});',
+          "button.js":
+            'import {rules} from "@mincho-js/css"; export const button=rules({base:{display:"flex"},variants:{size:{small:{color:"red"},large:{color:"blue"},unused:{color:"green"}}}});'
+        },
+        false
       );
-      expect(base).toBeDefined();
-      for (const name of Object.values(variants)) expect(name).toBeDefined();
-      const generated = transformFromAstSync(
-        t.program(
+      baseline = (await compile(root, { appCss: { optimize: false } })).text;
+    }, 20_000);
+
+    afterAll(async () => {
+      if (root) await rm(root, { recursive: true, force: true });
+    });
+
+    it.each([false, true])(
+      "merges usage from repeated compiled recipe IDs (unknown: %s)",
+      async (unknown) => {
+        const base = /\.([\w-]+)\s*\{\s*display: flex;/.exec(baseline)?.[1];
+        const variants = Object.fromEntries(
           [
-            t.importDeclaration(
-              [
-                t.importSpecifier(
-                  t.identifier("createCompiledClassRuntimeFn"),
-                  t.identifier("createCompiledClassRuntimeFn")
-                )
-              ],
-              t.stringLiteral("@mincho-js/css/rules/createClassRuntimeFn")
-            ),
-            t.exportNamedDeclaration(
-              t.variableDeclaration("const", [
-                t.variableDeclarator(
-                  t.identifier("duplicate"),
-                  t.callExpression(
+            ["small", "red"],
+            ["large", "blue"],
+            ["unused", "green"]
+          ].map(([name, color]) => [
+            name,
+            new RegExp(`\\.([\\w-]+)\\s*\\{\\s*color: ${color};`).exec(
+              baseline
+            )?.[1]
+          ])
+        );
+        expect(base).toBeDefined();
+        for (const name of Object.values(variants)) expect(name).toBeDefined();
+        const generated = transformFromAstSync(
+          t.program(
+            [
+              t.importDeclaration(
+                [
+                  t.importSpecifier(
                     t.identifier("createCompiledClassRuntimeFn"),
-                    [
-                      t.valueToNode({
-                        defaultClassName: base,
-                        variantClassNames: { size: variants },
-                        defaultVariants: {},
-                        compoundVariants: []
-                      })
-                    ]
+                    t.identifier("createCompiledClassRuntimeFn")
                   )
-                )
-              ])
-            )
-          ],
-          [],
-          "module"
-        ),
-        undefined,
-        { babelrc: false, configFile: false }
-      );
-      expect(generated?.code).toBeTypeOf("string");
-      await writeFile(join(root, "duplicate.js"), generated!.code!);
-      await writeFile(
-        join(root, "main.js"),
-        'import {button} from "./button.js"; import {duplicate} from "./duplicate.js"; globalThis.first=button({size:"small"});' +
-          (unknown
-            ? "globalThis.render=size=>duplicate({size});"
-            : 'globalThis.render=()=>duplicate({size:"large"});')
-      );
-      const result = await compile(root, {
-        appCss: {
-          usage: { mode: "closed" },
-          optimize: { pruneRecipes: true }
-        }
-      });
-      expect(result.text).toContain("display: flex");
-      expect(result.text).toContain("color: red");
-      expect(result.text).toContain("color: blue");
-      expect(result.text.includes("color: green")).toBe(unknown);
-    }
-  );
-
-  it.each([
-    { scope: "module", dynamic: false },
-    { scope: "function", dynamic: false },
-    { scope: "module", dynamic: true },
-    { scope: "function", dynamic: true }
-  ])(
-    "keeps CSS for precomputed recipe class strings in $scope scope (dynamic: $dynamic)",
-    async ({ scope, dynamic }) => {
-      const root = await fixture({
-        "main.js":
-          'import {button} from "./button.js"; globalThis.render=()=>button({size:"small"});',
-        "button.js":
-          'import {rules} from "@mincho-js/css"; export const button=rules({base:{display:"flex"},variants:{size:{small:{color:"red"},large:{color:"blue"}}}});'
-      });
-      const baseline = await compile(root, { appCss: { optimize: false } });
-      const base = /\.([\w-]+)\s*\{\s*display: flex;/.exec(baseline.text)?.[1];
-      const small = /\.([\w-]+)\s*\{\s*color: red;/.exec(baseline.text)?.[1];
-      expect(base).toBeDefined();
-      expect(small).toBeDefined();
-      expect(baseline.text).toContain("color: blue");
-      const declaration = t.variableDeclaration("const", [
-        t.variableDeclarator(
-          t.identifier("cls"),
-          dynamic
-            ? t.templateLiteral(
-                [
-                  t.templateElement({ raw: `${base} ${small} ` }),
-                  t.templateElement({ raw: "" }, true)
                 ],
-                [
-                  t.memberExpression(
-                    t.identifier("globalThis"),
-                    t.identifier("extra")
+                t.stringLiteral("@mincho-js/css/rules/createClassRuntimeFn")
+              ),
+              t.exportNamedDeclaration(
+                t.variableDeclaration("const", [
+                  t.variableDeclarator(
+                    t.identifier("duplicate"),
+                    t.callExpression(
+                      t.identifier("createCompiledClassRuntimeFn"),
+                      [
+                        t.valueToNode({
+                          defaultClassName: base,
+                          variantClassNames: { size: variants },
+                          defaultVariants: {},
+                          compoundVariants: []
+                        })
+                      ]
+                    )
                   )
-                ]
+                ])
               )
-            : t.stringLiteral(`${base} ${small}`)
-        )
-      ]);
-      const generated = transformFromAstSync(
-        t.program(
-          [
-            t.exportNamedDeclaration(
-              scope === "function"
-                ? t.functionDeclaration(
-                    t.identifier("render"),
-                    [],
-                    t.blockStatement([
-                      declaration,
-                      t.returnStatement(t.identifier("cls"))
-                    ])
-                  )
-                : declaration
-            )
-          ],
-          [],
-          "module"
-        ),
-        undefined,
-        { babelrc: false, configFile: false }
-      );
-      expect(generated?.code).toBeTypeOf("string");
-      await writeFile(join(root, "classes.js"), generated!.code!);
-      await writeFile(
-        join(root, "main.js"),
-        scope === "function"
-          ? 'import "./button.js"; import {render} from "./classes.js"; globalThis.render=render;'
-          : 'import "./button.js"; import {cls} from "./classes.js"; globalThis.render=()=>cls;'
-      );
-      const result = await compile(root, {
-        appCss: {
-          usage: { mode: "closed" },
-          optimize: { scopedResourceAnalysis: true, pruneRecipes: true }
-        }
-      });
+            ],
+            [],
+            "module"
+          ),
+          undefined,
+          { babelrc: false, configFile: false }
+        );
+        expect(generated?.code).toBeTypeOf("string");
+        await writeFile(join(root, "duplicate.js"), generated!.code!);
+        await writeFile(
+          join(root, "main.js"),
+          'import {button} from "./button.js"; import {duplicate} from "./duplicate.js"; globalThis.first=button({size:"small"});' +
+            (unknown
+              ? "globalThis.render=size=>duplicate({size});"
+              : 'globalThis.render=()=>duplicate({size:"large"});')
+        );
+        const result = await compile(root, {
+          appCss: {
+            usage: { mode: "closed" },
+            optimize: { pruneRecipes: true }
+          }
+        });
+        expect(result.text).toContain("display: flex");
+        expect(result.text).toContain("color: red");
+        expect(result.text).toContain("color: blue");
+        expect(result.text.includes("color: green")).toBe(unknown);
+      }
+    );
+  });
 
-      expect(result.text).toContain("display: flex");
-      expect(result.text).toContain("color: red");
-      expect(result.text).not.toContain("color: blue");
-    }
-  );
+  describe.sequential("precomputed recipe class strings", () => {
+    let root: string;
+    let baseline: string;
+
+    beforeAll(async () => {
+      root = await fixture(
+        {
+          "main.js":
+            'import {button} from "./button.js"; globalThis.render=()=>button({size:"small"});',
+          "button.js":
+            'import {rules} from "@mincho-js/css"; export const button=rules({base:{display:"flex"},variants:{size:{small:{color:"red"},large:{color:"blue"}}}});'
+        },
+        false
+      );
+      baseline = (await compile(root, { appCss: { optimize: false } })).text;
+    }, 20_000);
+
+    afterAll(async () => {
+      if (root) await rm(root, { recursive: true, force: true });
+    });
+
+    it.each([
+      { scope: "module", dynamic: false },
+      { scope: "function", dynamic: false },
+      { scope: "module", dynamic: true },
+      { scope: "function", dynamic: true }
+    ])(
+      "keeps CSS for precomputed recipe class strings in $scope scope (dynamic: $dynamic)",
+      async ({ scope, dynamic }) => {
+        const base = /\.([\w-]+)\s*\{\s*display: flex;/.exec(baseline)?.[1];
+        const small = /\.([\w-]+)\s*\{\s*color: red;/.exec(baseline)?.[1];
+        expect(base).toBeDefined();
+        expect(small).toBeDefined();
+        expect(baseline).toContain("color: blue");
+        const declaration = t.variableDeclaration("const", [
+          t.variableDeclarator(
+            t.identifier("cls"),
+            dynamic
+              ? t.templateLiteral(
+                  [
+                    t.templateElement({ raw: `${base} ${small} ` }),
+                    t.templateElement({ raw: "" }, true)
+                  ],
+                  [
+                    t.memberExpression(
+                      t.identifier("globalThis"),
+                      t.identifier("extra")
+                    )
+                  ]
+                )
+              : t.stringLiteral(`${base} ${small}`)
+          )
+        ]);
+        const generated = transformFromAstSync(
+          t.program(
+            [
+              t.exportNamedDeclaration(
+                scope === "function"
+                  ? t.functionDeclaration(
+                      t.identifier("render"),
+                      [],
+                      t.blockStatement([
+                        declaration,
+                        t.returnStatement(t.identifier("cls"))
+                      ])
+                    )
+                  : declaration
+              )
+            ],
+            [],
+            "module"
+          ),
+          undefined,
+          { babelrc: false, configFile: false }
+        );
+        expect(generated?.code).toBeTypeOf("string");
+        await writeFile(join(root, "classes.js"), generated!.code!);
+        await writeFile(
+          join(root, "main.js"),
+          scope === "function"
+            ? 'import "./button.js"; import {render} from "./classes.js"; globalThis.render=render;'
+            : 'import "./button.js"; import {cls} from "./classes.js"; globalThis.render=()=>cls;'
+        );
+        const result = await compile(root, {
+          appCss: {
+            usage: { mode: "closed" },
+            optimize: { scopedResourceAnalysis: true, pruneRecipes: true }
+          }
+        });
+
+        expect(result.text).toContain("display: flex");
+        expect(result.text).toContain("color: red");
+        expect(result.text).not.toContain("color: blue");
+      }
+    );
+  });
 
   it.each([
     {
