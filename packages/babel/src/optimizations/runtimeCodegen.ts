@@ -3,11 +3,14 @@ import { isBuiltin } from "node:module";
 import {
   getModuleReference,
   getModuleRuntimeDemandOrigin,
-  isProvenModuleDataRead,
+  isProvenModuleDataReference,
+  isWriteTarget,
   isWriteFreeImportAlias,
   type ModuleReference
 } from "../commonjs/bindings.js";
 import type { MinchoBabelFileMetadata, ProgramScope } from "../types.js";
+import type { PreparedExtractCalls } from "../extractionCalls/types.js";
+import { staticPropertyName } from "../staticCssEval/propertySelection.js";
 import { hasDynamicScope } from "./dynamicScope.js";
 import { closedRuntimeString } from "./runtimeSourceReference.js";
 import { builtInExtractionCalls } from "../extractionCalls/builtins.js";
@@ -15,7 +18,8 @@ import {
   invocationStep,
   isEagerProgramExecution,
   isProvablyUnexecuted,
-  planEvaluation
+  planEvaluation,
+  sourceDeliveryStep
 } from "../extractionCalls/evaluation.js";
 import { getStaticCssEvalLiteralRequireImportPath } from "../staticCssEval/cjsBindings.js";
 import { getCjsAssignmentTarget } from "../staticCssEval/cjsExportTargets.js";
@@ -55,68 +59,161 @@ export function hasConfiguredPostHook(options: unknown): boolean {
   return hasConfiguredHook(options, "post");
 }
 
-function selectedEagerEsmSource(
-  reference: ReturnType<typeof getModuleReference>,
-  site: NodePath
-): string | undefined {
-  if (
-    reference?.kind === "import" &&
-    !reference.unsafe &&
-    /^\.{1,2}\//.test(reference.source) &&
-    !isProvablyUnexecuted(site) &&
-    isEagerProgramExecution(site)
-  )
-    return reference.source;
-}
+const relativeRequest = /^\.{1,2}\//;
+
+type SelectedOperation = "call" | "access" | "read";
 
 function observeSelectedRuntimeConsumption(
   path: NodePath,
-  observe: (target: NodePath, kind: "access" | "call") => void
+  config: PreparedExtractCalls | undefined,
+  observe: (reference: ModuleReference, kind: SelectedOperation) => void
 ): void {
-  if (path.isForOfStatement()) {
-    for (const step of planEvaluation(path).steps)
-      if (
-        step.kind === "observe" &&
-        step.sourceDelivery?.kind === "sync-iterator"
-      )
-        observe(step.sourceDelivery.after, "access");
+  const read = (receiver: ModuleReference, member: string) => {
+    const selected = { ...receiver, members: [...receiver.members, member] };
+    // Reading a binding from an ESM namespace cannot invoke a user getter.
+    if (
+      !(receiver.kind === "import" && !receiver.members.length) &&
+      !isProvenModuleDataReference(selected, config)
+    )
+      observe(selected, "read");
+    return selected;
+  };
+  if (path.isMemberExpression() || path.isOptionalMemberExpression()) {
+    if (isWriteTarget(path)) return;
+    const member = staticPropertyName(path.node.property, path.node.computed);
+    const memberPath: NodePath<
+      t.MemberExpression | t.OptionalMemberExpression
+    > = path;
+    const receiver = getModuleRuntimeDemandOrigin(memberPath.get("object"));
+    if (member !== null && receiver && !receiver.unsafe) read(receiver, member);
     return;
   }
 
-  if (
-    path.isCallExpression() ||
-    path.isOptionalCallExpression() ||
-    path.isNewExpression() ||
-    path.isTaggedTemplateExpression()
-  ) {
-    const target = invocationStep(path)?.invocation?.callee;
-    if (target)
-      observe(target, path.isTaggedTemplateExpression() ? "access" : "call");
+  const delivery = sourceDeliveryStep(path)?.sourceDelivery;
+  if (delivery) {
+    const receiver = getModuleRuntimeDemandOrigin(delivery.after);
+    if (!receiver || receiver.unsafe) return;
+    if (delivery.kind === "sync-iterator") observe(receiver, "access");
+    if (
+      delivery.kind === "binding-pattern" &&
+      delivery.pattern?.isObjectPattern()
+    ) {
+      const readPattern = (
+        pattern: t.ObjectPattern,
+        origin: ModuleReference
+      ) => {
+        for (const property of pattern.properties) {
+          if (!t.isObjectProperty(property)) continue;
+          const member = staticPropertyName(property.key, property.computed);
+          if (member === null) continue;
+          const selected = read(origin, member);
+          if (t.isObjectPattern(property.value))
+            readPattern(property.value, selected);
+        }
+      };
+      readPattern(delivery.pattern.node, receiver);
+    }
+    return;
   }
+
+  const target = invocationStep(path)?.invocation?.callee;
+  if (!target) return;
+  const tag = path.isTaggedTemplateExpression();
+  const reference = tag
+    ? getModuleRuntimeDemandOrigin(target)
+    : getModuleReference(target);
+  if (reference && !reference.unsafe)
+    observe(reference, tag ? "access" : "call");
 }
 
-/** Earlier relative dependencies can observe a later initializer when an
- * actual reached operation consumes one of their exported values. */
-export function selectedEagerEsmSources(
-  program: NodePath<t.Program>
-): ReadonlySet<string> {
-  const sources = new Set<string>();
+/** The require, initializer and selected operation must occur in that order.
+ * ESM requests instead finish before evaluation of the module body. */
+export function selectedRuntimeDependencies(
+  program: NodePath<t.Program>,
+  {
+    ignored,
+    extractCalls = (program.scope as ProgramScope).minchoData?.extractCalls,
+    requests,
+    normalized = false,
+    onCommonJsInvocation
+  }: {
+    ignored?: ReadonlySet<t.Node>;
+    extractCalls?: PreparedExtractCalls;
+    requests?: Pick<ReadonlySet<t.CallExpression>, "has">;
+    normalized?: boolean;
+    onCommonJsInvocation?: (
+      reference: ModuleReference,
+      kind: "access" | "call",
+      site: NodePath,
+      ordered: boolean
+    ) => void;
+  } = {}
+) {
+  const esmSources = new Set<string>();
+  const loads = new Map<t.CallExpression, { source: string; order: number }>();
+  const lastUse = new Map<string, number>();
+  let order = 0;
+  const visit = (path: NodePath) => {
+    order++;
+    if (path.isCallExpression() && requests?.has(path.node)) {
+      const source = getStaticCssEvalLiteralRequireImportPath(
+        path.node,
+        path.scope
+      );
+      if (source && isEagerProgramExecution(path))
+        loads.set(path.node, { source, order });
+    }
+    observeSelectedRuntimeConsumption(path, extractCalls, (reference, kind) => {
+      if (
+        reference.members.includes(null) ||
+        (ignored?.size &&
+          (ignored.has(path.node) ||
+            path.findParent((parent) => ignored.has(parent.node))))
+      )
+        return;
+      const ordered =
+        relativeRequest.test(reference.source) && isEagerProgramExecution(path);
+      if (reference.kind === "require") {
+        if (normalized && path.isNewExpression()) return;
+        if (kind !== "read")
+          onCommonJsInvocation?.(reference, kind, path, ordered);
+        if (ordered) lastUse.set(reference.source, order);
+      } else if (ordered) esmSources.add(reference.source);
+    });
+  };
   program.traverse({
-    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement"(
-      path
+    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement|MemberExpression|OptionalMemberExpression|VariableDeclarator|AssignmentExpression":
+      { exit: visit }
+  });
+  return {
+    esmSources,
+    observesAfter(
+      requests: readonly t.CallExpression[],
+      earlier: readonly t.CallExpression[]
     ) {
-      observeSelectedRuntimeConsumption(path, (use, kind) => {
-        const source = selectedEagerEsmSource(
-          kind === "access"
-            ? getModuleRuntimeDemandOrigin(use)
-            : getModuleReference(use),
-          path
+      return requests.some((request) => {
+        const init = loads.get(request);
+        return (
+          init &&
+          earlier.some((node) => {
+            const child = loads.get(node);
+            return (
+              child &&
+              child.order < init.order &&
+              init.order < (lastUse.get(child.source) ?? -1)
+            );
+          })
         );
-        if (source !== undefined) sources.add(source);
       });
     }
-  });
-  return sources;
+  };
+}
+
+export function selectedEagerEsmSources(
+  program: NodePath<t.Program>,
+  extractCalls?: PreparedExtractCalls
+): ReadonlySet<string> {
+  return selectedRuntimeDependencies(program, { extractCalls }).esmSources;
 }
 
 /** Authoring imports already evaluated in the sidecar need no client runtime. */
@@ -250,31 +347,22 @@ export function removeUnusedExtractedImports(
 
   const runtimeRequires = new Set<string>();
   const authoredRequireSources = new Map<string, number>();
-  const selectedEsmUses = new Set<string>();
   const liveImportedUses: {
     source: string;
     position?: number;
     kind: "call" | "publication" | "access";
+    orderedInvocation: boolean;
   }[] = [];
   const liveImportedUse = (
-    use: NodePath,
+    reference: ModuleReference | null,
     kind: "call" | "publication" | "access",
     site: NodePath,
-    selectedConsumption = false
+    orderedInvocation = false
   ) => {
-    const reference =
-      kind === "access"
-        ? getModuleRuntimeDemandOrigin(use)
-        : getModuleReference(use);
-    if (selectedConsumption) {
-      const source = selectedEagerEsmSource(reference, site);
-      if (source !== undefined) selectedEsmUses.add(source);
-    }
     if (
       reference?.kind === "require" &&
       !reference.unsafe &&
-      (reference.source.startsWith("./") ||
-        reference.source.startsWith("../") ||
+      (relativeRequest.test(reference.source) ||
         // Native execution has no staged host dependency graph for a bare
         // requested package. Its actual later invocation can observe init.
         (!optionalSites &&
@@ -286,7 +374,8 @@ export function removeUnusedExtractedImports(
       liveImportedUses.push({
         source: reference.source,
         position: kind === "publication" ? undefined : statementPosition(site),
-        kind
+        kind,
+        orderedInvocation
       });
   };
   const statementPosition = (path: NodePath): number | undefined => {
@@ -308,46 +397,36 @@ export function removeUnusedExtractedImports(
     enter(path) {
       if (removed.has(path.node)) path.skip();
     },
-    "CallExpression|OptionalCallExpression|NewExpression|TaggedTemplateExpression|ForOfStatement"(
-      path
-    ) {
-      if (optionalSites && path.isNewExpression()) return;
-      // Calls, tags and iteration may observe initialization through their
-      // selected input even when that input is not evaluated statically.
-      observeSelectedRuntimeConsumption(path, (target, kind) =>
-        liveImportedUse(target, kind, path, true)
-      );
-    },
     BinaryExpression(path) {
       if (path.node.operator !== "+") return;
       for (const step of planEvaluation(path).steps)
-        if (step.kind === "coerce") liveImportedUse(step.path, "access", path);
+        if (step.kind === "coerce")
+          liveImportedUse(
+            getModuleRuntimeDemandOrigin(step.path),
+            "access",
+            path
+          );
     },
-    "MemberExpression|OptionalMemberExpression"(path) {
-      // Observable child accessors require native CommonJS order. The staged
-      // ESM normalizer has a separate runtime-graph demand policy and does not
-      // support accessor-dependent module initialization.
+    MemberExpression(path) {
+      // Native assignment and update may also invoke a setter.
+      if (optionalSites) return;
+      const parent = path.parentPath;
       if (
-        optionalSites ||
-        (!path.isMemberExpression() && !path.isOptionalMemberExpression())
+        !(parent.isAssignmentExpression() && path.key === "left") &&
+        !parent.isUpdateExpression()
       )
         return;
-      const parent = path.parentPath;
-      if (parent.isUnaryExpression({ operator: "delete" })) return;
-      const writes =
-        (parent.isAssignmentExpression() && path.key === "left") ||
-        parent.isUpdateExpression();
-      if (!writes && isProvenModuleDataRead(path)) return;
-      // Both getting and storing the selected child property can invoke
-      // ordinary accessors. A read-only descriptor proof is not a write
-      // proof, and evaluating an assignment does not require a getter first.
-      liveImportedUse(path, "access", path);
+      liveImportedUse(getModuleRuntimeDemandOrigin(path), "access", path);
     },
     AssignmentExpression(path) {
       if (path.node.operator !== "=") return;
       const target = getCjsAssignmentTarget(path.node.left, path.scope);
       if (target.kind === "property" || target.kind === "module-replacement")
-        liveImportedUse(path.get("right"), "publication", path);
+        liveImportedUse(
+          getModuleReference(path.get("right")),
+          "publication",
+          path
+        );
     },
     ReferencedIdentifier(path) {
       if (
@@ -380,30 +459,43 @@ export function removeUnusedExtractedImports(
           );
           const deferred = Boolean(call.getFunctionParent());
           if (deferred) deferredOriginalRuntimeRequire = true;
-          if (optionalSites && call.isCallExpression())
+          if (call.isCallExpression())
             liveOriginal.push({ node: call.node, source, order, deferred });
         }
       }
     }
   });
 
+  const selected = selectedRuntimeDependencies(program, {
+    ignored: removed,
+    requests: originalModuleRequests?.requires,
+    normalized: !!optionalSites,
+    onCommonJsInvocation: liveImportedUse
+  });
   const sourcePlans = candidates.map((candidate) => {
     const { declaration, reference, originalOrder } = candidate;
     const position = statementPosition(declaration);
-    // An earlier module load does not finish work reached through a later
-    // invocation of its exported function. Keep the authored initialization
-    // where the later live consumer may observe it. A merely loaded child
-    // (or a known earlier call) does not add later demand.
+    const earlier =
+      originalOrder === undefined
+        ? []
+        : liveOriginal
+            .filter(
+              (entry) =>
+                !entry.deferred &&
+                entry.order < originalOrder &&
+                relativeRequest.test(entry.source)
+            )
+            .map((entry) => entry.node);
+    // The shared startup check handles earlier relative loads with an eager
+    // invocation. Publications, deferred calls and native package consumers
+    // still use the existing live-reference policy.
     const deferredChildUse =
       originalOrder !== undefined &&
       liveImportedUses.some((use) => {
         const childOrder = authoredRequireSources.get(use.source);
         return (
           childOrder !== undefined &&
-          // The normalizer already stages a later authored child load against
-          // the emitted runtime graph. The new accessor case covers the gap
-          // for children originally loaded earlier; do not turn a later
-          // optional site into an eagerly required binding before generation.
+          !(use.orderedInvocation && childOrder < originalOrder) &&
           (use.kind !== "access" || childOrder < originalOrder) &&
           (use.position === undefined ||
             position === undefined ||
@@ -418,7 +510,7 @@ export function removeUnusedExtractedImports(
       originalOrder !== undefined &&
       (deferredOriginalRuntimeRequire ||
         lastOriginalRuntimeRequire > originalOrder);
-    return { ...candidate, required, later };
+    return { ...candidate, required, later, earlier };
   });
   const stagedSources = new Set(
     sourcePlans.flatMap(({ reference, initializesSource, originalOrder }) =>
@@ -437,9 +529,12 @@ export function removeUnusedExtractedImports(
     requests,
     originalOrder,
     required,
-    later
+    later,
+    earlier
   } of sourcePlans) {
-    const retainInitialization = initializesSource && (required || later);
+    const retainInitialization =
+      initializesSource &&
+      (required || later || selected.observesAfter(requests, earlier));
     const stageAlias =
       !initializesSource && stagedSources.has(reference.source);
     const stage = (property?: t.ObjectProperty) => {
@@ -449,6 +544,7 @@ export function removeUnusedExtractedImports(
         ...(property ? { property } : {}),
         members: reference.members,
         requests,
+        earlier,
         source: reference.source,
         later:
           originalOrder === undefined
@@ -617,7 +713,7 @@ export function removeUnusedExtractedImports(
     ({ node }) =>
       t.isImportDeclaration(node) &&
       originalModuleRequests?.statements?.has(node) &&
-      selectedEsmUses.has(node.source.value) &&
+      selected.esmSources.has(node.source.value) &&
       carriesRuntimeRequest(node)
   );
   const seen = new Set<string>();
@@ -638,6 +734,7 @@ export function removeUnusedExtractedImports(
           (laterRequests.get(key) ?? -1) <= index &&
           !(
             originalModuleRequests?.statements?.has(node) &&
+            !generator?.cleanup &&
             firstSelectedAuthoredDependency !== -1 &&
             firstSelectedAuthoredDependency < index
           ) &&

@@ -951,6 +951,24 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     nodes.splice(position + 1, 0, ...statements);
   }
 
+  // Capture both destination forms once. A compound declaration and an
+  // extracted call both have an ordered source-position boundary.
+  const destinationStarts = new Map<t.Node, number>();
+  for (const node of nodes) {
+    if (compoundDeclarations.has(node) && node.start != null)
+      destinationStarts.set(node, node.start);
+    if (
+      t.isExportNamedDeclaration(node) &&
+      t.isVariableDeclaration(node.declaration)
+    ) {
+      for (const { init } of node.declaration.declarations)
+        if (t.isCallExpression(init) && init.start != null)
+          destinationStarts.set(
+            node,
+            Math.max(destinationStarts.get(node) ?? -1, init.start)
+          );
+    }
+  }
   const movedTo = new Map<t.Node, t.Node>();
   for (const node of [...nodes]) {
     if (
@@ -963,37 +981,36 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     const current = nodes.indexOf(node);
     const before = nodes.findIndex(
       (candidate, index) =>
-        index < current &&
-        ((compoundDeclarations.has(candidate) &&
-          candidate.start != null &&
-          end <= candidate.start) ||
-          (t.isExportNamedDeclaration(candidate) &&
-            t.isVariableDeclaration(candidate.declaration) &&
-            candidate.declaration.declarations.some(
-              ({ init }) =>
-                t.isCallExpression(init) &&
-                init.start != null &&
-                end <= init.start
-            )))
+        index < current && end <= (destinationStarts.get(candidate) ?? -1)
     );
-
     if (before < 0) continue;
 
     // A dependency first needed by a later call still observes the state
-    // from its original declaration, before any intervening extraction call
-    // or selected sibling that initializes later in source order.
+    // from its original declaration. Schedule it against the authored
+    // declarations already at the destination, not just earlier moves.
     const destination = nodes[before]!;
+    const destinationStart = destinationStarts.get(destination)!;
     const position = node.start ?? end;
-    // Declarations can be discovered in extraction-use order. Among those
-    // moved to this same destination, keep their authored execution order.
-    const following = nodes.findIndex(
-      (candidate, index) =>
-        index < before &&
-        movedTo.get(candidate) === destination &&
-        (candidate.start ?? candidate.end ?? position) > position
-    );
+    let insertion = before;
+    for (let index = before - 1; index >= 0; index--) {
+      const candidate = nodes[index]!;
+      const earlierDestination = movedTo.get(candidate);
+      if (
+        earlierDestination !== destination &&
+        (earlierDestination !== undefined || destinationStarts.has(candidate))
+      )
+        break;
+      if (
+        (t.isVariableDeclaration(candidate) ||
+          t.isClassDeclaration(candidate)) &&
+        candidate.end != null &&
+        candidate.end <= destinationStart &&
+        (candidate.start ?? candidate.end) > position
+      )
+        insertion = index;
+    }
     nodes.splice(current, 1);
-    nodes.splice(following < 0 ? before : following, 0, node);
+    nodes.splice(insertion, 0, node);
     movedTo.set(node, destination);
   }
 

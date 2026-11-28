@@ -30,6 +30,7 @@ import {
   type InternalRuntimeCandidates,
   type InternalPreparedExtractCalls,
   internalCollectRuntimeCandidates,
+  internalCollectStaticCssEvalCjsRequireBindings,
   internalGetStaticCssEvalLiteralRequireImportPath,
   internalHasConfiguredGeneratorOverride,
   internalIsWriteFreeImportAlias,
@@ -301,7 +302,8 @@ async function reconcileEmittedEsmImports(
   code: string,
   filename: string,
   parserPlugins: NonNullable<TransformOptions["parserOpts"]>["plugins"],
-  cleanup: NonNullable<MinchoBabelFileMetadata["minchoOptionalEsmImports"]>
+  cleanup: NonNullable<MinchoBabelFileMetadata["minchoOptionalEsmImports"]>,
+  config: InternalPreparedExtractCalls | undefined
 ): Promise<string> {
   let ast: t.File | null;
   try {
@@ -390,7 +392,10 @@ async function reconcileEmittedEsmImports(
         .filter((path) => path.isImportDeclaration());
       // Matching request lists do not prove matching evaluation: a generator
       // may eagerly call an already imported observer.
-      const selectedEsmSources = internalSelectedEagerEsmSources(program);
+      const selectedEsmSources = internalSelectedEagerEsmSources(
+        program,
+        config
+      );
       const firstSelectedDependency = imports.findIndex(
         ({ node }) =>
           selectedEsmSources.has(node.source.value) &&
@@ -915,26 +920,38 @@ export async function transformSourceUncached(
     return current;
   };
   const requireSurface = (program: NodePath<t.Program>) => {
-    const specifiers: string[] = [];
+    const requests: string[] = [];
+    const relative = (specifier: string) =>
+      specifier.startsWith("./") || specifier.startsWith("../");
     program.traverse({
       CallExpression(call) {
         const specifier = internalGetStaticCssEvalLiteralRequireImportPath(
           call.node,
           call.scope
         );
-        if (specifier?.startsWith("./") || specifier?.startsWith("../"))
-          specifiers.push(specifier);
+        if (specifier !== null && relative(specifier)) requests.push(specifier);
       }
     });
-    return specifiers;
+    // The authored load and the bound member are different facts. The
+    // prepass already uses this binding collector; compare that same surface
+    // after configured hooks instead of trusting an unchanged request alone.
+    const bindings = [
+      ...internalCollectStaticCssEvalCjsRequireBindings(program).values()
+    ]
+      .filter(({ importPath }) => relative(importPath))
+      .map(({ kind, localName, importPath, propertyPath }) => [
+        kind,
+        localName,
+        importPath,
+        propertyPath
+      ]);
+    return JSON.stringify([requests, bindings]);
   };
-  const sameSpecifiers = (a: readonly string[], b: readonly string[]) =>
-    a.length === b.length && a.every((value, i) => value === b[i]);
-  let preparedRequires: string[] | undefined;
+  let preparedRequires: string | undefined;
   let refreshedConfiguration:
     | {
         program: t.Program;
-        specifiers: string[];
+        requires: string;
         prepass:
           Awaited<ReturnType<typeof createStaticCssEvalPrepass>> | undefined;
         extraction: InternalPreparedExtractCalls | undefined;
@@ -1006,9 +1023,8 @@ export async function transformSourceUncached(
     // invoking the caller's Babel pipeline a second time.
     const current = scopedProgram(program.node);
     if (!current) return;
-    const specifiers = requireSurface(current);
-    if (!importExportsChanged && sameSpecifiers(preparedRequires, specifiers))
-      return;
+    const requires = requireSurface(current);
+    if (!importExportsChanged && preparedRequires === requires) return;
     // The first Program visitor applies the same inference to the live AST.
     // Verify the fully inferred snapshot, not a pre-inference sourceType.
     if (babelCoreOptions.sourceType === undefined)
@@ -1058,7 +1074,7 @@ export async function transformSourceUncached(
     // still the exact post-hook tree that both analyses observed.
     refreshedConfiguration = {
       program: current.node,
-      specifiers,
+      requires,
       prepass,
       extraction
     };
@@ -1110,17 +1126,16 @@ export async function transformSourceUncached(
               const current = preparedRequires
                 ? scopedProgram(program.node)
                 : undefined;
-              const currentRequires = current ? requireSurface(current) : [];
+              const currentRequires = current
+                ? requireSurface(current)
+                : undefined;
               const requiresChanged =
                 preparedRequires !== undefined &&
-                !sameSpecifiers(preparedRequires, currentRequires);
+                preparedRequires !== currentRequires;
               if (!importExportsChanged && !requiresChanged) return;
               const refreshed =
                 refreshedConfiguration &&
-                sameSpecifiers(
-                  refreshedConfiguration.specifiers,
-                  currentRequires
-                ) &&
+                refreshedConfiguration.requires === currentRequires &&
                 t.isNodesEquivalent(
                   refreshedConfiguration.program,
                   program.node
@@ -1539,6 +1554,7 @@ export async function transformSourceUncached(
           ? {
               stagedSites: {
                 ast: transformed.ast,
+                extractCalls: options.preparedExtractCalls,
                 originalSource: source,
                 originalMap:
                   upstreamInputMap ?? transformOptions.inputSourceMap,
@@ -1570,7 +1586,8 @@ export async function transformSourceUncached(
         transformed.code,
         path,
         parserPlugins,
-        esmSites
+        esmSites,
+        options.preparedExtractCalls
       );
       if (cleaned !== transformed.code) result = { ...result, code: cleaned };
     }

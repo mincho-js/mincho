@@ -88,9 +88,14 @@ describe("closed try initializers consumed by finally", () => {
 });
 
 describe("extracted lexical bindings", () => {
-  it.each([false, true])(
-    "keeps authored effects sharing an extraction destination (reverse=%s)",
-    (reverse) => {
+  it.each([
+    { reverse: false, leading: true },
+    { reverse: false, leading: false },
+    { reverse: true, leading: true },
+    { reverse: true, leading: false }
+  ])(
+    "keeps authored effects sharing an extraction destination (reverse=$reverse, leading=$leading)",
+    ({ reverse, leading }) => {
       const source = `
         const palette = { color: "red" };
         ${
@@ -98,7 +103,7 @@ describe("extracted lexical bindings", () => {
             ? 'const next = (palette.color = "blue"); const prior = palette.color;'
             : 'const prior = palette.color; const next = (palette.color = "blue");'
         }
-        css({color: "green"});
+        ${leading ? 'css({color: "green"});' : ""}
         css({color: next});
         css({color: prior});
       `;
@@ -107,7 +112,7 @@ describe("extracted lexical bindings", () => {
       const actual = extract('import {css} from "@mincho-js/css";' + source);
       expect(actual.values).toEqual(native);
       expect(native).toEqual([
-        { color: "green" },
+        ...(leading ? [{ color: "green" }] : []),
         { color: "blue" },
         { color: reverse ? "blue" : "red" }
       ]);

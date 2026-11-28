@@ -2,9 +2,10 @@ import { describe, expect, it, onTestFinished as afterTest, vi } from "vitest";
 import { parseSync, types as t, type PluginObj } from "@babel/core";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { SourceMap } from "node:module";
+import { createRequire, SourceMap } from "node:module";
 import { type Loader, transformSync as transformJsx } from "esbuild";
-import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,6 +17,7 @@ import { MinchoProjectEngine } from "./staticCssEvalProjectEngine.js";
 import { CompilationCache } from "./compilationCache.js";
 import { CompilationDiagnostics } from "./diagnostics.js";
 import { typescriptPresetPath } from "./babelPreset.js";
+import { getScriptLoader } from "./scriptLoaders.js";
 
 const filename = "/virtual/mincho-owner.tsx";
 const source =
@@ -175,6 +177,228 @@ describe("babelTransformSource", () => {
       );
       if (used) expect(actual).toEqual(original);
       else expect(original.trace).toEqual(["load", "css-package"]);
+    }
+  );
+
+  it.each([
+    ["esm", "member", false],
+    ["esm", "member", true],
+    ["esm", "call", true],
+    ["esm", "idle", false],
+    ["esm", "dead", false],
+    ["esm", "deferred", false],
+    ["esm", "data", false],
+    ["esm", "data", true],
+    ["esm", "erased", true],
+    ["native", "binding", false],
+    ["native", "early", false],
+    ["native", "export", false],
+    ["native", "idle", false],
+    ["normalized", "binding", false],
+    ["normalized", "early", false],
+    ["normalized", "export", false],
+    ["normalized", "idle", false],
+    ["normalized", "call", true],
+    ["normalized", "binding", true],
+    ["normalized", "data", false],
+    ["normalized", "data", true],
+    ["normalized", "erased", true],
+    ["normalized", "empty", true],
+    ["normalized", "idle", true],
+    ["normalized", "dead", true],
+    ["normalized", "deferred", true]
+  ] as const)(
+    "executes CSS startup in order for %s with %s (generator=%s)",
+    async (format, operation, generated) => {
+      const fixture = await mkdtemp(join(tmpdir(), "mincho-selected-read-"));
+      afterTest(() => rm(fixture, { recursive: true, force: true }));
+      const root = join(fixture, "compiled");
+      const nativeRoot = join(fixture, "native");
+      const extractionRoot = join(fixture, "extraction");
+      const esm = format === "esm";
+      const normalized = format === "normalized";
+      const extension = esm ? "mjs" : "cjs";
+      const observer = "./observer." + extension;
+      // Node package self-reference keeps each real loader's cache separate.
+      await mkdir(root);
+      const cssFile = join(root, "css.cjs");
+      const plain = operation === "data";
+      const early = operation === "early";
+      const named =
+        generated && ["call", "idle", "dead", "deferred"].includes(operation);
+      const observerLoad = esm
+        ? `import ${named ? "{inspect}" : plain ? "{probe}" : "probe"} from "./observer.mjs";`
+        : `const ${named ? "{inspect}" : "probe"}=require("./observer.cjs");`;
+      const binding = "const {ready}=probe;";
+      const cssLoad = esm
+        ? 'import {css} from "@mincho-js/css"; export const cls=css({color:"red"});'
+        : 'const {css}=require("@mincho-js/css"); exports.cls=css({color:"red"});';
+      const load = observerLoad + (early ? binding : "") + cssLoad;
+      const tail = {
+        member: "export const ready=await probe.ready;",
+        call: esm
+          ? "export const ready=await inspect();"
+          : "exports.ready=inspect();",
+        data: esm
+          ? "export const ready=probe.ready;"
+          : binding + "exports.ready=!!ready;",
+        erased: "",
+        binding: binding + "exports.ready=!!ready;",
+        early: "exports.ready=!!ready;",
+        export: binding + "exports.ready=ready;",
+        empty: "const {}=probe;",
+        idle: "",
+        dead: esm ? "if(false){await probe.ready;}" : "if(false){inspect();}",
+        deferred: esm
+          ? "export function later(){return probe.ready;}"
+          : "exports.later=()=>inspect();"
+      }[operation];
+      const capture =
+        'const ready=trace.includes("css"); trace.push("before:"+ready);';
+      const observerSource = esm
+        ? `import trace from "./trace.cjs"; trace.push("observer");
+           export function inspect(){${capture}return import("@mincho-js/css").then(()=>ready);}
+           export default {get ready(){return inspect();}};`
+        : `const trace=require("./trace.cjs"); trace.push("observer");
+           function inspect(){${capture}require("@mincho-js/css");return ready;}
+           module.exports={inspect,get ready(){return inspect();}};`;
+      const filename = join(root, "entry." + extension);
+      const erasedRead = "void probe.ready;";
+      const source =
+        load + (operation === "erased" ? erasedRead : generated ? "" : tail);
+      await Promise.all([
+        writeFile(filename, source),
+        writeFile(join(root, "trace.cjs"), "module.exports=[];"),
+        writeFile(
+          join(root, "package.json"),
+          JSON.stringify({ name: "@mincho-js/css", exports: "./css.cjs" })
+        ),
+        writeFile(
+          cssFile,
+          'require("./trace.cjs").push("css"); exports.css=rule=>"class-"+rule.color;'
+        ),
+        writeFile(
+          join(root, observer),
+          plain
+            ? esm
+              ? "export const probe={ready:true}; export function helper(){return 1;}"
+              : "module.exports={ready:true, helper:()=>1};"
+            : observerSource
+        )
+      ]);
+      await Promise.all([
+        cp(root, nativeRoot, { recursive: true }),
+        cp(root, extractionRoot, { recursive: true })
+      ]);
+      await writeFile(join(nativeRoot, "entry." + extension), load + tail);
+      const generatorOverride = vi.fn(
+        (
+          ast: t.File,
+          options: unknown,
+          input: string,
+          generate: (
+            ast: t.File,
+            options: unknown,
+            input: string
+          ) => { code: string }
+        ) => {
+          const output = generate(ast, options, input);
+          if (operation === "erased") {
+            expect(output.code).toContain(erasedRead);
+            return { ...output, code: output.code.replace(erasedRead, "") };
+          }
+          return { ...output, code: output.code + "\n" + tail };
+        }
+      );
+      const result = await babelTransformSource({
+        root,
+        filename,
+        source,
+        commonJsToEsm: normalized,
+        babel: {
+          configFile: false,
+          babelrc: false,
+          optimize: { runtimeCodegen: false },
+          ...(generated
+            ? { plugins: [() => ({ visitor: {}, generatorOverride })] }
+            : {}),
+          ...(plain ? { extractCalls: { [observer]: ["helper"] } } : {}),
+          staticCssEvalSourceProvider: {
+            resolve(_owner, specifier) {
+              const id =
+                specifier === "@mincho-js/css"
+                  ? cssFile
+                  : specifier === observer
+                    ? join(root, observer)
+                    : specifier === "./trace.cjs"
+                      ? join(root, "trace.cjs")
+                      : undefined;
+              return id ? { id, resolvedFile: id } : null;
+            },
+            load: async (id) => ({ source: await readFile(id, "utf8") })
+          }
+        }
+      });
+      expect(generatorOverride).toHaveBeenCalledTimes(generated ? 1 : 0);
+      expect(!!result.commonJsTransformed).toBe(normalized);
+      expect(result.result[1]).toMatch(/color:\s*["']red["']/);
+      // Each directory has a separate Node module cache entry for the package.
+      const requireFile = createRequire(filename);
+      await writeFile(
+        join(extractionRoot, "extract.cjs"),
+        transformJsx(result.result[1], { format: "cjs" }).code
+      );
+      const classes = requireFile(
+        join(extractionRoot, "extract.cjs")
+      ) as Record<string, string>;
+      expect(Object.values(classes)).toEqual(["class-red"]);
+      await writeFile(
+        join(root, "sidecar.cjs"),
+        Object.entries(classes)
+          .map(([name, value]) => `exports.${name}=${JSON.stringify(value)};`)
+          .join("\n")
+      );
+      const artifact = normalized || esm ? "compiled.mjs" : "compiled.cjs";
+      await writeFile(
+        join(root, artifact),
+        result.code.replace(result.result[0], "./sidecar.cjs")
+      );
+      // Use Node's loader for both artifacts, including their bare package imports.
+      const loader = join(fixture, "load.cjs");
+      await writeFile(loader, "module.exports = url => import(url);");
+      const loadModule = requireFile(loader);
+      const execute = async (dir: string, file: string) => {
+        const url = pathToFileURL(join(dir, file)).href;
+        const m = await loadModule(url);
+        const { cls, ready } = m.default ?? m;
+        return { cls, ready, trace: requireFile(join(dir, "trace.cjs")) };
+      };
+      const native = await execute(nativeRoot, "entry." + extension);
+      const compiled = await execute(root, artifact);
+      const observed = ["member", "call", "binding", "export"].includes(
+        operation
+      );
+      expect(native).toEqual({
+        cls: "class-red",
+        ready: early ? false : observed || plain ? true : undefined,
+        trace: early
+          ? ["observer", "before:false", "css"]
+          : observed
+            ? ["observer", "css", "before:true"]
+            : plain
+              ? ["css"]
+              : ["observer", "css"]
+      });
+      expect(compiled).toEqual(
+        early || observed
+          ? native
+          : { ...native, trace: plain ? [] : ["observer"] }
+      );
+      if (early)
+        expect(result.code).not.toContain(
+          normalized ? cssFile : "@mincho-js/css"
+        );
+      if (plain) expect(result.code).toContain(esm ? "probe.ready" : "!!ready");
     }
   );
 
@@ -574,6 +798,103 @@ describe("babelTransformSource", () => {
       }).default as () => { props: { className: string } };
       expect(app().props.className).toBe("class-red");
       expect(transformed.code.includes('"./empty.js"')).toBe(insert);
+    }
+  );
+
+  it.each([false, true])(
+    "refreshes the selected CommonJS member when the authored request is unchanged (%s)",
+    async (retarget) => {
+      const root = await mkdtemp(join(tmpdir(), "mincho-cjs-pre-member-"));
+      afterTest(() => rm(root, { recursive: true, force: true }));
+      const filename = join(root, "entry.jsx");
+      const loader = getScriptLoader(filename);
+      const target = join(root, "palette.cjs");
+      const source =
+        'const style = require("./palette.cjs").warm; function h(_tag, props){return props;} export const App=()=> <div css={style} />;';
+      const palette =
+        'module.exports={warm:{color:"red"},cool:{color:"blue"}};';
+      await Promise.all([
+        writeFile(filename, source),
+        writeFile(target, palette)
+      ]);
+      const pre = vi.fn((file: { ast: t.File }) => {
+        if (!retarget) return;
+        const first = file.ast.program.body[0];
+        const init = t.isVariableDeclaration(first)
+          ? first.declarations[0]?.init
+          : undefined;
+        if (!t.isMemberExpression(init))
+          throw new Error("Expected the authored member read");
+        init.property = t.identifier("cool");
+      });
+      const result = await babelTransformSource({
+        root,
+        filename,
+        source,
+        loader,
+        babel: {
+          configFile: false,
+          babelrc: false,
+          jsxCssProp: true,
+          plugins: [() => ({ pre, visitor: {} })],
+          staticCssEvalSourceProvider: {
+            resolve(_owner, specifier) {
+              return specifier === "./palette.cjs"
+                ? { id: target, resolvedFile: target }
+                : null;
+            },
+            load(id) {
+              return id === target ? { source: palette } : null;
+            }
+          }
+        }
+      });
+      expect(pre).toHaveBeenCalledOnce();
+      expect(result.result[1]).toContain(
+        retarget ? 'color: "blue"' : 'color: "red"'
+      );
+      expect(result.result[1]).not.toContain(
+        retarget ? 'color: "red"' : 'color: "blue"'
+      );
+      expect(result.code).toContain(retarget ? ".cool" : ".warm");
+      const resolvePalette = () => {
+        const module = { exports: {} };
+        new Function("module", palette)(module);
+        return module.exports;
+      };
+      const emitted: string[] = [];
+      const css = (rule: { color: string }) => {
+        emitted.push(rule.color);
+        return "class-" + rule.color;
+      };
+      const execute = (code: string, sidecar?: unknown) => {
+        const module = {
+          exports: {} as {
+            App: () => { css?: { color: string }; className?: string };
+          }
+        };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          transformJsx(code, { format: "cjs", loader, jsxFactory: "h" }).code
+        )(module, module.exports, (request: string) => {
+          if (request === "@mincho-js/css") return { css };
+          if (request === "./palette.cjs") return resolvePalette();
+          if (request === result.result[0]) return sidecar;
+          throw new Error("Unexpected fixture request");
+        });
+        return module.exports;
+      };
+      const native = execute(
+        retarget ? source.replace(".warm", ".cool") : source
+      );
+      const sidecar = execute(result.result[1]);
+      const compiled = execute(result.code, sidecar);
+      const color = native.App().css?.color;
+      expect(color).toBe(retarget ? "blue" : "red");
+      expect(emitted).toEqual([color]);
+      expect(compiled.App().className).toBe("class-" + color);
     }
   );
 

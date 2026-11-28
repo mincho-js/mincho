@@ -525,35 +525,40 @@ describe("css prop alias mutation diagnostics", () => {
     const arrow = "({value}) => trace.push(value)";
 
     it.each([
-      ["arrow", arrow],
-      ["function expression", "function ({value}) { trace.push(value); }"],
+      ["arrow", arrow, ""],
+      ["function expression", "function ({value}) { trace.push(value); }", ""],
       [
         "arrow with a bound default",
-        "(input, {value} = input) => trace.push(value)"
-      ]
-    ])("delivers the caller's value to an initialized %s", (_name, reader) => {
-      for (const [argument, color] of [
-        ["style", "blue"],
-        ['{color: "white"}', "red"]
-      ]) {
-        const source = `${setup} const use = ${reader}; use(holder(${argument}));`;
-        expect(runInNewContext(`${source} [trace, style.color]`)).toEqual([
-          ["get", 7],
-          color
-        ]);
-        for (const optimize of [undefined, { pureFunctions: false }]) {
-          const { run, options } = cssTransform(source, "same-file");
-          options.optimize = optimize;
-          if (color === "blue") {
-            expect(run).toThrow(/same-file binding "style" is mutated/);
-            expect(options.result[1]).toBe("");
-          } else {
-            expect(run()?.code).toContain("className");
-            expect(options.result[1]).toMatch(/color:\s*"red"/);
+        "(input, {value} = input) => trace.push(value)",
+        ""
+      ],
+      ["constructor", "function ({value}) { trace.push(value); }", "new "]
+    ])(
+      "delivers the caller's value to an initialized %s",
+      (_name, reader, construct) => {
+        for (const [argument, color] of [
+          ["style", "blue"],
+          ['{color: "white"}', "red"]
+        ]) {
+          const source = `${setup} const use = ${reader}; ${construct}use(holder(${argument}));`;
+          expect(runInNewContext(`${source} [trace, style.color]`)).toEqual([
+            ["get", 7],
+            color
+          ]);
+          for (const optimize of [undefined, { pureFunctions: false }]) {
+            const { run, options } = cssTransform(source, "same-file");
+            options.optimize = optimize;
+            if (color === "blue") {
+              expect(run).toThrow(/same-file binding "style" is mutated/);
+              expect(options.result[1]).toBe("");
+            } else {
+              expect(run()?.code).toContain("className");
+              expect(options.result[1]).toMatch(/color:\s*"red"/);
+            }
           }
         }
       }
-    });
+    );
 
     it.each([
       ["uncalled", `const use = ${arrow}; const input = holder(style);`, []],
@@ -588,6 +593,33 @@ describe("css prop alias mutation diagnostics", () => {
       expect(options.result[1]).toMatch(/color:\s*"red"/);
     });
   });
+
+  it.each([
+    ["undefined", "blue"],
+    ['{color: "white"}', "red"]
+  ])(
+    "uses the selected object-assignment value in a setter default (%s)",
+    (value, color) => {
+      const source = `const style = {color: "red"}, trace = [];
+      const wrap = rule => ({set paint(value = rule) {
+        trace.push("set"); value.color = "blue";
+      }});
+      const holder = wrap(style);
+      ({target: holder.paint} = {target: ${value}});`;
+      expect(runInNewContext(source + " [trace, style.color]")).toEqual([
+        ["set"],
+        color
+      ]);
+      const { run, options } = cssTransform(source, "same-file");
+      if (color === "blue") {
+        expect(run).toThrow(/same-file binding "style" is mutated/);
+        expect(options.result[1]).toBe("");
+      } else {
+        expect(run()?.code).toContain("className");
+        expect(options.result[1]).toMatch(/color:\s*"red"/);
+      }
+    }
+  );
 
   it.each([
     "function wrap(x){return ()=>x} const get=wrap(style); get().color='blue';",
