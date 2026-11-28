@@ -129,11 +129,14 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
           const optionalSites = state.opts.stageCommonJsRuntimeRequests
             ? (state.file.metadata.minchoOptionalCommonJsSites = [])
             : undefined;
+          const configuredPost = hasConfiguredPostHook(state.file.opts);
           removeUnusedExtractedImports(
             path,
             originalModuleRequests.get(state),
             optionalSites,
-            hasConfiguredGeneratorOverride(state.file.opts)
+            // Later plugins may create readers before emission as well as
+            // during generation. Keep candidates for one final read check.
+            configuredPost || hasConfiguredGeneratorOverride(state.file.opts)
               ? {
                   cleanup: state.opts.stageEsmGeneratorImports
                     ? (state.file.metadata.minchoOptionalEsmImports = {
@@ -143,7 +146,7 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
                     : undefined
                 }
               : undefined,
-            !optionalSites && hasConfiguredPostHook(state.file.opts)
+            !optionalSites && configuredPost
           );
           removeUnusedJsxCssPropCssModuleImports(path);
           removeUnusedGeneratedImports(path);

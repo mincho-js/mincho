@@ -194,6 +194,8 @@ describe("babelTransformSource", () => {
     ["native", "early", false],
     ["native", "export", false],
     ["native", "idle", false],
+    ["native", "later-read", false],
+    ["native", "unused-later-read", false],
     ["normalized", "binding", false],
     ["normalized", "early", false],
     ["normalized", "export", false],
@@ -203,6 +205,9 @@ describe("babelTransformSource", () => {
     ["normalized", "data", false],
     ["normalized", "data", true],
     ["normalized", "erased", true],
+    ["normalized", "later-read", false],
+    ["normalized", "later-read", true],
+    ["normalized", "unused-later-read", false],
     ["normalized", "empty", true],
     ["normalized", "idle", true],
     ["normalized", "dead", true],
@@ -251,7 +256,11 @@ describe("babelTransformSource", () => {
         dead: esm ? "if(false){await probe.ready;}" : "if(false){inspect();}",
         deferred: esm
           ? "export function later(){return probe.ready;}"
-          : "exports.later=()=>inspect();"
+          : "exports.later=()=>inspect();",
+        "later-read": generated
+          ? "const read=()=>probe.ready; exports.read=read;"
+          : "exports.read=()=>probe.ready;",
+        "unused-later-read": "const read=()=>probe.ready; void read;"
       }[operation];
       const capture =
         'const ready=trace.includes("css"); trace.push("before:"+ready);';
@@ -370,14 +379,22 @@ describe("babelTransformSource", () => {
       const execute = async (dir: string, file: string) => {
         const url = pathToFileURL(join(dir, file)).href;
         const m = await loadModule(url);
-        const { cls, ready } = m.default ?? m;
-        return { cls, ready, trace: requireFile(join(dir, "trace.cjs")) };
+        const { cls, ready, read } = m.default ?? m;
+        return {
+          cls,
+          ready: typeof read === "function" ? read() : ready,
+          trace: requireFile(join(dir, "trace.cjs"))
+        };
       };
       const native = await execute(nativeRoot, "entry." + extension);
       const compiled = await execute(root, artifact);
-      const observed = ["member", "call", "binding", "export"].includes(
-        operation
-      );
+      const observed = [
+        "member",
+        "call",
+        "binding",
+        "export",
+        "later-read"
+      ].includes(operation);
       expect(native).toEqual({
         cls: "class-red",
         ready: early ? false : observed || plain ? true : undefined,
@@ -2653,9 +2670,14 @@ describe("babelTransformSource", () => {
     }
   );
 
-  it.each([false, true])(
-    "reconciles a configured ESM generator's actual import readers (generated reader=%s)",
-    async (read) => {
+  it.each([
+    ["generator", false],
+    ["generator", true],
+    ["post", false],
+    ["post", true]
+  ] as const)(
+    "reconciles exact final ESM readers after a configured %s (read=%s)",
+    async (hook, read) => {
       const source =
         'import {css} from "@mincho-js/css"; export const cls=css({color:"red"}); export const marker="tail";';
       const generate = vi.fn(
@@ -2677,6 +2699,19 @@ describe("babelTransformSource", () => {
           };
         }
       );
+      const post = vi.fn((file: { ast: t.File }) => {
+        if (read)
+          file.ast.program.body.push(
+            t.exportNamedDeclaration(
+              t.variableDeclaration("const", [
+                t.variableDeclarator(
+                  t.identifier("kind"),
+                  t.unaryExpression("typeof", t.identifier("css"))
+                )
+              ])
+            )
+          );
+      });
       const result = await babelTransformSource({
         root: "/virtual",
         filename: "/virtual/entry.mjs",
@@ -2686,10 +2721,16 @@ describe("babelTransformSource", () => {
           configFile: false,
           babelrc: false,
           optimize: { runtimeCodegen: false },
-          plugins: [() => ({ generatorOverride: generate, visitor: {} })]
+          plugins: [
+            () =>
+              hook === "post"
+                ? { post, visitor: {} }
+                : { generatorOverride: generate, visitor: {} }
+          ]
         }
       });
-      expect(generate).toHaveBeenCalledOnce();
+      expect(generate).toHaveBeenCalledTimes(hook === "generator" ? 1 : 0);
+      expect(post).toHaveBeenCalledTimes(hook === "post" ? 1 : 0);
       expect(result.map?.sourcesContent).toEqual([source]);
       expect(result.code.includes('from "@mincho-js/css"')).toBe(read);
       expect(result.result[1]).toContain('color: "red"');

@@ -563,23 +563,43 @@ export async function transformCommonJsToEsm(options: {
         unchanged.flatMap((site) => [...site.earlier, ...site.requests])
       );
       const extractCalls = staged.extractCalls;
+      let selected:
+        ReturnType<typeof internalSelectedRuntimeDependencies> | undefined;
       traverse(staged.ast, {
         Program(program) {
-          const selected = internalSelectedRuntimeDependencies(program, {
+          selected = internalSelectedRuntimeDependencies(program, {
             ignored,
             requests,
             extractCalls,
             normalized: true
           });
-          for (const site of unchanged)
-            if (
-              !site.property &&
-              selected.observesAfter(site.requests, site.earlier)
-            )
-              kept.add(site.declaration);
           program.stop();
         }
       });
+      if (selected) {
+        const children = new Map<string, Module>();
+        for (const source of selected.deferredReads.keys()) {
+          const child = await resolveModule(owner.id, source);
+          if (child && !child.opaqueExternal && !child.commonJsRuntimeId)
+            children.set(source, child);
+        }
+        for (const site of unchanged)
+          if (
+            !site.property &&
+            selected.observesAfter(
+              site.requests,
+              site.earlier,
+              (read) =>
+                !read.interop &&
+                read.members.length === 1 &&
+                read.members[0] !== null &&
+                children
+                  .get(read.source)
+                  ?.description.dataExports?.includes(read.members[0]!) === true
+            )
+          )
+            kept.add(site.declaration);
+      }
     }
     // A later eager child load can independently require the same initializer.
     // Check each live child against the existing runtime graph.

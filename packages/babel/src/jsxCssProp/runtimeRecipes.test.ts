@@ -608,9 +608,51 @@ describe("configured JSX callable values", () => {
     }
   );
 
+  it.each(["4", "2 + 2"])(
+    "uses one closed JSX factory argument: %s",
+    (argument) => {
+      const source =
+        'import {getStyles} from "./theme.css.js";' +
+        "export const view=<div css={getStyles(" +
+        argument +
+        ")} />;";
+      const { code, result } = babelTransform(source, { jsxCssProp });
+      const getStyles = vi.fn((padding: number) => ({ padding }));
+      const css = vi.fn(
+        ({ padding }: { padding: number }) => "class" + padding
+      );
+      const modules = {
+        "custom-preset": { css },
+        "@mincho-js/css": { mincho$ },
+        "@mincho-js/css/classname": { cx },
+        "./theme.css.js": { getStyles }
+      };
+      const native = executeModule(source, modules);
+      expect(native.view).toEqual({
+        type: "div",
+        props: { css: { padding: 4 } }
+      });
+      expect(getStyles).toHaveBeenCalledExactlyOnceWith(4);
+      getStyles.mockClear();
+      const sidecar = executeModule(result[1], modules);
+      const compiled = executeModule(code, {
+        ...modules,
+        [result[0]]: sidecar
+      });
+      expect(compiled.view).toEqual({
+        type: "div",
+        props: { className: "class4" }
+      });
+      expect(getStyles).toHaveBeenCalledExactlyOnceWith(4);
+      expect(css).toHaveBeenCalledExactlyOnceWith({ padding: 4 });
+    }
+  );
+
   it.each([
     ["closure", false],
     ["closure", true],
+    ["hoisted", false],
+    ["hoisted", true],
     ["local", false],
     ["local", true]
   ] as const)(
@@ -626,7 +668,9 @@ describe("configured JSX callable values", () => {
         'import {getStyles} from "./theme.css.js";' +
         (placement === "local"
           ? "export function Box() {" + ordered + "return view;}"
-          : "const read = () => <div css={selected} />;" + ordered);
+          : placement === "hoisted"
+            ? ordered + "function read(){return <div css={selected} />;}"
+            : "const read = () => <div css={selected} />;" + ordered);
       const { code, result } = babelTransform(source, {
         jsxCssProp,
         optimize: { pureFunctions: false }
