@@ -145,12 +145,19 @@ type InvocationArgument = {
   source?: NodePath<t.Node>;
 };
 type InvocationArguments = readonly InvocationArgument[];
-type ReturnedEffectInspector = (
+type ParameterReadInspector = (
   fn: NodePath<t.Function>,
-  origin: ObjectReference,
-  skippedDefaults?: ReadonlySet<t.Node>,
-  argumentsInCaller?: InvocationArguments
+  pattern: NodePath<t.Node>,
+  origins: ObjectReference[]
 ) => void;
+type ReturnedEffectInspector = {
+  body: (
+    fn: NodePath<t.Function>,
+    origin: ObjectReference,
+    skippedDefaults?: ReadonlySet<t.Node>
+  ) => void;
+  parameter?: ParameterReadInspector;
+};
 type UnresolvedEffect = (values: ObjectReference[]) => void;
 
 function child(path: NodePath<t.Node>, key: string): NodePath<t.Node> {
@@ -189,7 +196,8 @@ class ObjectReferences {
     private opaqueCalls: ReadonlySet<t.CallExpression>,
     private selectedBranches?: ReadonlyMap<t.Node, NodePath<t.Expression>>,
     program?: NodePath,
-    private originOptions: MutationOriginOptions = {}
+    private originOptions: MutationOriginOptions = {},
+    private evaluation?: ReturnType<typeof branchEvaluationFacts>
   ) {
     if (!program) return;
 
@@ -600,56 +608,70 @@ class ObjectReferences {
   private bindInvocationParameters(
     fn: NodePath<t.Function>,
     argumentsInCaller: InvocationArguments,
-    seen = new Set<t.Node>()
+    seen = new Set<t.Node>(),
+    inspect?: ParameterReadInspector
   ): ReadonlySet<t.Node> {
-    // The arguments belong to the caller, but defaults run in the captured
-    // callee's frame and can refer to earlier parameters.
+    // Resolve each default with the preceding bindings in scope. Keep the
+    // source with its origins for the binding's iterator proof.
     const parameters = new Map(this.parameterOrigins);
     this.parameterOrigins = parameters;
     const skippedDefaults = new Set<t.Node>();
     for (const [index, parameter] of fn.get("params").entries()) {
-      const argument = argumentsInCaller[index];
+      const incoming = argumentsInCaller[index];
+      let sources: Pick<InvocationArgument, "origins" | "source">[] = [
+        incoming ?? { origins: [] }
+      ];
       let pattern: NodePath<t.Node> = parameter;
-      if (argument?.definitelyDefined && parameter.isAssignmentPattern()) {
-        skippedDefaults.add(parameter.node.right);
+      if (parameter.isAssignmentPattern()) {
+        this.visit();
         pattern = parameter.get("left");
+        const fallback = parameter.get("right");
+        const source = incoming?.source;
+        const init =
+          !incoming?.definitelyDefined &&
+          !incoming?.definitelyUndefined &&
+          source?.isIdentifier() &&
+          bindingPatternReadsSource(pattern.node) &&
+          this.evaluation?.initializedConst(source);
+        if (
+          incoming?.definitelyDefined ||
+          (init &&
+            (init.isNullLiteral() ||
+              this.evaluation?.valueNullish(init) === false))
+        )
+          skippedDefaults.add(fallback.node);
+        else if (
+          !incoming ||
+          incoming.definitelyUndefined ||
+          !this.originOptions.skippedPatternDefaults?.has(parameter.node)
+        ) {
+          const alternative = {
+            source: fallback,
+            origins: this.resolve(fallback, seen)
+          };
+          if (!incoming || incoming.definitelyUndefined)
+            sources = [alternative];
+          else sources.push(alternative);
+        }
       }
-      for (const name of Object.keys(t.getBindingIdentifiers(parameter.node))) {
-        const binding = fn.scope.getBinding(name);
-        if (!binding) continue;
-        parameters.set(
-          binding,
-          this.pattern(
-            pattern,
-            name,
-            argument?.origins ?? [],
-            seen,
-            undefined,
-            {
-              source: argument?.source
-            }
-          )
+      if (inspect && bindingPatternReadsSource(pattern.node))
+        inspect(
+          fn,
+          pattern,
+          sources.flatMap(({ origins }) => origins)
         );
+      for (const name of Object.keys(t.getBindingIdentifiers(pattern.node))) {
+        const binding = fn.scope.getBinding(name);
+        if (binding)
+          parameters.set(
+            binding,
+            sources.flatMap(({ origins, source }) =>
+              this.pattern(pattern, name, origins, seen, undefined, { source })
+            )
+          );
       }
     }
     return skippedDefaults;
-  }
-
-  selectedParameterDelivery(
-    parameter: NodePath<t.Node>,
-    incoming: InvocationArgument | undefined
-  ): { pattern: NodePath<t.Node>; origins: ObjectReference[] } {
-    if (!parameter.isAssignmentPattern())
-      return { pattern: parameter, origins: incoming?.origins ?? [] };
-    return {
-      pattern: parameter.get("left"),
-      // The caller's argument has already been evaluated. An omitted or
-      // proved undefined value selects the default in the active callee frame.
-      origins:
-        !incoming || incoming.definitelyUndefined
-          ? this.resolve(parameter.get("right"))
-          : incoming.origins
-    };
   }
 
   private observedInvocation(
@@ -893,7 +915,7 @@ class ObjectReferences {
     call: NodePath<
       t.CallExpression | t.OptionalCallExpression | t.NewExpression
     >,
-    inspect: (fn: NodePath<t.Function>, args: InvocationArguments) => void
+    inspect: ParameterReadInspector
   ) {
     if (!callee.isIdentifier() || crossesWithEnvironment(callee)) return;
     const fn = this.localCallable(callee, new Set());
@@ -910,25 +932,9 @@ class ObjectReferences {
       return;
     const args = this.observedInvocation(call);
     if (!args) return;
-    const evaluatesDefault = fn.get("params").some((parameter, index) => {
-      const incoming = args[index];
-      return (
-        parameter.isAssignmentPattern() &&
-        bindingPatternReadsSource(parameter.node) &&
-        (!incoming || incoming.definitelyUndefined)
-      );
+    this.withInvocationFrame({ path: fn }, fn, false, args, {
+      parameter: inspect
     });
-    if (!evaluatesDefault) {
-      inspect(fn, args);
-      return;
-    }
-    const previous = this.parameterOrigins;
-    try {
-      this.bindInvocationParameters(fn, args);
-      inspect(fn, args);
-    } finally {
-      this.parameterOrigins = previous;
-    }
   }
 
   inspectCapturedCall(
@@ -1236,15 +1242,17 @@ class ObjectReferences {
               continue;
             }
             const inspectHook: ReturnedEffectInspector = iterator
-              ? (fn, frame, skippedDefaults) => {
-                  inspect(fn, frame, skippedDefaults);
-                  // Delivery also consumes the returned iterator, not just
-                  // its factory. Unproved effects still need a relevant origin.
-                  unresolved(
-                    this.returnedValues(fn, new Set([fn.node])).map((value) =>
-                      value.parameterFrame ? value : { ...frame, ...value }
-                    )
-                  );
+              ? {
+                  body: (fn, frame, skippedDefaults) => {
+                    inspect.body(fn, frame, skippedDefaults);
+                    // Delivery also consumes the returned iterator.
+                    unresolved(
+                      this.returnedValues(fn, new Set([fn.node])).map(
+                        (value) =>
+                          value.parameterFrame ? value : { ...frame, ...value }
+                      )
+                    );
+                  }
                 }
               : inspect;
             if (
@@ -1477,10 +1485,7 @@ class ObjectReferences {
       | t.ForOfStatement
     >,
     knownArguments?: InvocationArguments | null,
-    inspectUnframedArgument?: (
-      fn: NodePath<t.Function>,
-      incoming: InvocationArguments
-    ) => void
+    inspectUnframedArgument?: ParameterReadInspector
   ): void {
     const readsMember = operation !== "set";
     let observed: InvocationArguments | null | undefined = knownArguments;
@@ -1545,7 +1550,10 @@ class ObjectReferences {
             // The receiver can be an ordinary local literal with no saved
             // frame, while the selected incoming argument carries one.
             const incoming = argumentsInCaller();
-            if (incoming) inspectUnframedArgument(value.path, incoming);
+            if (incoming)
+              this.withInvocationFrame(origin, value.path, true, incoming, {
+                parameter: inspectUnframedArgument
+              });
           }
         }
       }
@@ -1692,6 +1700,30 @@ class ObjectReferences {
     }
     active.add(fn.node);
     this.activeReturnedEffects.set(identity, active);
+    try {
+      const inspectParameters =
+        fn.isObjectMethod({ kind: "method" }) ||
+        fn.isObjectMethod({ kind: "set" }) ||
+        ((fn.isArrowFunctionExpression() || fn.isFunctionExpression()) &&
+          !fn.node.async &&
+          !("generator" in fn.node && fn.node.generator));
+      this.withInvocationFrame(origin, fn, receiver, argumentsInCaller, {
+        body: inspect.body,
+        parameter: inspectParameters ? inspect.parameter : undefined
+      });
+    } finally {
+      active.delete(fn.node);
+      if (active.size === 0) this.activeReturnedEffects.delete(identity);
+    }
+  }
+
+  private withInvocationFrame(
+    origin: ObjectReference,
+    fn: NodePath<t.Function>,
+    receiver: boolean | "fresh" | ObjectReference,
+    args: InvocationArguments | undefined,
+    inspect: Partial<ReturnedEffectInspector>
+  ) {
     const previous = this.returnedEffectReceivers.get(fn.node);
     if (receiver === "fresh") this.returnedEffectReceivers.delete(fn.node);
     else if (receiver)
@@ -1701,17 +1733,13 @@ class ObjectReferences {
       );
     try {
       this.inReferenceFrame(origin, () => {
-        const skippedDefaults = argumentsInCaller
-          ? this.bindInvocationParameters(fn, argumentsInCaller)
-          : undefined;
-        inspect(
+        const skipped =
+          args &&
+          this.bindInvocationParameters(fn, args, undefined, inspect.parameter);
+        inspect.body?.(
           fn,
-          {
-            ...origin,
-            parameterFrame: new Map(this.parameterOrigins)
-          },
-          skippedDefaults,
-          argumentsInCaller
+          { ...origin, parameterFrame: new Map(this.parameterOrigins) },
+          skipped
         );
       });
     } finally {
@@ -1719,8 +1747,6 @@ class ObjectReferences {
         if (previous) this.returnedEffectReceivers.set(fn.node, previous);
         else this.returnedEffectReceivers.delete(fn.node);
       }
-      active.delete(fn.node);
-      if (active.size === 0) this.activeReturnedEffects.delete(identity);
     }
   }
 
@@ -2824,13 +2850,14 @@ function analyzeAliasedMutationUnchecked(
     ) => boolean;
   } = {}
 ): StaticCssMutationProof {
+  const evaluation = branchEvaluationFacts(program);
   const references = new ObjectReferences(
     options.opaqueCalls ?? new Set(),
     options.selectedBranches,
     program,
-    options
+    options,
+    evaluation
   );
-  const evaluation = branchEvaluationFacts(program);
   const targetOrigins =
     "identifier" in target
       ? references.binding(target)
@@ -2845,6 +2872,10 @@ function analyzeAliasedMutationUnchecked(
   const { nodes: targets, sourceNodes: sourceRuleTargets } =
     references.reachability(targetOrigins);
   let unknown: OriginUncertainty | undefined;
+  const returnedEffects = {
+    body: checkReturnedEffectBody,
+    parameter: inspectInvocationParameterRead
+  };
 
   if (targets.size === 0) return { kind: "proved-unmodified" };
 
@@ -3038,7 +3069,7 @@ function analyzeAliasedMutationUnchecked(
               if (selected === undefined && !isProvablyUnexecuted(assignment))
                 references.inspectOwnGetters(
                   [origin],
-                  checkReturnedEffectBody,
+                  returnedEffects,
                   (values) =>
                     observeUnresolved(path, values, sourceRuleTargets),
                   name
@@ -3047,7 +3078,7 @@ function analyzeAliasedMutationUnchecked(
                 [origin],
                 name,
                 "set",
-                checkReturnedEffectBody,
+                returnedEffects,
                 (values) => observeUnresolved(path, values, sourceRuleTargets),
                 assignment
               );
@@ -3067,7 +3098,7 @@ function analyzeAliasedMutationUnchecked(
             objects,
             name,
             "set",
-            checkReturnedEffectBody,
+            returnedEffects,
             projectedAssignment || yielded
               ? (values) => observeUnresolved(path, values, sourceRuleTargets)
               : undefined,
@@ -3251,7 +3282,7 @@ function analyzeAliasedMutationUnchecked(
       ? evaluation.logicalAssignmentWrite(operator, value)
       : undefined;
   };
-  const hasDormantLocalIterationOwner = (site: NodePath<t.Node>) => {
+  const hasDormantLocalOwner = (site: NodePath<t.Node>) => {
     const fn = site.getFunctionParent();
     const declaration = fn?.parentPath;
     if (
@@ -3543,18 +3574,25 @@ function analyzeAliasedMutationUnchecked(
     >,
     activeOrigin?: ObjectReference
   ) => {
+    const step = evaluation.plan(path).steps.at(-1);
     if (
-      (path.isOptionalCallExpression() &&
-        evaluation.plan(path).unexecutedBranches) ||
+      step?.kind !== "observe" ||
+      !step.invocation ||
       isKnownReadOnlyCall(path) ||
       references.isEffectFreeLocalCall(path)
     )
       return;
 
-    const callee = child(path, "callee");
+    const { callee } = step.invocation;
     const unresolved = (values: ObjectReference[]) =>
       observeUnresolved(path, values);
     const live = !evaluation.isUnexecuted(path);
+    const inspectParameters =
+      live &&
+      sourceRuleTargets.size > 0 &&
+      (activeOrigin || !hasDormantLocalOwner(path))
+        ? returnedEffects.parameter
+        : undefined;
     let readOnly: boolean | undefined;
     const isReadOnly = () =>
       (readOnly ??= options.isReadOnlyCall?.(path) ?? false);
@@ -3572,11 +3610,11 @@ function analyzeAliasedMutationUnchecked(
         origins,
         name,
         constructing ? "construct" : "method",
-        checkReturnedEffectBody,
+        returnedEffects,
         unresolved,
         path,
         undefined,
-        sourceRuleTargets.size > 0 ? inspectInvocationParameterReads : undefined
+        inspectParameters
       );
       if (live) {
         if (!constructing) {
@@ -3601,7 +3639,7 @@ function analyzeAliasedMutationUnchecked(
                   call,
                   receiver,
                   values,
-                  checkReturnedEffectBody,
+                  returnedEffects,
                   unresolved
                 )
             : undefined
@@ -3611,7 +3649,7 @@ function analyzeAliasedMutationUnchecked(
     } else if (
       !references.inspectReturnedCallable(
         callee,
-        checkReturnedEffectBody,
+        returnedEffects,
         path,
         unresolved,
         evaluation
@@ -3621,18 +3659,14 @@ function analyzeAliasedMutationUnchecked(
         references.inspectCapturedCall(
           activeOrigin,
           path,
-          checkReturnedEffectBody,
+          returnedEffects,
           unresolved
         );
-      } else if (
-        live &&
-        sourceRuleTargets.size > 0 &&
-        (path.isCallExpression() || path.isNewExpression())
-      ) {
+      } else if (inspectParameters) {
         references.observeDirectParameterDelivery(
           callee,
           path,
-          inspectInvocationParameterReads
+          inspectParameters
         );
       }
     }
@@ -3688,7 +3722,7 @@ function analyzeAliasedMutationUnchecked(
       origins,
       key,
       canSettleOwn,
-      checkReturnedEffectBody,
+      returnedEffects,
       unresolved
     );
     // A selected property-key read can dispatch to an earlier same-object
@@ -3700,7 +3734,7 @@ function analyzeAliasedMutationUnchecked(
         references.inspectStoredKeyConversion(
           stored,
           receiver,
-          checkReturnedEffectBody,
+          returnedEffects,
           unresolved
         );
     }
@@ -3708,7 +3742,7 @@ function analyzeAliasedMutationUnchecked(
       values,
       key,
       canSettleOwn,
-      checkReturnedEffectBody,
+      returnedEffects,
       unresolved
     );
   };
@@ -3758,7 +3792,7 @@ function analyzeAliasedMutationUnchecked(
       if (property.isRestElement()) {
         references.inspectOwnGetters(
           origins,
-          checkReturnedEffectBody,
+          returnedEffects,
           unresolved,
           undefined,
           excludedNames
@@ -3776,7 +3810,7 @@ function analyzeAliasedMutationUnchecked(
       if (name === null && !observeKeys) continue;
       references.inspectOwnGetters(
         origins,
-        checkReturnedEffectBody,
+        returnedEffects,
         unresolved,
         name ?? undefined
       );
@@ -3845,7 +3879,7 @@ function analyzeAliasedMutationUnchecked(
       // A function's declaration is neither its execution position nor an
       // activation. Unknown escapes stay possible; exactly unused local
       // owners need no captured-iterator observation.
-      if (!activeOrigin && hasDormantLocalIterationOwner(path)) return;
+      if (!activeOrigin && hasDormantLocalOwner(path)) return;
       const unresolved = (values: ObjectReference[]) =>
         observeUnresolved(path, values, sourceRuleTargets);
       const consume = (origins: ObjectReference[]) =>
@@ -3939,7 +3973,7 @@ function analyzeAliasedMutationUnchecked(
     if (copy?.after.node === operand.node && !isProvablyUnexecuted(path)) {
       references.inspectOwnGetters(
         observedOperandOrigins(operand, activeOrigin),
-        checkReturnedEffectBody,
+        returnedEffects,
         (values) => observeUnresolved(path, values, sourceRuleTargets)
       );
       return;
@@ -3998,7 +4032,7 @@ function analyzeAliasedMutationUnchecked(
         receipt?.values ?? observedOperandOrigins(step.path, activeOrigin),
         step.path,
         counterpartSettled,
-        checkReturnedEffectBody,
+        returnedEffects,
         (values) => observeUnresolved(path, values, sourceRuleTargets)
       );
       for (const name of step.valueConversion
@@ -4018,7 +4052,7 @@ function analyzeAliasedMutationUnchecked(
               references.inspectStoredKeyConversion(
                 stored,
                 receiver,
-                checkReturnedEffectBody,
+                returnedEffects,
                 unresolved
               );
               // A stored callable without a proven invocation frame can
@@ -4042,7 +4076,7 @@ function analyzeAliasedMutationUnchecked(
             values,
             name,
             "method",
-            checkReturnedEffectBody,
+            returnedEffects,
             (candidates) =>
               observeUnresolved(path, candidates, sourceRuleTargets),
             undefined,
@@ -4179,7 +4213,7 @@ function analyzeAliasedMutationUnchecked(
           origins,
           source,
           false,
-          checkReturnedEffectBody,
+          returnedEffects,
           unresolved,
           "asyncIterator"
         )
@@ -4189,7 +4223,7 @@ function analyzeAliasedMutationUnchecked(
       syncCandidates,
       source,
       false,
-      checkReturnedEffectBody,
+      returnedEffects,
       unresolved,
       "iterator"
     );
@@ -4223,68 +4257,38 @@ function analyzeAliasedMutationUnchecked(
     }
   }
 
-  function inspectInvocationParameterReads(
+  function inspectInvocationParameterRead(
     fn: NodePath<t.Function>,
-    argumentsInCaller: InvocationArguments,
-    origin?: ObjectReference
+    pattern: NodePath<t.Node>,
+    origins: ObjectReference[]
   ) {
-    const inspectParameter = (
-      pattern: NodePath<t.Node>,
-      origins: ObjectReference[]
-    ) => {
-      if (pattern.isObjectPattern())
-        observeObjectPatternReads(
-          fn,
-          pattern,
-          origins,
-          inspectParameter,
-          origin,
-          false
-        );
-      else if (pattern.isArrayPattern()) {
-        const unresolved = (values: ObjectReference[]) =>
-          observeUnresolved(fn, values, sourceRuleTargets);
-        observeIterationDelivery(fn, pattern, origins, unresolved);
-        observeArrayPatternReads(
-          fn,
-          pattern,
-          origins,
-          inspectParameter,
-          unresolved
-        );
-      }
-    };
-    const parameters = fn.get("params");
-    for (const [index, parameter] of (Array.isArray(parameters)
-      ? parameters
-      : []
-    ).entries()) {
-      if (!bindingPatternReadsSource(parameter.node)) continue;
-      const { pattern, origins } = references.selectedParameterDelivery(
-        parameter,
-        argumentsInCaller[index]
+    if (!origins.length) return;
+    const inspectNested = (
+      child: NodePath<t.Node>,
+      values: ObjectReference[]
+    ) => inspectInvocationParameterRead(fn, child, values);
+    if (pattern.isObjectPattern())
+      observeObjectPatternReads(
+        fn,
+        pattern,
+        origins,
+        inspectNested,
+        undefined,
+        false
       );
-      if (origins.length) inspectParameter(pattern, origins);
+    else if (pattern.isArrayPattern()) {
+      const unresolved = (values: ObjectReference[]) =>
+        observeUnresolved(fn, values, sourceRuleTargets);
+      observeIterationDelivery(fn, pattern, origins, unresolved);
+      observeArrayPatternReads(fn, pattern, origins, inspectNested, unresolved);
     }
   }
 
   function checkReturnedEffectBody(
     fn: NodePath<t.Function>,
     origin: ObjectReference,
-    skippedDefaults?: ReadonlySet<t.Node>,
-    argumentsInCaller?: InvocationArguments
+    skippedDefaults?: ReadonlySet<t.Node>
   ) {
-    // Selected methods, setters, and plain returned functions consume their
-    // actual incoming object before entering the same returned-effect body.
-    if (
-      (fn.isObjectMethod({ kind: "method" }) ||
-        fn.isObjectMethod({ kind: "set" }) ||
-        ((fn.isArrowFunctionExpression() || fn.isFunctionExpression()) &&
-          !fn.node.async &&
-          !("generator" in fn.node && fn.node.generator))) &&
-      argumentsInCaller
-    )
-      inspectInvocationParameterReads(fn, argumentsInCaller, origin);
     // This is an additional mutation veto, never a proof that the invocation
     // can be replayed. A returned-but-uninvoked callback or setter does not
     // enter here.

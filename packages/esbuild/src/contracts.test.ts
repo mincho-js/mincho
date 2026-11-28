@@ -152,6 +152,49 @@ it.each([
   20000
 );
 
+it.each(["esm", "cjs"])(
+  "keeps parameter getter order and emits CSS for the rendered class (%s)",
+  async (format) => {
+    const source = `
+      const style = { color: "red" };
+      const trace = [];
+      const input = rule => ({
+        get label() { trace.push("get"); rule.color = "blue"; return 1; }
+      });
+      const reader = { read(first, {label} = first) { trace.push("body:" + label); } };
+      reader.read(input({}));
+      reader.read(input(style), {label: 2});
+    `;
+    const native = new Function(source + "; return [trace, style.color]")();
+    expect(native).toEqual([["get", "body:1", "body:2"], "red"]);
+
+    const root = await fixture({
+      "entry.tsx":
+        source +
+        `
+        function h(tag, props) { return props; }
+        function view() { return <div css={style} />; }
+        ${format === "esm" ? "export { trace, view };" : "module.exports = { trace, view };"}
+      `
+    });
+    const result = await build(
+      buildOptions(root, { format: "cjs", jsxFactory: "h" })
+    );
+    const module = {
+      exports: {} as { trace: string[]; view(): { className: string } }
+    };
+    new Function("module", "exports", outputText(result, ".js"))(
+      module,
+      module.exports
+    );
+    const className = module.exports.view().className;
+    expect(module.exports.trace).toEqual(native[0]);
+    expect(className).toEqual(expect.any(String));
+    const css = outputText(result, ".css");
+    expect(/\.([\w-]+)\s*\{\s*color:\s*red;/.exec(css)?.[1]).toBe(className);
+  }
+);
+
 it("preserves dynamic CSS and imported mutations across build profiles", async () => {
   const root = await fixture({
     "package.json": JSON.stringify({ sideEffects: true }),
