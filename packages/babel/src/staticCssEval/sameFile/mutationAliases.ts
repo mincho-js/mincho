@@ -919,15 +919,19 @@ class ObjectReferences {
   ) {
     if (!callee.isIdentifier() || crossesWithEnvironment(callee)) return;
     const fn = this.localCallable(callee, new Set());
-    // An ordinary named declaration has a stable, initialized function
-    // value here. Other direct callees use their existing origin proof.
     if (
-      !fn?.isFunctionDeclaration() ||
+      !fn ||
       fn.node.async ||
       fn.node.generator ||
-      !fn
-        .get("params")
-        .some((parameter) => bindingPatternReadsSource(parameter.node))
+      !fn.node.params.some(bindingPatternReadsSource)
+    )
+      return;
+    // Declarations are hoisted. For an ordinary call through a variable, the
+    // initializer must be the resolved callable and dominate this callee read.
+    if (
+      !fn.isFunctionDeclaration() &&
+      (call.isNewExpression() ||
+        this.evaluation?.initializedConst(callee)?.node !== fn.node)
     )
       return;
     const args = this.observedInvocation(call);

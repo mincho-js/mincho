@@ -91,7 +91,13 @@ function unchangedOptionalCommonJsSites(
       // A stale object identity alone cannot authorize removing it.
       program.scope.crawl();
       for (const statement of program.get("body")) {
-        if (!statement.isVariableDeclaration()) continue;
+        // A post hook can turn an unchanged initializer into a resource
+        // declaration. Its disposal is observable even with no binding reads.
+        if (
+          !statement.isVariableDeclaration() ||
+          !["const", "let", "var"].includes(statement.node.kind)
+        )
+          continue;
         for (const declaration of statement.get("declarations")) {
           for (const site of candidates.get(declaration.node) ?? []) {
             if (!t.isNodesEquivalent(declaration.node, site.stagedShape))

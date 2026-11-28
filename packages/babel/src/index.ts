@@ -248,7 +248,8 @@ export {
 } from "./commonjs/bindings.js";
 export {
   hasConfiguredGeneratorOverride as internalHasConfiguredGeneratorOverride,
-  matchingDynamicRuntimeRequests as internalMatchingDynamicRuntimeRequests
+  matchingDynamicRuntimeRequests as internalMatchingDynamicRuntimeRequests,
+  selectedEagerEsmSources as internalSelectedEagerEsmSources
 } from "./optimizations/runtimeCodegen.js";
 export { normalizeTypeScriptCommonJs as internalNormalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 
