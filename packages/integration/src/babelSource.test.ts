@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished as afterTest, vi } from "vitest";
-import { parseSync, types as t, type PluginObj } from "@babel/core";
+import { parseSync, template, types as t, type PluginObj } from "@babel/core";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createRequire, SourceMap } from "node:module";
@@ -211,7 +211,10 @@ describe("babelTransformSource", () => {
     ["normalized", "empty", true],
     ["normalized", "idle", true],
     ["normalized", "dead", true],
-    ["normalized", "deferred", true]
+    ["normalized", "deferred", true],
+    ["native", "post-observer", false],
+    ["normalized", "post-observer", false],
+    ["normalized", "post-idle", false]
   ] as const)(
     "executes CSS startup in order for %s with %s (generator=%s)",
     async (format, operation, generated) => {
@@ -228,6 +231,8 @@ describe("babelTransformSource", () => {
       await mkdir(root);
       const cssFile = join(root, "css.cjs");
       const plain = operation === "data";
+      const authoredPost =
+        operation === "post-observer" || operation === "post-idle";
       const early = operation === "early";
       const named =
         generated && ["call", "idle", "dead", "deferred"].includes(operation);
@@ -260,7 +265,9 @@ describe("babelTransformSource", () => {
         "later-read": generated
           ? "const read=()=>probe.ready; exports.read=read;"
           : "exports.read=()=>probe.ready;",
-        "unused-later-read": "const read=()=>probe.ready; void read;"
+        "unused-later-read": "const read=()=>probe.ready; void read;",
+        "post-observer": "exports.ready=probe.ready;",
+        "post-idle": ""
       }[operation];
       const capture =
         'const ready=trace.includes("css"); trace.push("before:"+ready);';
@@ -273,8 +280,13 @@ describe("babelTransformSource", () => {
            module.exports={inspect,get ready(){return inspect();}};`;
       const filename = join(root, "entry." + extension);
       const erasedRead = "void probe.ready;";
-      const source =
-        load + (operation === "erased" ? erasedRead : generated ? "" : tail);
+      const source = authoredPost
+        ? cssLoad
+        : load + (operation === "erased" ? erasedRead : generated ? "" : tail);
+      const post = vi.fn((file: { ast: t.File }) => {
+        file.ast.program.body.unshift(template.statement.ast(observerLoad));
+        if (tail) file.ast.program.body.push(template.statement.ast(tail));
+      });
       await Promise.all([
         writeFile(filename, source),
         writeFile(join(root, "trace.cjs"), "module.exports=[];"),
@@ -330,7 +342,9 @@ describe("babelTransformSource", () => {
           optimize: { runtimeCodegen: false },
           ...(generated
             ? { plugins: [() => ({ visitor: {}, generatorOverride })] }
-            : {}),
+            : authoredPost
+              ? { plugins: [() => ({ visitor: {}, post })] }
+              : {}),
           ...(plain ? { extractCalls: { [observer]: ["helper"] } } : {}),
           staticCssEvalSourceProvider: {
             resolve(_owner, specifier) {
@@ -349,6 +363,7 @@ describe("babelTransformSource", () => {
         }
       });
       expect(generatorOverride).toHaveBeenCalledTimes(generated ? 1 : 0);
+      expect(post).toHaveBeenCalledTimes(authoredPost ? 1 : 0);
       expect(!!result.commonJsTransformed).toBe(normalized);
       expect(result.result[1]).toMatch(/color:\s*["']red["']/);
       // Each directory has a separate Node module cache entry for the package.
@@ -393,7 +408,8 @@ describe("babelTransformSource", () => {
         "call",
         "binding",
         "export",
-        "later-read"
+        "later-read",
+        "post-observer"
       ].includes(operation);
       expect(native).toEqual({
         cls: "class-red",
@@ -1340,14 +1356,19 @@ describe("babelTransformSource", () => {
 
   it.each(
     (["literal", "const"] as const).flatMap((form) =>
-      (["unchanged", "plugin", "preset", "both"] as const).map((mode) => ({
-        form,
-        mode
-      }))
+      (["unchanged", "plugin", "preset", "both"] as const).flatMap((mode) =>
+        (["relative", "bare"] as const).map((request) => ({
+          form,
+          mode,
+          request
+        }))
+      )
     )
   )(
-    "uses the effective ordinary CommonJS style import after Babel $mode pre hooks ($form)",
-    async ({ form, mode }) => {
+    "uses the effective ordinary CommonJS style import after Babel $mode pre hooks ($form/$request)",
+    async ({ form, mode, request }) => {
+      const path = (stem: string) =>
+        request === "relative" ? `./${stem}.cjs` : `local-style-${stem}`;
       const direct = vi.fn();
       const preset = vi.fn();
       const redirect = (
@@ -1378,7 +1399,7 @@ describe("babelTransformSource", () => {
       const transformed = await babelTransformSource({
         filename: "/virtual/component.jsx",
         root: "/virtual",
-        source: `${form === "const" ? 'const specifier = "./red.cjs"; const styles = require(specifier);' : 'const styles = require("./red.cjs");'}
+        source: `${form === "const" ? `const specifier = ${JSON.stringify(path("red"))}; const styles = require(specifier);` : `const styles = require(${JSON.stringify(path("red"))});`}
           export const Box = () => <div css={styles.button} />;`,
         babel: {
           jsxCssProp: true,
@@ -1394,8 +1415,8 @@ describe("babelTransformSource", () => {
                         mode === "unchanged"
                           ? undefined
                           : mode === "both"
-                            ? "./intermediate.cjs"
-                            : "./blue.cjs",
+                            ? path("intermediate")
+                            : path("blue"),
                         direct
                       );
                     },
@@ -1411,7 +1432,7 @@ describe("babelTransformSource", () => {
                     plugins: [
                       (): PluginObj => ({
                         pre(file) {
-                          redirect(file.ast.program, "./blue.cjs", preset);
+                          redirect(file.ast.program, path("blue"), preset);
                         },
                         visitor: {}
                       })
@@ -1422,7 +1443,7 @@ describe("babelTransformSource", () => {
             : {}),
           staticCssEvalSourceProvider: {
             resolve: (_importer, specifier) => ({
-              id: specifier.replace(".", "/virtual")
+              id: `/virtual/${specifier.replace(/^\.\//, "")}`
             }),
             load: (id) => ({
               source: `exports.button = { color: "${id.includes("blue") ? "blue" : "red"}" };`
@@ -1435,13 +1456,13 @@ describe("babelTransformSource", () => {
       if (expected === "blue")
         expect(transformed.result[1]).not.toContain('color: "red"');
       expect(direct.mock.calls).toEqual(
-        mode === "preset" ? [] : [["./red.cjs"]]
+        mode === "preset" ? [] : [[path("red")]]
       );
       expect(preset.mock.calls).toEqual(
         mode === "both"
-          ? [["./intermediate.cjs"]]
+          ? [[path("intermediate")]]
           : mode === "preset"
-            ? [["./red.cjs"]]
+            ? [[path("red")]]
             : []
       );
     }

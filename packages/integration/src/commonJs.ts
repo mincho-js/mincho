@@ -281,7 +281,6 @@ function reconcileEmittedCommonJsSites(
       declaration,
       ...(t.isObjectProperty(property) ? { property } : {}),
       requests: requests.filter((call): call is t.CallExpression => !!call),
-      earlier: site.earlier.flatMap((node) => emittedRequests.get(node) ?? []),
       later: site.later.flatMap((entry) => {
         const node = emittedRequests.get(entry.node);
         return node ? [{ ...entry, node }] : [];
@@ -555,13 +554,11 @@ export async function transformCommonJsToEsm(options: {
       live.add(node);
     });
     const kept = new Set<t.VariableDeclarator>();
-    if (unchanged.some((site) => site.earlier.length && !site.property)) {
+    if (unchanged.some((site) => site.requests.length && !site.property)) {
       const ignored = new Set(
         unchanged.map((site) => site.property ?? site.declaration)
       );
-      const requests = new Set(
-        unchanged.flatMap((site) => [...site.earlier, ...site.requests])
-      );
+      const requests = new Set(unchanged.flatMap((site) => site.requests));
       const extractCalls = staged.extractCalls;
       let selected:
         ReturnType<typeof internalSelectedRuntimeDependencies> | undefined;
@@ -588,7 +585,9 @@ export async function transformCommonJsToEsm(options: {
             !site.property &&
             selected.observesAfter(
               site.requests,
-              site.earlier,
+              // In the final Program, configured hooks may add or reorder
+              // a live earlier load. Do not consult the pre-hook site list.
+              undefined,
               (read) =>
                 !read.interop &&
                 read.members.length === 1 &&

@@ -921,15 +921,13 @@ export async function transformSourceUncached(
   };
   const requireSurface = (program: NodePath<t.Program>) => {
     const requests: string[] = [];
-    const relative = (specifier: string) =>
-      specifier.startsWith("./") || specifier.startsWith("../");
     program.traverse({
       CallExpression(call) {
         const specifier = internalGetStaticCssEvalLiteralRequireImportPath(
           call.node,
           call.scope
         );
-        if (specifier !== null && relative(specifier)) requests.push(specifier);
+        if (specifier !== null) requests.push(specifier);
       }
     });
     // The authored load and the bound member are different facts. The
@@ -937,14 +935,12 @@ export async function transformSourceUncached(
     // after configured hooks instead of trusting an unchanged request alone.
     const bindings = [
       ...internalCollectStaticCssEvalCjsRequireBindings(program).values()
-    ]
-      .filter(({ importPath }) => relative(importPath))
-      .map(({ kind, localName, importPath, propertyPath }) => [
-        kind,
-        localName,
-        importPath,
-        propertyPath
-      ]);
+    ].map(({ kind, localName, importPath, propertyPath }) => [
+      kind,
+      localName,
+      importPath,
+      propertyPath
+    ]);
     return JSON.stringify([requests, bindings]);
   };
   let preparedRequires: string | undefined;

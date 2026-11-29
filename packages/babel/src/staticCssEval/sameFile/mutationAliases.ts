@@ -2215,9 +2215,9 @@ class ObjectReferences {
       const excluded = new Set<string>();
 
       if (parent.isObjectPattern()) {
-        for (const property of parent.node.properties) {
-          if (t.isObjectProperty(property)) {
-            const key = propertyName(property);
+        for (const property of parent.get("properties")) {
+          if (property.isObjectProperty()) {
+            const key = selectedMemberName(property);
 
             if (key !== null) excluded.add(key);
           }
@@ -2304,7 +2304,7 @@ class ObjectReferences {
         return this.pattern(
           property.get("value"),
           name,
-          this.select(values, propertyName(property.node), seen),
+          this.select(values, selectedMemberName(property), seen),
           seen,
           member,
           invocation && {}
@@ -2899,12 +2899,23 @@ function wellKnownSymbolOperand(
 }
 
 function selectedMemberName(
-  member: NodePath<t.MemberExpression | t.OptionalMemberExpression>
+  member: NodePath<
+    t.MemberExpression | t.OptionalMemberExpression | t.ObjectProperty
+  >
 ): string | null {
-  const name = memberName(member.node);
-  if (name !== null || !member.node.computed) return name;
-  const property = child(member, "property");
-  if (!property.isIdentifier()) return null;
+  const node = member.node;
+  const patternKey = t.isObjectProperty(node);
+  const name = staticPropertyName(
+    patternKey ? node.key : node.property,
+    node.computed
+  );
+  if (name !== null || !node.computed) return name;
+  const property = child(member, patternKey ? "key" : "property");
+  if (
+    !property.isIdentifier() ||
+    (patternKey && crossesWithEnvironment(property))
+  )
+    return null;
   const binding = property.scope.getBinding(property.node.name);
   if (
     binding?.kind !== "const" ||
@@ -2914,7 +2925,11 @@ function selectedMemberName(
   )
     return null;
   const init = binding.path.get("init").node;
-  return init ? staticPropertyName(init, true) : null;
+  // A successful read of the lexical constant selects its literal value.
+  // This says nothing about whether the key evaluation completes.
+  return init && (!patternKey || t.isStringLiteral(init))
+    ? staticPropertyName(init, true)
+    : null;
 }
 
 const readOnlyRuntimeCalls = {
@@ -4109,7 +4124,7 @@ function analyzeAliasedMutationUnchecked(
       origins: ObjectReference[]
     ) => void,
     activeOrigin?: ObjectReference,
-    observeKeys = true
+    observeKeyConversion = true
   ) => {
     const unresolved = (values: ObjectReference[]) =>
       observeUnresolved(site, values, sourceRuleTargets);
@@ -4131,10 +4146,14 @@ function analyzeAliasedMutationUnchecked(
       if (!property.isObjectProperty()) continue;
       // Invocation binding shares these own reads after actual delivery.
       // Computed-key activation remains with the caller's ordered plan.
-      if (property.node.computed && observeKeys)
-        observeComputedKey(site, property.get("key"), false, activeOrigin);
-      const name = propertyName(property.node);
-      if (name === null && !observeKeys) continue;
+      if (property.node.computed) {
+        const key = property.get("key");
+        if (evaluation.plan(key).steps.some((step) => step.kind === "abrupt"))
+          break;
+        if (observeKeyConversion)
+          observeComputedKey(site, key, false, activeOrigin);
+      }
+      const name = selectedMemberName(property);
       references.inspectOwnGetters(
         origins,
         returnedEffects,

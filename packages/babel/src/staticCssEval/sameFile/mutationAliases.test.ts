@@ -723,6 +723,78 @@ describe("css prop alias mutation diagnostics", () => {
   });
 
   describe("binding delivery at a named invocation", () => {
+    const invoke = "inspect(make(style))";
+    it.each([
+      ["literal getter", "theme", '"plain"', invoke, ["get"], "green"],
+      ["computed getter", "[slot]", '"theme"', invoke, ["get"], "green"],
+      ["computed data", "[slot]", '"plain"', invoke, [], "red"],
+      ["inactive call", "[slot]", '"theme"', `false && ${invoke}`, [], "red"],
+      ["unknown key", "[slot]", "chosen", invoke, ["get"], "green"],
+      [
+        "caller's shadow",
+        "[slot]",
+        '"theme"',
+        `{ const slot = "plain"; ${invoke}; }`,
+        ["get"],
+        "green"
+      ],
+      [
+        "unrelated receiver",
+        "[slot]",
+        '"theme"',
+        "inspect(make({}))",
+        ["get"],
+        "red"
+      ],
+      [
+        "abrupt key",
+        "[1n / 0n]",
+        '"theme"',
+        `try { ${invoke}; } catch (e) { trace.push(e.name); }`,
+        ["RangeError"],
+        "red"
+      ]
+    ] as const)(
+      "selects the delivered descriptor (%s)",
+      (_label, field, key, call, trace, color) => {
+        const source = `const style = {color: "red"}, trace = [];
+          const make = rule => ({
+            get theme() { trace.push("get"); rule.color = "green"; return 1; },
+            plain: 2
+          });
+          const slot = ${key};
+          function inspect({${field}: output}) {}
+          ${call};`;
+        expect(
+          runInNewContext(source + " [trace, style.color]", { chosen: "theme" })
+        ).toEqual([trace, color]);
+        const { run, options } = cssTransform(source, "same-file");
+        if (color === "green") {
+          expect(run).toThrow(/same-file binding "style" is mutated/);
+          expect(options.result[1]).toBe("");
+        } else {
+          expect(run()?.code).toMatch(/<div className=\{[\w$]+\}/);
+          expect(options.result[1]).toMatch(/color:\s*"red"/);
+        }
+      }
+    );
+
+    it("keeps a shadowed getter dormant even for an unknown parameter key", () => {
+      const source = `const style = {color: "red"}, trace = [];
+        const make = rule => ({
+          get theme() { trace.push("get"); rule.color = "green"; },
+          theme: 2
+        });
+        function inspect({[chosen]: output}) { trace.push(output); }
+        inspect(make(style));`;
+      expect(
+        runInNewContext(source + " [trace, style.color]", { chosen: "theme" })
+      ).toEqual([[2], "red"]);
+      const { run, options } = cssTransform(source, "same-file");
+      expect(run()?.code).toContain("className");
+      expect(options.result[1]).toMatch(/color:\s*"red"/);
+    });
+
     const setup = `const style = {color: "red"}, trace = [];
       function holder(rule) {
         return {get value() { trace.push("get"); rule.color = "blue"; return 7; }};

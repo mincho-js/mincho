@@ -61,6 +61,132 @@ function analyze(source: string, modules: Record<string, string> = {}) {
 
 describe("runtime code generation", () => {
   it.each([
+    ["esm", false],
+    ["esm", true],
+    ["cjs", false],
+    ["cjs", true]
+  ] as const)(
+    "finishes configured %s readers before deciding an extracted binding is dead (%s)",
+    async (format, configured) => {
+      const esm = format === "esm";
+      const extension = esm ? "mjs" : "cjs";
+      const source = esm
+        ? 'import {css} from "@mincho-js/css"; export const cls=css({color:"red"});'
+        : 'const {css}=require("@mincho-js/css"); exports.cls=css({color:"red"});';
+      const reader = esm
+        ? 'export const render=()=>css({color:"green"});'
+        : 'exports.render=()=>css({color:"green"});';
+      let visits = 0;
+      const plugin = () =>
+        esm
+          ? {
+              visitor: {
+                Program: {
+                  exit(path: NodePath<t.Program>) {
+                    visits++;
+                    path.pushContainer("body", template.statement.ast(reader));
+                  }
+                }
+              }
+            }
+          : {
+              visitor: {},
+              generatorOverride(
+                ast: t.File,
+                options: unknown,
+                input: string,
+                generate: (
+                  ast: t.File,
+                  options: unknown,
+                  input: string
+                ) => { code: string }
+              ) {
+                visits++;
+                const output = generate(ast, options, input);
+                return { ...output, code: output.code + "\n" + reader };
+              }
+            };
+      const options = {
+        result: ["", ""] as [string, string],
+        optimize: { runtimeCodegen: !esm, pureFunctions: false }
+      };
+      const root = await mkdtemp(join(tmpdir(), "mincho-published-reader-"));
+      try {
+        const code = transformSync(source, {
+          filename: "test." + extension,
+          sourceType: "unambiguous",
+          configFile: false,
+          babelrc: false,
+          plugins: [
+            [minchoBabelPlugin(), options],
+            ...(configured ? [plugin] : [])
+          ]
+        })!.code!;
+        const { result } = options;
+        expect(visits).toBe(configured ? 1 : 0);
+        expect(code.includes("@mincho-js/css")).toBe(configured);
+        expect(result[1]).toMatch(/color:\s*["']red["']/);
+
+        await Promise.all([
+          writeFile(
+            join(root, "package.json"),
+            '{"name":"@mincho-js/css","exports":{"import":"./style.mjs","require":"./style.cjs"}}'
+          ),
+          writeFile(
+            join(root, "style.mjs"),
+            'export const css=style=>"class-"+style.color;'
+          ),
+          writeFile(
+            join(root, "style.cjs"),
+            'exports.css=style=>"class-"+style.color;'
+          ),
+          writeFile(
+            join(root, "native." + extension),
+            source + (configured ? reader : "")
+          ),
+          writeFile(
+            join(root, "compiled." + extension),
+            code.replace(result[0], "./sidecar." + extension)
+          )
+        ]);
+        const names = [...result[1].matchAll(/export var ([$\w]+) = /g)].map(
+          (match) => match[1]
+        );
+        expect(names).toHaveLength(1);
+        await writeFile(
+          join(root, "sidecar." + extension),
+          `${esm ? "export const " : "exports."}${names[0]}="class-red";`
+        );
+        const run = (entry: string) => {
+          const output = spawnSync(
+            process.execPath,
+            [
+              "--input-type=module",
+              "--eval",
+              `const entry=await import("./${entry}.${extension}"), m=entry.default ?? entry;
+              console.log(JSON.stringify({cls:m.cls,rendered:m.render?.()}));`
+            ],
+            {
+              cwd: root,
+              encoding: "utf8",
+              env: { ...process.env, NODE_OPTIONS: "" }
+            }
+          );
+          expect(output.status, output.stderr).toBe(0);
+          return JSON.parse(output.stdout);
+        };
+        expect(run("native")).toEqual({
+          cls: "class-red",
+          ...(configured ? { rendered: "class-green" } : {})
+        });
+        expect(run("compiled")).toEqual(run("native"));
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each([
     ["@mincho-js/css", "css"],
     ["@vanilla-extract/css", "style"]
   ])(
@@ -546,14 +672,32 @@ describe("runtime code generation", () => {
 
   it.each([
     ["blue", 'changed = (palette.color = "blue"),'],
+    ["green", 'updated = (palette.color = "green"),'],
+    ["green", 'inert = 2, updated = (palette.color = "green"),'],
+    [
+      "green",
+      'first = (palette.color = "blue"), inert = 2, updated = (palette.color = "green"),'
+    ],
+    ["red", 'deferred = () => (palette.color = "green"),'],
+    ["red", 'skipped = false && (palette.color = "green"),'],
     ["red", ""]
-  ])("reads %s from the exact owned compound initializer", (color, write) => {
-    const { code, result } = babelTransform(
-      `const palette = { color: "red" },
+  ])("exact owned compound initializer (%s, %s)", (color, write) => {
+    const source = `const palette = { color: "red" },
         ${write}
         unused = observe(),
         { css } = require("@mincho-js/css");
-        exports.result = css({ color: palette.color });`,
+        exports.result = css({ color: palette.color });`;
+    const native = {};
+    const observed: string[] = [];
+    new Function("require", "exports", "observe", source)(
+      () => ({ css: (rule: { color: string }) => rule.color }),
+      native,
+      () => observed.push("observe")
+    );
+    expect(native).toEqual({ result: color });
+    expect(observed).toEqual(["observe"]);
+    const { code, result } = babelTransform(
+      source,
       {},
       { sourceType: "script" }
     );
@@ -575,6 +719,11 @@ describe("runtime code generation", () => {
     }, sidecarExports);
     expect(events).toEqual(["require", color]);
     expect(result[1]).not.toContain("observe()");
+    expect(result[1]).not.toMatch(/\b(?:inert|deferred|skipped)\b/);
+    const store = /palette\.color = "\w+"/g;
+    expect(result[1].match(store) ?? []).toEqual(
+      color === "red" ? [] : write.match(store)
+    );
     const runtime: { result?: string } = {};
     new Function("require", "exports", "observe", code)(
       (name: string) => {
@@ -586,6 +735,50 @@ describe("runtime code generation", () => {
     );
     expect(runtime.result).toBe(color);
     expect(events).toEqual(["require", color, "runtime only"]);
+  });
+
+  it.each([
+    [
+      "a write after a snapshot",
+      'prior = palette.color, updated = (palette.color = "green")',
+      "css({color: prior})"
+    ],
+    [
+      "a write after the call",
+      'prior = css({color: palette.color}), updated = (palette.color = "green")',
+      "prior"
+    ],
+    [
+      "a write to a different field",
+      "updated = (palette.size = 4)",
+      "css({color: palette.color})"
+    ]
+  ])("keeps %s out of the compound read", (_name, declarations, value) => {
+    const source = `const {css} = require("@mincho-js/css"),
+      palette = {color: "red", size: 2}, ${declarations}; exports.result = ${value};`;
+    const native = {};
+    const colors: string[] = [];
+    const load = () => ({
+      css: (rule: { color: string }) => {
+        colors.push(rule.color);
+        return rule.color;
+      }
+    });
+    new Function("require", "exports", source)(load, native);
+    const { result } = babelTransform(source, {}, { sourceType: "script" });
+    expect(result[1]).not.toContain("updated");
+    new Function("require", result[1].replaceAll("export var ", "var "))(load);
+    expect(native).toEqual({ result: "red" });
+    expect(colors).toEqual(["red", "red"]);
+  });
+
+  it("declines a compound write across a possible descriptor change", () => {
+    const source = `const palette = {color: "red"}, changed = change(palette),
+      updated = (palette.color = "green"), {css} = require("@mincho-js/css");
+      exports.result = css({color: palette.color});`;
+    expect(() => babelTransform(source, {}, { sourceType: "script" })).toThrow(
+      /captures runtime binding palette/
+    );
   });
 
   it("does not change rest exclusions or unused imports without extraction ownership", () => {
