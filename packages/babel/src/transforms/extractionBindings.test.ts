@@ -5,7 +5,10 @@ import { transformSync as compileModule } from "esbuild";
 import { minchoBabelPlugin } from "../index.js";
 import type { PluginOptions } from "../types.js";
 
-function extract(source: string) {
+function extract<T>(
+  source: string,
+  cssStub: (rule: T) => unknown = (rule) => rule
+) {
   const options: PluginOptions = {
     result: ["", ""],
     optimize: { pureFunctions: false }
@@ -59,7 +62,7 @@ function extract(source: string) {
     sidecar: options.result[1],
     artifact: options.result[0],
     exports,
-    values: run((rule: unknown) => rule) as unknown[]
+    values: run(cssStub) as unknown[]
   };
 }
 
@@ -88,6 +91,91 @@ describe("closed try initializers consumed by finally", () => {
 });
 
 describe("extracted lexical bindings", () => {
+  it.each([
+    [
+      "intervening write",
+      "",
+      'second = css({color: (rule.color = "green")}), copy = [first, rule.color]',
+      "copy[1]",
+      "",
+      ["red", "green", "green"]
+    ],
+    [
+      "inert intervening call",
+      "",
+      'second = css({color: "green"}), copy = [first, rule.color]',
+      "copy[1]",
+      "",
+      ["red", "green", "red"]
+    ],
+    [
+      "write after the snapshot",
+      "",
+      'copy = [first, rule.color], second = css({color: (rule.color = "green")})',
+      "copy[1]",
+      "",
+      ["red", "green", "red"]
+    ],
+    ["adjacent alias", "", "copy = first", "copy", "", ["red", "class-red"]],
+    [
+      "an inert call before a plain-data pattern",
+      "",
+      'second = css({color: "green"}), snapshot = rule.color, {copy} = {copy: snapshot}',
+      "copy",
+      "",
+      ["red", "green", "red"]
+    ],
+    [
+      "early capture of a later local",
+      "function deferred() { return css(late); }",
+      "copy = first",
+      "copy",
+      'const late = {color: "purple"}, unused = () => null;',
+      ["red", "class-red"]
+    ]
+  ] as const)(
+    "orders the published alias and snapshot with %s",
+    (_label, before, siblings, read, after, colors) => {
+      const source = `import {css} from "@mincho-js/css";
+      ${before}
+      const rule = {color: "red"}, first = css(rule), ${siblings};
+      ${after}
+      export const result = css({color: ${read}});`;
+      const calls: string[] = [];
+      const css = ({ color }: { color: string }) => {
+        calls.push(color);
+        return "class-" + color;
+      };
+      const execute = (source: string, load: (name: string) => unknown) => {
+        const app = { exports: {} };
+        new Function(
+          "module",
+          "exports",
+          "require",
+          compileModule(source, { format: "cjs" }).code
+        )(app, app.exports, load);
+        return app.exports;
+      };
+      const native = execute(source, () => ({ css }));
+      expect(calls).toEqual(colors);
+      expect(native).toMatchObject({ result: "class-" + colors.at(-1) });
+      calls.length = 0;
+      const actual = extract(source, css);
+      expect(calls).toEqual(before ? ["purple", ...colors] : colors);
+      calls.length = 0;
+      const published = Object.fromEntries(
+        actual.exports.map((name, i) => [name, actual.values[i]])
+      );
+      expect(
+        execute(actual.source!, (name) =>
+          name === actual.artifact ? published : { css }
+        )
+      ).toEqual(native);
+      expect(calls).toEqual([]);
+      expect(actual.sidecar).not.toContain("unused");
+    }
+  );
+
   it.each([
     { reverse: false, leading: true },
     { reverse: false, leading: false },

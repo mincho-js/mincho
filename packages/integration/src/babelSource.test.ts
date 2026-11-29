@@ -11,7 +11,8 @@ import { join } from "node:path";
 import {
   BabelTransformError,
   babelTransform,
-  babelTransformSource
+  babelTransformSource,
+  type BabelOptions
 } from "./babel.js";
 import { MinchoProjectEngine } from "./staticCssEvalProjectEngine.js";
 import { CompilationCache } from "./compilationCache.js";
@@ -214,7 +215,10 @@ describe("babelTransformSource", () => {
     ["normalized", "deferred", true],
     ["native", "post-observer", false],
     ["normalized", "post-observer", false],
-    ["normalized", "post-idle", false]
+    ["normalized", "post-idle", false],
+    ["normalized", "later-original", false],
+    ["normalized", "post-later", false],
+    ["normalized", "post-later-idle", false]
   ] as const)(
     "executes CSS startup in order for %s with %s (generator=%s)",
     async (format, operation, generated) => {
@@ -232,7 +236,15 @@ describe("babelTransformSource", () => {
       const cssFile = join(root, "css.cjs");
       const plain = operation === "data";
       const authoredPost =
-        operation === "post-observer" || operation === "post-idle";
+        operation === "post-observer" ||
+        operation === "post-idle" ||
+        operation === "post-later" ||
+        operation === "post-later-idle";
+      const laterChild =
+        operation === "later-original" ||
+        operation === "post-later" ||
+        operation === "post-later-idle";
+      const laterDemand = laterChild && operation !== "post-later-idle";
       const early = operation === "early";
       const named =
         generated && ["call", "idle", "dead", "deferred"].includes(operation);
@@ -243,7 +255,9 @@ describe("babelTransformSource", () => {
       const cssLoad = esm
         ? 'import {css} from "@mincho-js/css"; export const cls=css({color:"red"});'
         : 'const {css}=require("@mincho-js/css"); exports.cls=css({color:"red"});';
-      const load = observerLoad + (early ? binding : "") + cssLoad;
+      const load = laterChild
+        ? cssLoad + observerLoad
+        : observerLoad + (early ? binding : "") + cssLoad;
       const tail = {
         member: "export const ready=await probe.ready;",
         call: esm
@@ -267,15 +281,21 @@ describe("babelTransformSource", () => {
           : "exports.read=()=>probe.ready;",
         "unused-later-read": "const read=()=>probe.ready; void read;",
         "post-observer": "exports.ready=probe.ready;",
-        "post-idle": ""
+        "post-idle": "",
+        "later-original": "exports.ready=probe.ready;",
+        "post-later": "exports.ready=probe.ready;",
+        "post-later-idle": ""
       }[operation];
       const capture =
         'const ready=trace.includes("css"); trace.push("before:"+ready);';
-      const observerSource = esm
-        ? `import trace from "./trace.cjs"; trace.push("observer");
+      const observerSource = laterChild
+        ? `const trace=require("./trace.cjs"); trace.push("observer");
+           ${laterDemand ? capture + 'require("@mincho-js/css"); exports.ready=ready;' : "exports.idle=true;"}`
+        : esm
+          ? `import trace from "./trace.cjs"; trace.push("observer");
            export function inspect(){${capture}return import("@mincho-js/css").then(()=>ready);}
            export default {get ready(){return inspect();}};`
-        : `const trace=require("./trace.cjs"); trace.push("observer");
+          : `const trace=require("./trace.cjs"); trace.push("observer");
            function inspect(){${capture}require("@mincho-js/css");return ready;}
            module.exports={inspect,get ready(){return inspect();}};`;
       const filename = join(root, "entry." + extension);
@@ -284,9 +304,26 @@ describe("babelTransformSource", () => {
         ? cssLoad
         : load + (operation === "erased" ? erasedRead : generated ? "" : tail);
       const post = vi.fn((file: { ast: t.File }) => {
-        file.ast.program.body.unshift(template.statement.ast(observerLoad));
+        const observer = template.statement.ast(observerLoad);
+        if (laterChild) file.ast.program.body.push(observer);
+        else file.ast.program.body.unshift(observer);
         if (tail) file.ast.program.body.push(template.statement.ast(tail));
       });
+      const consumerRuntimeSource: BabelOptions["consumerRuntimeSource"] =
+        vi.fn((id, request) =>
+          id === join(root, observer) &&
+          request?.purpose === "commonjs-runtime-order"
+            ? {
+                source: observerSource,
+                sourceHash: createHash("sha256")
+                  .update(observerSource)
+                  .digest("hex"),
+                version: "actual-later-css-fixture",
+                watchFiles: [id],
+                eagerRuntimeModuleIds: laterDemand ? [cssFile] : []
+              }
+            : undefined
+        );
       await Promise.all([
         writeFile(filename, source),
         writeFile(join(root, "trace.cjs"), "module.exports=[];"),
@@ -346,6 +383,7 @@ describe("babelTransformSource", () => {
               ? { plugins: [() => ({ visitor: {}, post })] }
               : {}),
           ...(plain ? { extractCalls: { [observer]: ["helper"] } } : {}),
+          ...(laterChild ? { consumerRuntimeSource } : {}),
           staticCssEvalSourceProvider: {
             resolve(_owner, specifier) {
               const id =
@@ -409,24 +447,36 @@ describe("babelTransformSource", () => {
         "binding",
         "export",
         "later-read",
-        "post-observer"
+        "post-observer",
+        "post-later",
+        "later-original"
       ].includes(operation);
       expect(native).toEqual({
         cls: "class-red",
         ready: early ? false : observed || plain ? true : undefined,
         trace: early
           ? ["observer", "before:false", "css"]
-          : observed
-            ? ["observer", "css", "before:true"]
-            : plain
-              ? ["css"]
-              : ["observer", "css"]
+          : laterChild
+            ? ["css", "observer", ...(laterDemand ? ["before:true"] : [])]
+            : observed
+              ? ["observer", "css", "before:true"]
+              : plain
+                ? ["css"]
+                : ["observer", "css"]
       });
       expect(compiled).toEqual(
         early || observed
           ? native
           : { ...native, trace: plain ? [] : ["observer"] }
       );
+      if (laterChild && authoredPost)
+        expect(consumerRuntimeSource).toHaveBeenCalledWith(
+          join(root, observer),
+          expect.objectContaining({
+            purpose: "commonjs-runtime-order",
+            targetId: cssFile
+          })
+        );
       if (early)
         expect(result.code).not.toContain(
           normalized ? cssFile : "@mincho-js/css"

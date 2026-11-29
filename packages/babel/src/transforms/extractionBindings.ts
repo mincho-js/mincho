@@ -622,8 +622,15 @@ export function planExtractionBindings(
       continue;
     // Track the actual initialization boundary of each closed binding. An
     // output and its pure dependents start only after its materialized alias.
-    const initialized = new Map<Binding, t.VariableDeclarator | undefined>();
+    const initialized = new Map<
+      Binding,
+      {
+        after?: t.VariableDeclarator;
+        usesOutput: boolean;
+      }
+    >();
     const { selfInitializers } = getState(program);
+    let lastPublication: t.VariableDeclarator | undefined;
     const siblings = root.get("declarations");
     const positions = new Map(siblings.map(({ node }, index) => [node, index]));
     const earlierClosed = (
@@ -657,6 +664,7 @@ export function planExtractionBindings(
       const initializer = sibling.get("init");
       if (!initializer.node) continue;
       let predecessor: t.VariableDeclarator | undefined;
+      let usesOutput = false;
       const prove = (value: NodePath<t.Node>) =>
         proveEvaluationOrder(
           value,
@@ -664,8 +672,10 @@ export function planExtractionBindings(
             replay: () => "unknown",
             binding: (reference) => {
               const local = reference.scope.getBinding(reference.node.name);
-              if (local && initialized.has(local)) {
-                const after = initialized.get(local);
+              const previous = local && initialized.get(local);
+              if (previous) {
+                usesOutput ||= previous.usesOutput;
+                const { after } = previous;
                 if (
                   after &&
                   (!predecessor ||
@@ -702,12 +712,17 @@ export function planExtractionBindings(
                 property.node.name,
                 true
               );
-              return slot.kind === "property" &&
-                t.isObjectProperty(slot.property) &&
-                t.isExpression(slot.property.value) &&
-                isSupportedStaticCssPrimitiveLiteral(slot.property.value)
-                ? "proven"
-                : "unknown";
+              if (
+                slot.kind !== "property" ||
+                !t.isObjectProperty(slot.property) ||
+                !t.isExpression(slot.property.value) ||
+                !isSupportedStaticCssPrimitiveLiteral(slot.property.value)
+              )
+                return "unknown";
+              // This read snapshots mutable data. Earlier published siblings
+              // have already evaluated their arguments, including any writes.
+              predecessor = lastPublication;
+              return "proven";
             }
           },
           false
@@ -725,10 +740,11 @@ export function planExtractionBindings(
             (path) => !path.node || (path.isExpression() && prove(path)),
             initializer.node
           ) &&
-          !predecessor
+          !usesOutput
         ) {
-          // The same ordered emission unit just initialized these exact
-          // binding objects. A later sibling may read them without replay.
+          // This existing plain-data pattern may snapshot an earlier write.
+          if (predecessor)
+            initializerDependencies.set(sibling.node, predecessor);
           for (const identifier of Object.values(
             t.getBindingIdentifiers(id.node)
           )) {
@@ -737,24 +753,33 @@ export function planExtractionBindings(
               local?.path.node === sibling.node &&
               local.identifier === identifier
             )
-              initialized.set(local, undefined);
+              initialized.set(local, { after: predecessor, usesOutput: false });
           }
         } else runtimeBinding ??= binding;
         continue;
       }
       const local = id.scope.getBinding(id.node.name);
       const ownBinding = local?.path.node === sibling.node ? local : undefined;
+      const recordPublication = () => {
+        lastPublication = sibling.node;
+        if (ownBinding)
+          initialized.set(ownBinding, {
+            after: sibling.node,
+            usesOutput: true
+          });
+      };
       if (initializer.node === path.node) {
-        if (ownBinding) initialized.set(ownBinding, sibling.node);
+        recordPublication();
         continue;
       }
       if (initializer.isExpression() && prove(initializer)) {
-        const after = selfInitializers.has(sibling.node)
-          ? sibling.node
-          : predecessor;
-        if (ownBinding) initialized.set(ownBinding, after);
-        if (predecessor && after === predecessor)
-          initializerDependencies.set(sibling.node, predecessor);
+        if (selfInitializers.has(sibling.node)) recordPublication();
+        else {
+          if (ownBinding)
+            initialized.set(ownBinding, { after: predecessor, usesOutput });
+          if (predecessor)
+            initializerDependencies.set(sibling.node, predecessor);
+        }
         continue;
       }
       if (required) continue;
@@ -765,7 +790,7 @@ export function planExtractionBindings(
           (requiresExtractionPublication(program, initializer.node) ||
             canPublishCopiedBuiltIn(path, initializer))
         )
-          initialized.set(ownBinding, sibling.node);
+          recordPublication();
       } else runtimeBinding ??= binding;
     }
   }
@@ -983,16 +1008,8 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     });
   });
 
-  // The synthesized alias has no source position; relate it to the copied
-  // authored initializer by node identity rather than comparing offsets.
-  for (const [alias, statements] of afterAlias) {
-    const position = nodes.indexOf(alias);
-    if (position < 0) throw new Error("Missing extraction initializer alias");
-    nodes.splice(position + 1, 0, ...statements);
-  }
-
-  // Capture both destination forms once. A compound declaration and an
-  // extracted call both have an ordered source-position boundary.
+  // Schedule each publication alias and its proven dependents as a unit.
+  // Source positions order the remaining captures around those units.
   const destinationStarts = new Map<t.Node, number>();
   for (const node of nodes) {
     if (compoundDeclarations.has(node) && node.start != null)
@@ -1054,8 +1071,16 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
     movedTo.set(node, destination);
   }
 
-  return nodes.map((node) => {
-    const clone = t.cloneNode(node, true);
-    return rename(node, clone) as t.Statement;
-  });
+  for (const alias of afterAlias.keys())
+    if (!nodes.includes(alias))
+      throw new Error("Missing extraction initializer alias");
+  return nodes
+    .flatMap((node) => {
+      const group = t.isVariableDeclaration(node) && afterAlias.get(node);
+      return group ? [node, ...group] : [node];
+    })
+    .map((node) => {
+      const clone = t.cloneNode(node, true);
+      return rename(node, clone) as t.Statement;
+    });
 }

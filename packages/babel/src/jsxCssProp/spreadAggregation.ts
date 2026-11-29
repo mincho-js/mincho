@@ -276,38 +276,39 @@ export function createSpreadAggregatedCssPropLowering(
 
   const authoredSpread =
     normalizedElement.hasSpreadBeforeCss || normalizedElement.hasSpreadAfterCss;
-  const keys = authoredSpread
-    ? []
-    : lowering.attributes.filter((attribute) =>
-        isNamedJsxAttribute(attribute, keyAttributeName)
+  const attributes = [...lowering.attributes];
+  if (!authoredSpread) {
+    // Staging already evaluated each prop in source order. Leave the final
+    // quoted token to the automatic JSX host; expressions use staged reads.
+    for (const name of [keyAttributeName, refAttributeName]) {
+      const index = attributes.findLastIndex((attribute) =>
+        isNamedJsxAttribute(attribute, name)
       );
-  // Keys were already evaluated in source order by the staging bindings.
-  // Keep the winning inert quoted token in JSX so each automatic host still
-  // applies its own whitespace rules. Expressions keep their staged reads.
-  const winningKey = keys.length
-    ? (normalizedElement.attributesAfterCss.findLast((attribute) =>
-        isNamedJsxAttribute(attribute, keyAttributeName)
-      ) ??
-      normalizedElement.attributesBeforeCss.findLast((attribute) =>
-        isNamedJsxAttribute(attribute, keyAttributeName)
-      ))
-    : undefined;
-  if (
-    keys.length &&
-    t.isJSXAttribute(winningKey) &&
-    t.isStringLiteral(winningKey.value)
-  )
-    keys[keys.length - 1] = t.cloneNode(winningKey);
-  // The automatic transform must not see a synthetic spread before a key
-  // when none of the earlier spreads were authored.
-  const attributes = keys.length
-    ? [
+      if (index < 0) continue;
+      const winner =
+        normalizedElement.attributesAfterCss.findLast((attribute) =>
+          isNamedJsxAttribute(attribute, name)
+        ) ??
+        normalizedElement.attributesBeforeCss.findLast((attribute) =>
+          isNamedJsxAttribute(attribute, name)
+        );
+      if (t.isJSXAttribute(winner) && t.isStringLiteral(winner.value))
+        attributes[index] = t.cloneNode(winner);
+    }
+    // The automatic transform must not see a synthetic spread before a key.
+    const keys = attributes.filter((attribute) =>
+      isNamedJsxAttribute(attribute, keyAttributeName)
+    );
+    if (keys.length)
+      attributes.splice(
+        0,
+        attributes.length,
         ...keys,
-        ...lowering.attributes.filter(
+        ...attributes.filter(
           (attribute) => !isNamedJsxAttribute(attribute, keyAttributeName)
         )
-      ]
-    : lowering.attributes;
+      );
+  }
   return {
     attributes,
     declarations: type

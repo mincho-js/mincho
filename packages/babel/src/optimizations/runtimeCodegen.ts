@@ -197,6 +197,8 @@ export function selectedRuntimeDependencies(
 ) {
   const esmSources = new Set<string>();
   const loads = new Map<t.CallExpression, { source: string; order: number }>();
+  const liveLoads: { node: t.CallExpression; source: string; order: number }[] =
+    [];
   const liveRelativeLoads: t.CallExpression[] = [];
   const isIgnored = (path: NodePath) =>
     ignored?.size &&
@@ -216,8 +218,10 @@ export function selectedRuntimeDependencies(
         // The staged candidate's own initializer is an order anchor, even
         // when its binding is dead. Earlier observers, however, must still
         // exist in the final Program and outside any discarded declaration.
-        if (normalized && relativeRequest.test(source) && !isIgnored(path))
-          liveRelativeLoads.push(path.node);
+        if (normalized && !isIgnored(path)) {
+          liveLoads.push({ node: path.node, source, order });
+          if (relativeRequest.test(source)) liveRelativeLoads.push(path.node);
+        }
         loads.set(path.node, { source, order });
       }
     }
@@ -249,6 +253,12 @@ export function selectedRuntimeDependencies(
   return {
     esmSources,
     deferredReads,
+    eagerLoadsAfter(requests: readonly t.CallExpression[]) {
+      let earliest = Infinity;
+      for (const request of requests)
+        earliest = Math.min(earliest, loads.get(request)?.order ?? Infinity);
+      return liveLoads.filter((load) => load.order > earliest);
+    },
     observesAfter(
       requests: readonly t.CallExpression[],
       earlier: readonly t.CallExpression[] = liveRelativeLoads,
@@ -610,13 +620,7 @@ export function removeUnusedExtractedImports(
         ...(property ? { property } : {}),
         members: reference.members,
         requests,
-        source: reference.source,
-        later:
-          originalOrder === undefined
-            ? []
-            : liveOriginal.filter(
-                (entry) => !entry.deferred && entry.order > originalOrder
-              )
+        source: reference.source
       });
     };
     if (
@@ -851,14 +855,36 @@ export function matchingDynamicRuntimeRequests(
           declaration.node.end == null ||
           node.start == null ||
           declaration.node.end > node.start ||
-          binding.referencePaths.length !== 1 ||
-          binding.referencePaths[0]?.node !== node ||
           !t.isObjectExpression(declaration.node.init)
         )
           return false;
-        // A single read of a fresh, unaliased object leaves no path to change
-        // these attributes. Keep the authored evaluation and TDZ at import().
-        return hasEmptyOptions(declaration, declaration.node.init);
+        const initializer = declaration.node.init;
+        if (!hasEmptyOptions(declaration, initializer)) return false;
+        // Every reachable value is still empty when the fresh object is only
+        // read by this import or written directly to its existing own field
+        // with another empty record. Do not move either operation.
+        const hasOwnWith = initializer.properties.length === 1;
+        return (
+          binding.referencePaths.some((reference) => reference.node === node) &&
+          binding.referencePaths.every((reference) => {
+            if (reference.node === node) return true;
+            const member = reference.parentPath;
+            if (
+              !hasOwnWith ||
+              !member?.isMemberExpression({ computed: false }) ||
+              member.node.object !== reference.node ||
+              !t.isIdentifier(member.node.property, { name: "with" })
+            )
+              return false;
+            const write = member.parentPath;
+            return (
+              write.isAssignmentExpression({ operator: "=" }) &&
+              write.node.left === member.node &&
+              t.isObjectExpression(write.node.right) &&
+              write.node.right.properties.length === 0
+            );
+          })
+        );
       }
       if (!t.isObjectExpression(node)) return false;
       if (node.properties.length === 0) return true;

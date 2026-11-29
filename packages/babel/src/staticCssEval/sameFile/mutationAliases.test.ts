@@ -526,6 +526,116 @@ function cssTransform(
 }
 
 describe("css prop alias mutation diagnostics", () => {
+  describe("selected receiver effects", () => {
+    const factory =
+      'const mk = r => ({get choice() { r.color = "green"; return 3; }});';
+    const receive = "function receive({choice: x}) {} receive(arg);";
+    const hook = (
+      target: string
+    ) => `{payload: ${target}, [Symbol.toPrimitive]() {
+      this.payload.color = "green"; return 7;
+    }}`;
+    it.each([
+      [
+        "inherited getter",
+        factory + "const arg = {__proto__: mk(style)};" + receive,
+        1,
+        "green"
+      ],
+      [
+        "own data",
+        factory + "const arg = {__proto__: mk(style), choice: 2};" + receive,
+        0,
+        "red"
+      ],
+      [
+        "overwritten own getter",
+        'const mk = r => ({get choice() { r.color = "green"; return 3; }, choice: 2}); const arg = mk(style);' +
+          receive,
+        0,
+        "red"
+      ],
+      [
+        "deleted own data",
+        factory +
+          "const arg = {__proto__: mk(style), choice: 2}; delete arg.choice;" +
+          receive,
+        1,
+        "green"
+      ],
+      ["own getter", factory + "const arg = mk(style);" + receive, 1, "green"],
+      [
+        "original getter receiver",
+        'const proto = {get choice() { this.payload.color = "green"; return 3; }}; const arg = {__proto__: proto, payload: style};' +
+          receive,
+        1,
+        "green"
+      ],
+      [
+        "own rest copy",
+        factory +
+          "const arg = {__proto__: mk(style)}; function rest({...x}) {} rest(arg);",
+        0,
+        "red"
+      ],
+      [
+        "own spread copy",
+        factory + "const arg = {__proto__: mk(style)}; const copy = {...arg};",
+        0,
+        "red"
+      ],
+      [
+        "bound conversion",
+        `const obj = ${hook("style")}; const val = obj == 7;`,
+        1,
+        "green"
+      ],
+      ["inline conversion", `const val = (${hook("style")}) == 7;`, 1, "green"],
+      ["unrelated conversion", `const val = (${hook("{}")}) == 7;`, 1, "red"],
+      ["unused conversion", `const obj = ${hook("style")};`, 0, "red"],
+      [
+        "dormant conversion",
+        `const later = () => (${hook("style")}) == 7;`,
+        0,
+        "red"
+      ]
+    ] as const)("%s", (_label, operation, calls, color) => {
+      const source = 'const style = {color:"red"};' + operation;
+      const traced = source.replace(
+        'color = "green";',
+        'color = "green"; calls++;'
+      );
+      expect(
+        runInNewContext(`let calls = 0; ${traced} [calls, style.color];`)
+      ).toEqual([calls, color]);
+      const { run, options } = cssTransform(source, "same-file");
+      if (color === "green") {
+        expect(run).toThrow(/same-file binding "style" is mutated/);
+        expect(options.result[1]).toBe("");
+      } else {
+        expect(run()?.code).toMatch(/=> <div className=\{[\w$]+\} \/>/);
+        expect(options.result[1]).toMatch(/color:\s*"red"/);
+      }
+    });
+    it("keeps an inherited getter uncertain behind an unresolved own key", () => {
+      const source =
+        'const style = {color:"red"};' +
+        factory +
+        "const arg = {__proto__: mk(style), [key]: 2};" +
+        receive;
+      for (const [key, color] of [
+        ["choice", "red"],
+        ["other", "green"]
+      ])
+        expect(runInNewContext(source + "style.color", { key })).toBe(color);
+      const { run, options } = cssTransform(source, "same-file");
+      expect(run).toThrow(
+        /same-file binding "style" has an unproven object origin/
+      );
+      expect(options.result[1]).toBe("");
+    });
+  });
+
   describe("ordinary selected value delivery", () => {
     const install = "key.valueOf = make(style);";
     const key = (result: string, writes = install) => `

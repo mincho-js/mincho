@@ -94,7 +94,6 @@ export interface MinchoBabelFileMetadata {
     members: readonly (string | null)[];
     requests: t.CallExpression[];
     source: string;
-    later: { node: t.CallExpression; source: string }[];
   }[];
   minchoOptionalEsmImports?: {
     sites: t.ImportDeclaration[];
