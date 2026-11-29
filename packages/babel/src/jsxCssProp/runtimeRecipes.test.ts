@@ -5761,20 +5761,27 @@ describe("configured JSX callable values", () => {
     }
   );
 
-  it.each(["rule", "empty", "middle", "last"] as const)(
-    "keeps the scalar OR chain lazy and class-valued: %s",
-    (kind) => {
+  it.each(
+    (["rule", "empty", "middle", "last"] as const).flatMap((kind) =>
+      [false, true].map((asserted) => [kind, asserted] as const)
+    )
+  )(
+    "keeps the scalar OR chain lazy and class-valued: %s, asserted=%s",
+    (kind, asserted) => {
       const definition = defineRules({ properties: { padding: [12] } });
       const rule = kind === "empty" ? {} : { padding: 12 };
       const getStyles = vi.fn(() =>
         kind === "rule" || kind === "empty" ? rule : false
       );
       const configuredCss = vi.fn(definition.css);
+      const partial = asserted
+        ? "((getStyles() || middle()) as string)"
+        : "(getStyles() || middle())";
       const { code, result } = babelTransform(
         `import {cx} from "custom-preset";
          import {getStyles} from "./theme.css.js";
          export const Box = (middle, last) =>
-           <div css={cx("base", (getStyles() || middle()) || last())} />;`,
+           <div css={cx("base", ${partial} || last())} />;`,
         { jsxCssProp, optimize: { pureFunctions: false } }
       );
       const modules = {
@@ -7359,6 +7366,35 @@ describe("destructuring owner families", () => {
 });
 
 describe("unreachable JSX CSS arms", () => {
+  it.each([false, true])(
+    "only prepares a selectable rule in configured cx (selected=%s)",
+    (selected) => {
+      const source = `
+        import {cx} from "custom-preset";
+        const rule = {padding: 12}; rule.padding = 24;
+        export const Box = base => <div css={cx(base, ${selected} ? rule : "ok")} />;
+      `;
+      const transform = () => babelTransform(source, { jsxCssProp });
+      if (selected) {
+        expect(transform).toThrow(/CSS factory values must not be mutated/);
+        return;
+      }
+      const { code, result } = transform();
+      const modules = {
+        "custom-preset": { css, cx },
+        "@mincho-js/css/classname": { cx },
+        "@mincho-js/css": { mincho$ }
+      };
+      const sidecar = executeModule(result[1], modules);
+      const { Box } = executeModule(code, {
+        ...modules,
+        [result[0]]: sidecar
+      }) as { Box(base: string): { props: { className: string } } };
+      expect(Box("base").props.className).toBe("base ok");
+      expect(result[1]).not.toContain("padding");
+    }
+  );
+
   it.each([false, true])(
     "does not lower CSS operands in a dead JSX element (%s)",
     (reachable) => {

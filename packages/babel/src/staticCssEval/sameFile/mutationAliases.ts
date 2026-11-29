@@ -165,12 +165,22 @@ type ReturnedEffectInspector = {
   parameter?: ParameterReadInspector;
 };
 type UnresolvedEffect = (values: ObjectReference[]) => void;
+type SelectedDescriptor = {
+  owner: ObjectReference;
+  receiver: ObjectReference;
+  /** An open own definition can leave the descriptor uncertain. */
+  property?: NodePath<t.Node>;
+  uncertain: boolean;
+};
 type NamedGetEffects = {
   /** An unresolved own descriptor leaves a prototype getter only possible. */
   inspect?: ReturnedEffectInspector;
   unresolved: UnresolvedEffect;
-  selectedOwn?: (property: NodePath<t.Node>) => void;
+  selected?: (descriptor: SelectedDescriptor) => void;
 };
+type NamedMemberEffects =
+  | NamedGetEffects
+  | { operation: "set"; selected: (descriptor: SelectedDescriptor) => void };
 
 function child(path: NodePath<t.Node>, key: string): NodePath<t.Node> {
   return path.get(key) as NodePath<t.Node>;
@@ -1541,7 +1551,11 @@ class ObjectReferences {
           parameter: inspectUnframedArgument
         });
     };
-    for (const origin of origins) {
+    const inspectOwn = (
+      origin: ObjectReference,
+      descriptor?: SelectedDescriptor
+    ) => {
+      const receiver = descriptor?.receiver ?? origin;
       if (origin.path.isArrayExpression()) {
         if (
           operation === "method" &&
@@ -1557,9 +1571,9 @@ class ObjectReferences {
               unresolved
             );
         }
-        continue;
+        return;
       }
-      if (!origin.path.isObjectExpression()) continue;
+      if (!origin.path.isObjectExpression()) return;
       if (!origin.parameterFrame && operation === "method" && name !== null) {
         // The selected callable can carry a different lexical frame from
         // its holder, whether copied via spread or stored as a data value.
@@ -1583,15 +1597,22 @@ class ObjectReferences {
       }
       if (
         !origin.parameterFrame &&
+        receiver === origin &&
         !(operation === "set" && name !== null && inspectUnframedArgument)
       )
-        continue;
+        return;
       // A later operation can replace a key without proving it absent at
       // this site. Inspect an own candidate only if the current selection
       // could reach it; an unknown key admits each non-shadowed candidate.
       const shadowed = new Set<string>();
       const pairedGetter = new Set<string>();
-      for (const property of origin.path.get("properties").reverse()) {
+      // The read descriptor can identify just the getter of an accessor
+      // pair. Select its setter on the same owner, without reading the slot.
+      const properties: NodePath<t.Node>[] =
+        descriptor?.property?.isObjectMethod({ kind: "set" })
+          ? [descriptor.property]
+          : origin.path.get("properties").reverse();
+      for (const property of properties) {
         this.visit();
         if (
           operation === "set" &&
@@ -1632,12 +1653,18 @@ class ObjectReferences {
           key !== null && pairedGetter.has(key) && kind !== "get";
         if (!hiddenData && method && kind === operation) {
           if (!liveCall()) return;
-          if (origin.parameterFrame)
+          if (descriptor?.uncertain && unresolved)
+            unresolved([
+              { ...origin, path: method },
+              receiver,
+              ...(argumentsInCaller() ?? []).flatMap((arg) => arg.origins)
+            ]);
+          else if (origin.parameterFrame || receiver !== origin)
             this.inspectReturnedEffect(
               origin,
               method,
               inspect,
-              true,
+              receiver,
               argumentsInCaller(),
               unresolved
             );
@@ -1715,6 +1742,22 @@ class ObjectReferences {
         if (key !== null) shadowed.add(key);
         if (key !== null && name !== null) break;
       }
+    };
+    for (const origin of origins) {
+      if (
+        operation === "set" &&
+        name !== null &&
+        origin.path.isObjectExpression()
+      ) {
+        const descriptors: SelectedDescriptor[] = [];
+        this.select([origin], name, undefined, false, {
+          operation,
+          selected: (descriptor) => descriptors.push(descriptor)
+        });
+        // Restore the caller's frame before resolving the assignment value.
+        for (const descriptor of descriptors)
+          inspectOwn(descriptor.owner, descriptor);
+      } else inspectOwn(origin);
     }
   }
 
@@ -2319,7 +2362,7 @@ class ObjectReferences {
     name: string | null,
     seen = new Set<t.Node>(),
     ownOnly = false,
-    get?: NamedGetEffects
+    effects?: NamedMemberEffects
   ): ObjectReference[] {
     return this.selectProperties(
       objects,
@@ -2327,7 +2370,7 @@ class ObjectReferences {
       seen,
       ownOnly,
       name,
-      get
+      effects
     );
   }
 
@@ -2337,14 +2380,18 @@ class ObjectReferences {
     seen: Set<t.Node>,
     ownOnly = false,
     name?: string | null,
-    get?: NamedGetEffects,
-    receiver?: ObjectReference
+    effects?: NamedMemberEffects,
+    receiver?: ObjectReference,
+    uncertain = false
   ): ObjectReference[] {
+    const get = effects && "unresolved" in effects ? effects : undefined;
+    const set = effects && "operation" in effects;
     return objects.flatMap((reference) =>
       this.inReferenceFrame(reference, () => {
         this.visit();
 
         const object = reference.path;
+        if (set && !object.isObjectExpression()) return [];
         if (reference.uncertainty) {
           get?.unresolved([reference]);
           return [reference];
@@ -2469,20 +2516,37 @@ class ObjectReferences {
 
         if (object.isObjectExpression()) {
           let unknownDescriptor = false;
+          let deleted = false;
+          const resolvePrototype = (value: NodePath<t.Node>) => {
+            const origins = this.resolve(value, next);
+            const { call, owner } = reference;
+            // A nested literal belongs to this factory call. A prototype
+            // returned by a different invocation already carries its frame.
+            return effects && call && owner
+              ? origins.map((origin) =>
+                  origin.parameterFrame
+                    ? origin
+                    : this.atCall(origin, call, owner)
+                )
+              : origins;
+          };
           if (name !== undefined && name !== null) {
-            if (get) this.visit(object.node.properties.length);
+            if (effects) this.visit(object.node.properties.length);
             const selected = selectObjectLiteralMember(
               object.node,
               name,
               ownOnly
             );
             unknownDescriptor = selected.kind === "unknown";
+            if (unknownDescriptor)
+              effects?.selected?.({
+                owner: reference,
+                receiver: readReceiver,
+                uncertain: true
+              });
             if (selected.kind === "missing") return [];
             if (selected.kind === "prototype") {
-              const prototype = this.resolve(
-                child(object, selected.path),
-                next
-              );
+              const prototype = resolvePrototype(child(object, selected.path));
               // The inherited __proto__ accessor can expose this allocation;
               // this is a possible alias, not proof of an own data property.
               return inherit([
@@ -2493,13 +2557,29 @@ class ObjectReferences {
                   next,
                   false,
                   name,
-                  get,
-                  readReceiver
+                  effects,
+                  readReceiver,
+                  uncertain || prototype.length > 1
                 )
               ]);
             }
             if (selected.kind === "property") {
               const property = child(object, selected.path);
+              deleted = this.mayDelete(reference, name);
+              // A copied accessor is an own data property at the destination.
+              if (
+                !set ||
+                (property.parentPath === object &&
+                  property.isObjectMethod() &&
+                  property.node.kind !== "method")
+              )
+                effects?.selected?.({
+                  owner: reference,
+                  receiver: readReceiver,
+                  property,
+                  uncertain: uncertain || (!set && deleted)
+                });
+              if (set && !deleted) return [];
               // Get uses the original receiver even when the selected
               // descriptor and its lexical frame belong to the prototype.
               if (get && property.isObjectMethod({ kind: "get" })) {
@@ -2518,8 +2598,7 @@ class ObjectReferences {
                     readReceiver
                   ]);
               }
-              if (!this.mayDelete(reference, name)) {
-                if (readReceiver === reference) get?.selectedOwn?.(property);
+              if (!deleted) {
                 if (property.isObjectMethod({ kind: "get" }))
                   return inherit(
                     this.getterReturns(
@@ -2548,6 +2627,7 @@ class ObjectReferences {
             object.get("properties").flatMap((property) => {
               this.visit();
 
+              if (set && !isObjectPrototypeSetter(property.node)) return [];
               if (property.isSpreadElement())
                 return this.selectProperties(
                   this.resolve(property.get("argument"), next),
@@ -2562,7 +2642,7 @@ class ObjectReferences {
                 isObjectPrototypeSetter(property.node)
               ) {
                 if (ownOnly) return [];
-                const prototype = this.resolve(property.get("value"), next);
+                const prototype = resolvePrototype(property.get("value"));
                 return [
                   ...(name === null || name === "__proto__" ? prototype : []),
                   ...this.selectProperties(
@@ -2572,9 +2652,10 @@ class ObjectReferences {
                     false,
                     name,
                     unknownDescriptor && get
-                      ? { unresolved: get.unresolved }
-                      : get,
-                    readReceiver
+                      ? { unresolved: get.unresolved, selected: get.selected }
+                      : effects,
+                    readReceiver,
+                    uncertain || unknownDescriptor || deleted
                   )
                 ];
               }
@@ -3268,7 +3349,7 @@ function analyzeAliasedMutationUnchecked(
             name,
             "set",
             returnedEffects,
-            projectedAssignment || yielded
+            directAssignment || projectedAssignment || yielded
               ? (values) => observeUnresolved(path, values, sourceRuleTargets)
               : undefined,
             directAssignment ?? projectedAssignment ?? yielded?.loop,
@@ -4054,9 +4135,24 @@ function analyzeAliasedMutationUnchecked(
     receiver: ObjectReference,
     name: string,
     hint: "string" | "default" | "number",
-    unresolved: UnresolvedEffect
+    unresolved: UnresolvedEffect,
+    descriptor?: SelectedDescriptor
   ) => {
-    for (const stored of storedMemberValues(site, [receiver], name, {})) {
+    const owner = descriptor?.owner ?? receiver;
+    for (const values of storedMemberValues(site, [owner], name, {})) {
+      // A replacement literal object or array cannot be the invoked method.
+      const stored = descriptor
+        ? values.filter(
+            (value) =>
+              value.uncertainty ||
+              (!value.path.isObjectExpression() &&
+                !value.path.isArrayExpression())
+          )
+        : values;
+      if (descriptor?.uncertain) {
+        if (stored.length) unresolved([receiver, ...stored]);
+        continue;
+      }
       references.inspectDeliveredCall(
         receiver,
         stored,
@@ -4098,13 +4194,22 @@ function analyzeAliasedMutationUnchecked(
     for (const name of names) {
       const written = writes?.get(name)?.get("right");
       let slot: NodePath<t.Node> | undefined = written;
+      const inherited: SelectedDescriptor[] = [];
       const selected = written
         ? references.resolve(written)
         : references.select([receiver], name, undefined, false, {
             inspect: returnedEffects,
             unresolved,
-            selectedOwn: (property) => {
-              slot = property;
+            selected: (descriptor) => {
+              const { owner, property, uncertain } = descriptor;
+              if (owner === receiver) {
+                if (!uncertain) slot = property;
+              } else if (
+                property?.isObjectProperty() ||
+                property?.isObjectMethod({ kind: "method" }) ||
+                (property && property.parentPath !== owner.path)
+              )
+                inherited.push(descriptor);
             }
           });
       references.inspectDeliveredCall(
@@ -4116,6 +4221,18 @@ function analyzeAliasedMutationUnchecked(
       );
       if (!writes)
         observeStoredConversion(site, receiver, name, hint, unresolved);
+      // The receiver's own-write proof says nothing about the inherited
+      // data slot. Look up stores at conversion, using the saved receiver
+      // as this when invoking the delivered callable.
+      for (const descriptor of inherited)
+        observeStoredConversion(
+          site,
+          descriptor.receiver,
+          name,
+          hint,
+          unresolved,
+          descriptor
+        );
 
       if (name === names[0] && writes) {
         const completion = references.conversionHookCompletion(slot);

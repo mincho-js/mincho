@@ -696,6 +696,139 @@ describe("css prop alias mutation diagnostics", () => {
         expect(options.result[1]).toMatch(/color:\s*"red"/);
       }
     });
+    const setter = (rule: string, shadow = "") => `
+      const make = r => ({__proto__: {set tint(v) {
+        trace.push(this.label); r.color = v;
+      }}, label: "holder"${shadow}});
+      const holder = make(${rule}); holder.tint = "green";`;
+    const conversionObjects = (shadow = "") => `
+      const proto = {valueOf() { return 1; }};
+      const key = {__proto__: proto, label: "key"${shadow}};
+      const get = r => function () {
+        trace.push(this.label); r.color = "green"; return 2;
+      };`;
+    const replacement = (rule: string, operator = "*", shadow = "") =>
+      conversionObjects(shadow) +
+      `const n = key ${operator} (proto.valueOf = get(${rule}), 3);`;
+    it.each([
+      ["inherited setter", setter("style"), ["holder"], "green", "div"],
+      [
+        "own data shadows the setter",
+        setter("style", ", tint: 0"),
+        [],
+        "red",
+        "div"
+      ],
+      [
+        "own accessor shadows the inherited setter",
+        setter(
+          "style",
+          ', set tint(v) { trace.push(v); }, get tint() { r.color = "blue"; return 0; }'
+        ),
+        ["green"],
+        "red",
+        "div"
+      ],
+      [
+        "unrelated setter capture",
+        setter("{}") + "const untouched = make(style);",
+        ["holder"],
+        "red",
+        "Label"
+      ],
+      [
+        "inherited setter writes through the original receiver",
+        `const proto = {rule: {}, set tint(v) {trace.push(v); this.rule.color = v;}};
+         const holder = {__proto__: proto, rule: style}; holder.tint = "green";`,
+        ["green"],
+        "green",
+        "div"
+      ],
+      [
+        "RHS replaces the inherited hook before conversion",
+        replacement("style"),
+        ["key"],
+        "green",
+        "div"
+      ],
+      [
+        "conversion keeps the saved member receiver",
+        `const proto = {valueOf() { return 1; }};
+         const holder = {value: {__proto__: proto, rule: style}};
+         const get = color => function () {
+           trace.push("convert"); this.rule.color = color; return 2;
+         };
+         const n = holder.value * (holder.value = {}, proto.valueOf = get("green"), 3);`,
+        ["convert"],
+        "green",
+        "div"
+      ],
+      ["unrelated hook capture", replacement("{}"), ["key"], "red", "div"],
+      [
+        "store after conversion",
+        conversionObjects() + "const n = key * 3; proto.valueOf = get(style);",
+        [],
+        "red",
+        "div"
+      ],
+      [
+        "stored hook without conversion",
+        replacement("style", "==="),
+        [],
+        "red",
+        "div"
+      ],
+      [
+        "own method shadows the replaced hook",
+        replacement("style", "*", ", valueOf() { return 4; }"),
+        [],
+        "red",
+        "div"
+      ]
+    ] as const)("%s", (_label, operation, trace, color, tag) => {
+      const source = `const style = {color: "red"}, trace = []; ${operation}`;
+      expect(runInNewContext(source + ";[trace, style.color]")).toEqual([
+        trace,
+        color
+      ]);
+      const styled =
+        tag === "Label"
+          ? 'import {styled} from "@mincho-js/react"; const Label = styled.span({base: {display: "block"}});'
+          : "";
+      const { run, options } = cssTransform(
+        styled + source,
+        "same-file",
+        false,
+        tag
+      );
+      if (color === "green") {
+        expect(run).toThrow(/same-file binding "style" is mutated/);
+        expect(options.result[1]).toBe("");
+      } else {
+        expect(run()?.code).toMatch(
+          new RegExp(`=> <${tag} className=\\{[\\w$]+\\} />`)
+        );
+        expect(options.result[1]).toMatch(/color:\s*"red"/);
+      }
+    });
+    it("keeps a possibly shadowed inherited setter uncertain", () => {
+      const source = `const style = {color: "red"}, trace = [];
+        const make = r => ({set tint(v) {trace.push(v); r.color = v;}});
+        const holder = {__proto__: make(style), [key]: 0};
+        holder.tint = "green";`;
+      for (const [key, trace, color] of [
+        ["tint", [], "red"],
+        ["other", ["green"], "green"]
+      ] as const)
+        expect(
+          runInNewContext(source + "[trace, style.color]", { key })
+        ).toEqual([trace, color]);
+      const { run, options } = cssTransform(source, "same-file");
+      expect(run).toThrow(
+        /same-file binding "style" has an unproven object origin/
+      );
+      expect(options.result[1]).toBe("");
+    });
     it("keeps an inherited getter uncertain behind an unresolved own key", () => {
       const source =
         'const style = {color:"red"};' +

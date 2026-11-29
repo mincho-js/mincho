@@ -52,37 +52,55 @@ describe("babelTransformSource", () => {
     [true, "tag", false],
     [true, "tag", true],
     [true, "iteration", false],
-    [true, "iteration", true]
+    [true, "iteration", true],
+    ...([false, true] as const).flatMap((staged) =>
+      (["computed", "local call", "constructor"] as const).flatMap(
+        (operation) =>
+          [false, true].map((used) => [staged, operation, used] as const)
+      )
+    )
   ] as const)(
     "preserves initialization before consumed CommonJS (staged=%s, operation=%s, used=%s)",
     async (staged, operation, used) => {
       const root = await mkdtemp(join(tmpdir(), "mincho-native-cjs-coercion-"));
       afterTest(() => rm(root, { recursive: true, force: true }));
       const filename = join(root, "entry.cjs");
-      const consumption =
-        operation === "coercion"
-          ? 'exports.observed = "" + operand;'
-          : operation === "tag"
-            ? "exports.observed = operand`check`;"
-            : "let item; for (const value of operand) item = value; exports.observed = item;";
+      const consumption = {
+        coercion: 'exports.observed = "" + operand;',
+        tag: "exports.observed = operand`check`;",
+        iteration:
+          "let item; for (const value of operand) item = value; exports.observed = item;",
+        computed: 'const member = "ready"; exports.observed = operand[member];',
+        "local call": "exports.observed = observe();",
+        constructor: "exports.observed = new operand().ready;"
+      }[operation];
+      const traceEvent = operation === "coercion" ? "coerce" : operation;
+      const nativeEsm =
+        staged &&
+        (operation === "computed" ||
+          operation === "local call" ||
+          operation === "constructor");
       const source = `
         const operand = require("./operand.cjs");
         const {css} = require("@mincho-js/css");
         exports.className = css({color: "red"});
+        ${operation === "local call" ? "function observe() { return operand.ready; }" : ""}
         ${used ? consumption : 'exports.observed = "untouched";'}
       `;
       const read = `
-        globalThis.trace.push(${JSON.stringify(operation === "coercion" ? "coerce" : operation)});
+        globalThis.trace.push(${JSON.stringify(traceEvent)});
         const initialized = globalThis.trace.includes("css-package");
         require("@mincho-js/css");
         return initialized;
       `;
-      const operand =
-        operation === "coercion"
-          ? `{ [Symbol.toPrimitive]() { ${read} } }`
-          : operation === "tag"
-            ? `function () { ${read} }`
-            : `{ *[Symbol.iterator]() { yield (() => { ${read} })(); } }`;
+      const operand = {
+        coercion: `{ [Symbol.toPrimitive]() { ${read} } }`,
+        tag: `function () { ${read} }`,
+        iteration: `{ *[Symbol.iterator]() { yield (() => { ${read} })(); } }`,
+        computed: `{ get ready() { ${read} } }`,
+        "local call": `{ get ready() { ${read} } }`,
+        constructor: `class Observer { constructor() { this.ready = (() => { ${read} })(); } }`
+      }[operation];
       await Promise.all([
         writeFile(
           join(root, "package.json"),
@@ -140,19 +158,26 @@ describe("babelTransformSource", () => {
         `exports.${sidecarExports[0]![1]} = "class-red";`
       );
       const emitted = result.code.replace(result.result[0], "./sidecar.cjs");
-      await writeFile(
-        filename,
-        staged
-          ? transformJsx(emitted, { format: "cjs", target: "esnext" }).code
-          : emitted
-      );
-      const run = (file: string) =>
+      if (nativeEsm) {
+        expect(result.commonJsTransformed).toBe(true);
+        await writeFile(join(root, "entry.mjs"), emitted);
+      } else {
+        await writeFile(
+          filename,
+          staged
+            ? transformJsx(emitted, { format: "cjs", target: "esnext" }).code
+            : emitted
+        );
+      }
+      const run = (file: string, esm = false) =>
         JSON.parse(
           execFileSync(
             process.execPath,
             [
               "-e",
-              `globalThis.trace = [];const result = require(${JSON.stringify(file)});console.log(JSON.stringify({trace, className:result.className, observed:result.observed}));`
+              `globalThis.trace = [];
+               const show = result => console.log(JSON.stringify({trace, className:result.className, observed:result.observed}));
+               ${esm ? `import(${JSON.stringify(file)}).then(module => show(module.default));` : `show(require(${JSON.stringify(file)}));`}`
             ],
             {
               cwd: root,
@@ -161,16 +186,12 @@ describe("babelTransformSource", () => {
             }
           )
         ) as { trace: string[]; className: string; observed: string | boolean };
-      const actual = run("./entry.cjs");
+      const actual = nativeEsm ? run("./entry.mjs", true) : run("./entry.cjs");
       const original = run("./native.cjs");
       expect(actual).toEqual(
         used
           ? {
-              trace: [
-                "load",
-                "css-package",
-                operation === "coercion" ? "coerce" : operation
-              ],
+              trace: ["load", "css-package", traceEvent],
               className: "class-red",
               observed: operation === "coercion" ? "true" : true
             }
