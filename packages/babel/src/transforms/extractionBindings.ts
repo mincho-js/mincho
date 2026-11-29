@@ -154,10 +154,18 @@ function precedingOwnDataWrites(
       return [];
     fields.add(property.key.name);
   }
-  const name = readsMember
-    ? staticPropertyName(member.node.property, member.node.computed)
-    : null;
-  const readsOwnField = name !== null && fields.has(name);
+  const ownField = (member: NodePath<t.Node | null | undefined>) => {
+    if (!member.isMemberExpression()) return null;
+    const receiver = member.get("object");
+    const name = staticPropertyName(member.node.property, member.node.computed);
+    return receiver.isIdentifier() &&
+      receiver.scope.getBinding(receiver.node.name) === binding &&
+      name !== null &&
+      fields.has(name)
+      ? name
+      : null;
+  };
+  const name = readsMember ? ownField(member) : null;
 
   const writes: Binding[] = [];
   const siblings = root.get("declarations");
@@ -167,23 +175,14 @@ function precedingOwnDataWrites(
     const sibling = siblings[i]!;
     const write = sibling.get("init");
     if (!write.isAssignmentExpression({ operator: "=" })) continue;
-    const left = write.get("left");
-    if (!left.isMemberExpression({ computed: false })) continue;
-    const source = left.get("object");
-    const field = left.node.property;
-    if (
-      !source.isIdentifier() ||
-      source.scope.getBinding(source.node.name) !== binding ||
-      !t.isIdentifier(field) ||
-      !fields.has(field.name)
-    )
-      continue;
+    const field = ownField(write.get("left"));
+    if (field === null) continue;
 
-    const relevant = !readsOwnField || field.name === name;
+    const relevant = name === null || field === name;
     if (!initializationDominatesRead(sibling, read)) {
       // A primitive read in an earlier initializer is already complete.
       // A handoff of the object itself could still observe the later store.
-      if (readsOwnField && initializationDominatesRead(binding.path, read))
+      if (name !== null && initializationDominatesRead(binding.path, read))
         break;
       if (!relevant) continue;
       return null;
@@ -191,18 +190,20 @@ function precedingOwnDataWrites(
 
     const id = sibling.get("id");
     const owner = id.isIdentifier() && id.scope.getBinding(id.node.name);
-    // A closed initializer between writes cannot change the descriptor.
+    // A closed initializer or a read of an initialized own primitive slot
+    // between writes cannot change the descriptor.
     // Check the gap only when a later store might contribute to this read.
     const proven =
       owner &&
       owner.path === sibling &&
       isPrimitiveLiteral(write.node.right) &&
-      siblings
-        .slice(previous + 1, i)
-        .every(
-          (gap) =>
-            gap.get("id").isIdentifier() && isClosedInitializer(gap.get("init"))
+      siblings.slice(previous + 1, i).every((gap) => {
+        const init = gap.get("init");
+        return (
+          gap.get("id").isIdentifier() &&
+          (ownField(init) !== null || isClosedInitializer(init))
         );
+      });
     if (proven) previous = i;
     if (relevant) {
       if (!proven) return null;
@@ -913,11 +914,10 @@ export function recordExtractionInitializer(
     !t.isIdentifier(declarator.node.id) ||
     declarator.node.init !== path.node ||
     !declarator.parentPath.isVariableDeclaration() ||
-    declarator.parentPath.node.declarations.length < 2 ||
-    capturesSelectedDeclarators(program, declarator.parentPath) ||
-    !program.minchoData.nodes.includes(declarator.parentPath.node)
+    declarator.parentPath.node.declarations.length < 2
   )
     return;
+  // A later extraction can select this individual declarator for copying.
   getState(program).selfInitializers.set(declarator.node, alias);
 }
 

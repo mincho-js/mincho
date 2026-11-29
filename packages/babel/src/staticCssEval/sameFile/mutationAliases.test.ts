@@ -530,6 +530,12 @@ describe("css prop alias mutation diagnostics", () => {
     const factory =
       'const mk = r => ({get choice() { r.color = "green"; return 3; }});';
     const receive = "function receive({choice: x}) {} receive(arg);";
+    const computedRead =
+      'const key = (() => "choice")(); function use({[key]: x}) {} use(arg);';
+    const protoKey =
+      'const proto = {toString() { this.rule.color = "green"; return "tint"; }};';
+    const numberBox = (rule: string) =>
+      `const box = {rule: ${rule}, valueOf() { this.rule.color = "green"; return 2; }};`;
     const hook = (
       target: string
     ) => `{payload: ${target}, [Symbol.toPrimitive]() {
@@ -547,6 +553,79 @@ describe("css prop alias mutation diagnostics", () => {
         factory + "const arg = {__proto__: mk(style), choice: 2};" + receive,
         0,
         "red"
+      ],
+      [
+        "computed read of an inherited getter",
+        factory + "const arg = {__proto__: mk(style)};" + computedRead,
+        1,
+        "green"
+      ],
+      [
+        "computed read shadowed by own data",
+        factory +
+          "const arg = {__proto__: mk(style), choice: 1};" +
+          computedRead,
+        0,
+        "red"
+      ],
+      [
+        "computed read on an unrelated argument",
+        factory + "const arg = {__proto__: mk({})};" + computedRead,
+        1,
+        "red"
+      ],
+      [
+        "inherited key method receives the original key",
+        protoKey +
+          "const key = {__proto__: proto, rule: style}; const x = {[key]: 1};",
+        1,
+        "green"
+      ],
+      [
+        "own key method shadows the inherited hook",
+        protoKey +
+          'const key = {__proto__: proto, rule: style, toString() { return "tint"; }}; const x = {[key]: 1};',
+        0,
+        "red"
+      ],
+      [
+        "inherited key method on an unrelated receiver",
+        protoKey +
+          "const key = {__proto__: proto, rule: {}}; const x = {[key]: 1};",
+        1,
+        "red"
+      ],
+      [
+        "binary operand receiver",
+        numberBox("style") + "const x = box * 2;",
+        1,
+        "green"
+      ],
+      ["unused binary operand", numberBox("style"), 0, "red"],
+      [
+        "unrelated binary operand",
+        numberBox("{}") + "const x = box * 2;",
+        1,
+        "red"
+      ],
+      [
+        "binary conversion stops at the first primitive",
+        'const box = {rule: style, valueOf() {return 2;}, toString() {this.rule.color = "green"; return "2";}}; const x = box * 2;',
+        0,
+        "red"
+      ],
+      [
+        "a selected symbol conversion leaves the ordinary method dormant",
+        'const box = {rule: style, [Symbol.toPrimitive]() {return 2;}, valueOf() {this.rule.color = "green"; return 2;}}; const x = box * 2;',
+        0,
+        "red"
+      ],
+      [
+        "the right operand replaces the member after the left value is saved",
+        numberBox("style") +
+          "const holder = {value: box}; const x = holder.value * (holder.value = 0, 2);",
+        1,
+        "green"
       ],
       [
         "overwritten own getter",

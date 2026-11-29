@@ -61,15 +61,17 @@ function analyze(source: string, modules: Record<string, string> = {}) {
 
 describe("runtime code generation", () => {
   it.each([
-    ["esm", false, false],
-    ["esm", true, false],
-    ["esm", true, true],
-    ["esm", false, true],
-    ["cjs", false, false],
-    ["cjs", true, false]
+    ["esm", false, "same"],
+    ["esm", true, "same"],
+    ["esm", true, "separate-visitor"],
+    ["esm", true, "separate-pre"],
+    ["esm", false, "separate-visitor"],
+    ["cjs", false, "same"],
+    ["cjs", true, "same"]
   ] as const)(
-    "finishes configured %s readers before deciding an extracted binding is dead (reader=%s, separate pass=%s)",
-    async (format, configured, separate) => {
+    "finishes configured %s readers before deciding an extracted binding is dead (reader=%s, phase=%s)",
+    async (format, configured, phase) => {
+      const separate = phase !== "same";
       const esm = format === "esm";
       const extension = esm ? "mjs" : "cjs";
       const source = esm
@@ -80,34 +82,45 @@ describe("runtime code generation", () => {
         : 'exports.render=()=>css({color:"green"});';
       let visits = 0;
       const plugin = () =>
-        esm
+        phase === "separate-pre"
           ? {
-              visitor: {
-                Program: {
-                  exit(path: NodePath<t.Program>) {
-                    visits++;
-                    path.pushContainer("body", template.statement.ast(reader));
+              pre(file: { ast: t.File }) {
+                visits++;
+                file.ast.program.body.push(template.statement.ast(reader));
+              },
+              visitor: {}
+            }
+          : esm
+            ? {
+                visitor: {
+                  Program: {
+                    exit(path: NodePath<t.Program>) {
+                      visits++;
+                      path.pushContainer(
+                        "body",
+                        template.statement.ast(reader)
+                      );
+                    }
                   }
                 }
               }
-            }
-          : {
-              visitor: {},
-              generatorOverride(
-                ast: t.File,
-                options: unknown,
-                input: string,
-                generate: (
+            : {
+                visitor: {},
+                generatorOverride(
                   ast: t.File,
                   options: unknown,
-                  input: string
-                ) => { code: string }
-              ) {
-                visits++;
-                const output = generate(ast, options, input);
-                return { ...output, code: output.code + "\n" + reader };
-              }
-            };
+                  input: string,
+                  generate: (
+                    ast: t.File,
+                    options: unknown,
+                    input: string
+                  ) => { code: string }
+                ) {
+                  visits++;
+                  const output = generate(ast, options, input);
+                  return { ...output, code: output.code + "\n" + reader };
+                }
+              };
       const options = {
         result: ["", ""] as [string, string],
         optimize: { runtimeCodegen: !esm, pureFunctions: false }
@@ -331,6 +344,13 @@ describe("runtime code generation", () => {
     [
       "dynamic import with unescaped constant empty attributes",
       'const options = {with:{}}; export const load = () => import("@mincho-js/css", options);',
+      true
+    ],
+    [
+      "two matching dynamic imports share the same untouched empty record",
+      `const options = {with:{}};
+       export const alt = () => import("@mincho-js/css", options);
+       export const load = () => import("@mincho-js/css", options);`,
       true
     ],
     [
