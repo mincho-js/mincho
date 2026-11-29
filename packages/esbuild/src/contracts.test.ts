@@ -9,7 +9,7 @@ import {
   type Plugin
 } from "esbuild";
 import { afterEach, describe, expect, it } from "vitest";
-import { minchoEsbuildPlugins } from "./index.js";
+import { buildWithMincho, minchoEsbuildPlugins } from "./index.js";
 import { EsbuildAssets } from "./assets.js";
 
 const roots: string[] = [];
@@ -70,6 +70,60 @@ function cssVariable(result: BuildResult, name: string): string {
   return value;
 }
 
+it.each([false, true])(
+  "does not extract through an alias that an earlier loader may redirect to the registered receiver (transaction: %s)",
+  async (transaction) => {
+    const root = await fixture({
+      "entry.tsx": `
+      import { system } from "./factory";
+      import { alias } from "./helper";
+      alias.css = () => "replacement";
+      export const value = system.css();
+    `,
+      "factory.ts": 'export const system = { css: () => "original" };',
+      "helper.ts": 'export const alias = { css: () => "independent" };'
+    });
+    const redirectAlias: Plugin = {
+      name: "redirect-consumer-alias",
+      setup(build) {
+        build.onLoad({ filter: /helper\.ts$/ }, () => ({
+          contents: 'export { system as alias } from "./factory";',
+          loader: "js"
+        }));
+      }
+    };
+
+    const mincho = {
+      cache: false as const,
+      extractCalls: { "./factory.ts": ["system.css"] }
+    };
+    const result = transaction
+      ? await buildWithMincho({
+          absWorkingDir: root,
+          entryPoints: ["entry.tsx"],
+          outdir: "out",
+          write: false,
+          format: "cjs",
+          logLevel: "silent",
+          mincho,
+          plugins: () => [redirectAlias]
+        })
+      : await build(
+          buildOptions(root, {
+            format: "cjs",
+            plugins: [redirectAlias, ...minchoEsbuildPlugins(mincho)]
+          })
+        );
+    const module = { exports: {} as { value: string } };
+    new Function("module", "exports", outputText(result, ".js"))(
+      module,
+      module.exports
+    );
+    expect(module.exports.value).toBe("replacement");
+    expect(outputText(result, ".css")).toBe("");
+  }
+);
+
 it.each([
   [undefined, undefined, false, true],
   ["production", undefined, false, false],
@@ -97,6 +151,70 @@ it.each([
   },
   20000
 );
+
+const holder = `function holder(rule) {
+  return {get value() { trace.push("get"); rule.color = "blue"; return 7; }};
+}`;
+
+describe.each([
+  [
+    "method",
+    `const input = rule => ({
+        get label() { trace.push("get"); rule.color = "blue"; return 1; }
+      });
+      const reader = { read(first, {label} = first) { trace.push("body:" + label); } };
+      reader.read(input({}));
+      reader.read(input(style), {label: 2});`,
+    ["get", "body:1", "body:2"]
+  ],
+  [
+    "initialized arrow",
+    `${holder} const use = ({value}) => trace.push(value); use(holder({color: "white"}));`,
+    ["get", 7]
+  ],
+  [
+    "initialized function expression",
+    `${holder} const use = function ({value}) { trace.push(value); }; use(holder({color: "white"}));`,
+    ["get", 7]
+  ]
+] as const)("%s", (_reader, initialize, trace) => {
+  it.each(["esm", "cjs"])(
+    "keeps parameter getter order and emits CSS for the rendered class (%s)",
+    async (format) => {
+      const source = `const style = {color: "red"}, trace = []; ${initialize}`;
+      const native = new Function(source + "; return [trace, style.color]")();
+      expect(native).toEqual([trace, "red"]);
+
+      const root = await fixture({
+        "entry.tsx":
+          source +
+          `
+        function h(tag, props) { return props; }
+        function view() { return <div css={style} />; }
+        ${format === "esm" ? "export { trace, view };" : "module.exports = { trace, view };"}
+      `
+      });
+      const result = await build(
+        buildOptions(root, { format: "cjs", jsxFactory: "h" })
+      );
+      const module = {
+        exports: {} as {
+          trace: (string | number)[];
+          view(): { className: string };
+        }
+      };
+      new Function("module", "exports", outputText(result, ".js"))(
+        module,
+        module.exports
+      );
+      const className = module.exports.view().className;
+      expect(module.exports.trace).toEqual(native[0]);
+      expect(className).toEqual(expect.any(String));
+      const css = outputText(result, ".css");
+      expect(/\.([\w-]+)\s*\{\s*color:\s*red;/.exec(css)?.[1]).toBe(className);
+    }
+  );
+});
 
 it("preserves dynamic CSS and imported mutations across build profiles", async () => {
   const root = await fixture({

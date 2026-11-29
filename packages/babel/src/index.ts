@@ -1,9 +1,13 @@
+import {
+  assertExtractionPublications,
+  finishCapturedAuthoringOwners
+} from "./transforms/extractionPublication.js";
 import { compactRecipes } from "./optimizations/compactRecipes.js";
 import {
   analyzePureFunctions,
   applyPureFunctions
 } from "./optimizations/pureFunctions.js";
-import { type PluginObj } from "@babel/core";
+import { type PluginObj, types as t } from "@babel/core";
 import {
   analyzeDefineRulesCxConditionsCallExpression,
   defineRulesCxConditionsOptimizationMetadataKey,
@@ -21,9 +25,12 @@ import { prepareExtractCalls } from "./extractionCalls/index.js";
 
 import { normalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 import {
+  hasConfiguredGeneratorOverride,
+  hasConfiguredPostHook,
   optimizeRuntimeCodegen,
   removeUnusedExtractedImports,
-  removeUnusedGeneratedImports
+  removeUnusedGeneratedImports,
+  type OriginalModuleRequests
 } from "./optimizations/runtimeCodegen.js";
 import { pruneRecipeMetadata } from "./optimizations/recipeMetadata.js";
 import { lowerLayoutJsx } from "./optimizations/layoutJsx.js";
@@ -33,17 +40,87 @@ import {
   finishCompilerClassStrategies
 } from "./optimizations/compilerClassStrategies.js";
 
+// Babel normalizes effective same-pass plugins separately from pass-per-preset
+// plugins. This post runs after visitors in this pass, not after later passes.
+function configuredVisitorBoundaries(options: unknown, ownPost: unknown) {
+  type EffectivePlugin = {
+    pre?: unknown;
+    post?: unknown;
+    visitor?: Readonly<Record<string, unknown>> & {
+      exit?: unknown;
+      Program?: { exit?: unknown };
+    };
+  };
+  const { plugins = [], presets = [] } = options as {
+    plugins?: readonly EffectivePlugin[];
+    presets?: readonly { plugins?: readonly EffectivePlugin[] }[];
+  };
+  const passes = [plugins, ...presets.map((preset) => preset.plugins ?? [])];
+  const currentPass = passes.findIndex((pass) =>
+    pass.some(({ post }) => post === ownPost)
+  );
+  const current = passes[currentPass] ?? [];
+  const currentOwner = current.findIndex(({ post }) => post === ownPost);
+  const laterProgramExit = current
+    .slice(currentOwner + 1)
+    .some(({ visitor }) =>
+      [visitor?.exit, visitor?.Program?.exit].some(
+        (exit) =>
+          typeof exit === "function" || (Array.isArray(exit) && exit.length > 0)
+      )
+    );
+  const laterPublicationPass = passes
+    .slice(currentPass + 1)
+    .some((pass) =>
+      pass.some(
+        ({ pre, visitor }) =>
+          typeof pre === "function" ||
+          Object.keys(visitor ?? {}).some((key) => !key.startsWith("_"))
+      )
+    );
+  return { laterProgramExit, laterPublicationPass };
+}
+
 export function minchoBabelPlugin(): PluginObj<PluginState> {
   const started = new WeakMap<PluginState, number>();
+  const originalModuleRequests = new WeakMap<
+    PluginState,
+    OriginalModuleRequests
+  >();
 
+  const deferredCleanup = new WeakMap<PluginState, () => void>();
+  const finishedExtraction = new WeakSet<PluginState>();
+  const finishDeferredCleanup = function (this: PluginState) {
+    // This phase is reached after all visitors in the pass. In the absence
+    // of any configured post or generator, the final Program decides liveness.
+    deferredCleanup.get(this)?.();
+    deferredCleanup.delete(this);
+  };
   return {
     name: "mincho-babel-plugin",
+    post: finishDeferredCleanup,
     visitor: {
       Program: {
         enter(path, state) {
           if (state.opts.diagnostics) started.set(state, performance.now());
-
           normalizeTypeScriptCommonJs(path, state.file);
+
+          // After configured pre hooks and input normalization, but before
+          // Mincho introduces CSS-sidecar requests, record exact input nodes.
+          const requires = new Map<t.CallExpression, number>();
+          t.traverseFast(path.node, (node) => {
+            if (
+              t.isCallExpression(node) &&
+              t.isIdentifier(node.callee, { name: "require" })
+            )
+              requires.set(node, requires.size);
+          });
+          const statements =
+            state.opts.optimize?.runtimeCodegen !== true
+              ? new Set(path.node.body)
+              : undefined;
+          if (statements || requires.size)
+            originalModuleRequests.set(state, { statements, requires });
 
           if (isDefineRulesCxConditionsEnabled(state)) {
             state.file.metadata[
@@ -55,11 +132,13 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
             let prepared = state.opts.preparedPureFunctions;
 
             if (!prepared) {
+              const realm = state.opts.preparedExtractCalls?.arrayMapIntrinsics;
               const flow = analyzePureFunctions({
+                nativeArrayIteration: realm?.iterationIntact ?? realm?.intact,
                 filename: state.file.opts.filename ?? "/__mincho__.tsx",
                 source: state.file.code,
                 program: path,
-                jsxCssProp: state.opts.jsxCssProp
+                jsxCssProp: Boolean(state.opts.jsxCssProp)
               });
 
               let step = flow.next();
@@ -81,7 +160,10 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
         },
 
         exit(path, state) {
+          finishedExtraction.add(state);
+          assertExtractionPublications(path);
           postprocess(path, state);
+          finishCapturedAuthoringOwners(path);
           finishCompilerClassStrategies(path, state);
 
           if (state.opts.optimize?.staticScopedCx)
@@ -93,15 +175,56 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
           if (state.opts.optimize?.runtimeCodegen === true) {
             optimizeRuntimeCodegen(path);
             pruneRecipeMetadata(path);
-            removeUnusedExtractedImports(path);
           }
 
-          removeUnusedJsxCssPropCssModuleImports(path);
-          removeUnusedGeneratedImports(path);
-          compactRecipes(path, {
-            ...state.opts.optimize,
-            bundleSize: state.opts.bundleSize
-          });
+          const { laterProgramExit, laterPublicationPass } =
+            configuredVisitorBoundaries(state.file.opts, finishDeferredCleanup);
+          const canPublishAfterVisitors =
+            laterPublicationPass ||
+            hasConfiguredPostHook(state.file.opts, finishDeferredCleanup) ||
+            hasConfiguredGeneratorOverride(state.file.opts);
+          const finish = () => {
+            const optionalSites = state.opts.stageCommonJsRuntimeRequests
+              ? (state.file.metadata.minchoOptionalCommonJsSites = [])
+              : undefined;
+            removeUnusedExtractedImports(
+              path,
+              originalModuleRequests.get(state),
+              optionalSites,
+              canPublishAfterVisitors
+                ? {
+                    cleanup: state.opts.stageEsmGeneratorImports
+                      ? (state.file.metadata.minchoOptionalEsmImports = {
+                          sites: [],
+                          requests: []
+                        })
+                      : undefined
+                  }
+                : undefined,
+              !optionalSites && canPublishAfterVisitors
+            );
+            removeUnusedJsxCssPropCssModuleImports(path);
+            removeUnusedGeneratedImports(path);
+            compactRecipes(path, {
+              ...state.opts.optimize,
+              bundleSize: state.opts.bundleSize
+            });
+
+            const stagedEsm = state.file.metadata.minchoOptionalEsmImports;
+            if (stagedEsm?.sites.length)
+              for (const node of path.node.body)
+                if (
+                  node.type === "ImportDeclaration" ||
+                  node.type === "ExportNamedDeclaration" ||
+                  node.type === "ExportAllDeclaration"
+                )
+                  stagedEsm.requests.push(t.cloneNode(node));
+          };
+          if (!canPublishAfterVisitors && laterProgramExit)
+            deferredCleanup.set(state, () => {
+              if (path.node === state.file.ast.program) finish();
+            });
+          else finish();
 
           const start = started.get(state);
 
@@ -121,6 +244,9 @@ export function minchoBabelPlugin(): PluginObj<PluginState> {
       },
 
       CallExpression(path, state) {
+        // Babel can requeue children inserted by later Program.exit visitors.
+        // The sidecar is already published; those calls are runtime readers.
+        if (finishedExtraction.has(state)) return;
         analyzeDefineRulesCxConditionsCallExpression(path, state);
 
         if (path.isCallExpression()) {
@@ -172,6 +298,7 @@ export type {
   PluginOptions
 } from "./types.js";
 export { analyzeExtractCalls as internalAnalyzeExtractCalls } from "./extractionCalls/analysis.js";
+export { jsxCssPropExtractCalls as internalJsxCssPropExtractCalls } from "./jsxCssProp/options.js";
 export {
   canonicalExtractCallsFile as internalCanonicalExtractCallsFile,
   resolveExtractCallsFile as internalResolveExtractCallsFile
@@ -182,6 +309,17 @@ export {
   inspectCommonJs as internalInspectCommonJs,
   commonJsToEsmPlugin as internalCommonJsToEsmPlugin
 } from "./commonjs/esm.js";
+export {
+  getModuleReference as internalGetModuleReference,
+  isWriteFreeImportAlias as internalIsWriteFreeImportAlias
+} from "./commonjs/bindings.js";
+export {
+  hasConfiguredGeneratorOverride as internalHasConfiguredGeneratorOverride,
+  matchingDynamicRuntimeRequests as internalMatchingDynamicRuntimeRequests,
+  selectedEagerEsmSources as internalSelectedEagerEsmSources,
+  selectedRuntimeDependencies as internalSelectedRuntimeDependencies
+} from "./optimizations/runtimeCodegen.js";
+export { normalizeTypeScriptCommonJs as internalNormalizeTypeScriptCommonJs } from "./commonjs/modules.js";
 
 export {
   createModuleGraph as internalCreateModuleGraph,
@@ -193,6 +331,10 @@ export {
 } from "./moduleGraph.js";
 
 export { SourceAstCache as InternalSourceAstCache } from "./staticCssEval/moduleParser.js";
+export {
+  getStaticCssEvalLiteralRequireImportPath as internalGetStaticCssEvalLiteralRequireImportPath,
+  collectStaticCssEvalCjsRequireBindings as internalCollectStaticCssEvalCjsRequireBindings
+} from "./staticCssEval/cjsBindings.js";
 export { analyzeSource as internalAnalyzeSource } from "./sourceAnalysis.js";
 export {
   semanticExports as internalSemanticExports,
