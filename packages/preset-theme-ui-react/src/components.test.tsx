@@ -136,6 +136,51 @@ describe("Theme UI component factories", () => {
     expect(css).toContain('"color":"#996600","fontWeight":700');
   });
 
+  it("keeps literal primitive defaults separate from authored and themed values", () => {
+    const core = defineRules({
+      properties: {
+        margin: (value: string) => value.trim(),
+        gap: { 3: "17px" }
+      }
+    });
+    createComponents(core, { variants: { small: { margin: " 3px " } } });
+    const css = JSON.stringify(emitted);
+    expect(css).toContain('"margin":0');
+    expect(css).toContain('"margin":"3px"');
+    expect(css).toContain('"gap":"17px"');
+  });
+
+  it("applies inherited stock styles in the consumer's declared property order", () => {
+    const { Heading } = system.components({
+      text: {
+        anchor: { fontWeight: "body" },
+        heading: { variant: "text.anchor", fontWeight: "display" },
+        newHeading: { variant: "text.anchor", fontWeight: "display" },
+        reversed: { fontWeight: "display", variant: "text.anchor" }
+      }
+    });
+    const RuntimeHeading = materialize(Heading);
+    for (const [variant, weight] of [
+      ["heading", systemVars.fontWeights.display],
+      ["newHeading", systemVars.fontWeights.display],
+      ["reversed", systemVars.fontWeights.body]
+    ] as const) {
+      const markup = renderToStaticMarkup(<RuntimeHeading variant={variant} />);
+      const classes = /class="([^"]+)"/.exec(markup)![1].split(" ");
+      expect(
+        emitted
+          .filter(isGlobalRule)
+          .some(
+            (entry) =>
+              classes.includes(entry.selector.slice(1)) &&
+              JSON.stringify(entry.rule).includes(
+                '"fontWeight":' + JSON.stringify(weight)
+              )
+          )
+      ).toBe(true);
+    }
+  });
+
   it("preserves stock fields while merging overrides and lowers stock responsive values", () => {
     compileComponents(
       systemDefinition,

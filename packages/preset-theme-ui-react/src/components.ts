@@ -69,14 +69,19 @@ export type ComponentGroupsInput<D extends Definition, Groups> =
 // Component defaults follow Theme UI's Box and semantic primitive components.
 const primitives = {
   Box: { tag: "div", group: "variants" },
-  Flex: { tag: "div", group: "variants", styles: { display: "flex" } },
-  Grid: { tag: "div", group: "grids", styles: { display: "grid", gap: 3 } },
+  Flex: { tag: "div", group: "variants", literal: { display: "flex" } },
+  Grid: {
+    tag: "div",
+    group: "grids",
+    literal: { display: "grid" },
+    themed: { gap: 3 }
+  },
   Text: { tag: "span", group: "text", defaultVariant: "default" },
   Heading: {
     tag: "h2",
     group: "text",
     defaultVariant: "heading",
-    styles: {
+    themed: {
       fontFamily: "heading",
       fontWeight: "heading",
       lineHeight: "heading"
@@ -86,26 +91,28 @@ const primitives = {
     tag: "p",
     group: "text",
     defaultVariant: "paragraph",
-    styles: { fontFamily: "body", fontWeight: "body", lineHeight: "body" }
+    themed: { fontFamily: "body", fontWeight: "body", lineHeight: "body" }
   },
   Button: {
     tag: "button",
     group: "buttons",
     defaultVariant: "primary",
-    styles: {
+    literal: {
       appearance: "none",
       display: "inline-block",
       textAlign: "center",
       lineHeight: "inherit",
       textDecoration: "none",
       fontSize: "inherit",
+      border: 0,
+      "&[hidden]": { display: "none" }
+    },
+    themed: {
       px: 3,
       py: 2,
       color: "white",
       bg: "primary",
-      border: 0,
-      borderRadius: 4,
-      "&[hidden]": { display: "none" }
+      borderRadius: 4
     }
   },
   Link: { tag: "a", group: "links", defaultVariant: "styles.a" },
@@ -114,24 +121,26 @@ const primitives = {
     tag: "div",
     group: "layout",
     defaultVariant: "container",
-    styles: { width: "100%", maxWidth: "container", mx: "auto" }
+    literal: { width: "100%", marginLeft: "auto", marginRight: "auto" },
+    themed: { maxWidth: "container" }
   },
   Label: {
     tag: "label",
     group: "forms",
     defaultVariant: "label",
-    styles: { width: "100%", display: "flex" }
+    literal: { width: "100%", display: "flex" }
   },
   Image: {
     tag: "img",
     group: "images",
-    styles: { maxWidth: "100%", height: "auto" }
+    literal: { maxWidth: "100%", height: "auto" }
   },
   Divider: {
     tag: "hr",
     group: "variants",
     defaultVariant: "styles.hr",
-    styles: { color: "gray", m: 0, my: 2, border: 0, borderBottom: "1px solid" }
+    literal: { border: 0, borderBottom: "1px solid" },
+    themed: { color: "gray", my: 2 }
   }
 } as const;
 
@@ -239,7 +248,11 @@ function mergeGroups(source: StyleObject, groups: StyleObject): StyleObject {
 
       assertNativeValues(style);
       next[name] = {
-        ...(isObject(previous[name]) ? previous[name] : {}),
+        ...Object.fromEntries(
+          Object.entries(isObject(previous[name]) ? previous[name] : {}).filter(
+            ([key]) => !Object.hasOwn(style, key)
+          )
+        ),
         ...style
       };
     }
@@ -421,8 +434,7 @@ export function compileComponents<D extends Definition>(
   const variantLayer = globalLayer("mincho-theme-ui-variants");
   const cache = new Map<string, string>();
 
-  function compileStyle(style: StyleObject, layer: string): string {
-    const rule = raw(prepareSelectors(style));
+  function compileStyle(rule: CSSRule, layer: string): string {
     const key = JSON.stringify([layer, rule]);
     const cached = cache.get(key);
     if (cached !== undefined) return cached;
@@ -455,17 +467,20 @@ export function compileComponents<D extends Definition>(
           return [
             variant,
             compileStyle(
-              isObject(selected) ? resolveStyle(source, selected) : {},
+              isObject(selected)
+                ? raw(prepareSelectors(resolveStyle(source, selected)))
+                : {},
               variantLayer
             )
           ];
         })
       );
       const base = {
-        boxSizing: "border-box",
+        boxSizing: "border-box" as const,
         margin: 0,
         minWidth: 0,
-        ...("styles" in spec ? spec.styles : {})
+        ...("literal" in spec ? spec.literal : {}),
+        ...("themed" in spec ? raw(spec.themed) : {})
       };
 
       return [
