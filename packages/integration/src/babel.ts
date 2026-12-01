@@ -204,6 +204,7 @@ export interface StaticCssEvalSourceProvider {
 
 /** @internal An AST-observed edge, not a filename-only intrinsic assertion. */
 export type IntrinsicEffectRequest =
+  | { purpose: "registered-binding-slots" }
   | { purpose: "commonjs-runtime-order"; targetId: string }
   | {
       /** Existing eligible runtime view, for intrinsic observation only. */

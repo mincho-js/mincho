@@ -3608,3 +3608,111 @@ describe("source invocation primitive result receipts", () => {
     }
   );
 });
+
+describe("published preset results", () => {
+  it("leaves object projections at runtime and publishes each producer in order", () => {
+    const source = `import { make, css } from "preset";
+      const shared = { color: "red" };
+      const { part } = make(shared);
+      const panels = { main: make(shared) };
+      export const label = css({ color: "blue" });
+      export function render() { return [part, panels.main.part, label]; }`;
+    const { code, result } = babelTransform(source, {
+      extractCalls: { preset: ["make", "css"] }
+    });
+    const events: string[] = [];
+    const preset = {
+      make(input: { color: string }) {
+        events.push(input.color);
+        return { part: events.length };
+      },
+      css(input: { color: string }) {
+        events.push(input.color);
+        return input.color;
+      }
+    };
+    const sheet = executeModule(result[1], { preset });
+    expect(events).toEqual(["red", "red", "blue"]);
+    const app = executeModule(code, { preset, [result[0]]: sheet });
+    expect((app.render as () => unknown)()).toEqual([1, 2, "blue"]);
+    expect(events).toEqual(["red", "red", "blue"]);
+  });
+
+  it.each([false, true])(
+    "orders render calls after the required module binding, later effect=%s",
+    (late) => {
+      const { code, result } = babelTransform(
+        `import { css, cx } from "preset";
+      import "observer";
+      export const label = css({color:"blue"});
+      ${late ? "observe(view);" : ""}
+      export function view(other) { return cx(label,other); }`,
+        { extractCalls: { preset: ["css", "cx"] } }
+      );
+      expect(result[1].includes('color: "blue"')).toBe(!late);
+      expect(code).toContain("cx(label, other)");
+    }
+  );
+});
+
+it.each([
+  ["const provider", "export const value = make();", true],
+  [
+    "reassigned provider",
+    'export let value = "red"; export function change() { value="blue"; }',
+    false
+  ],
+  ["closed emitted string", 'export var value = "blue";', true],
+  ["observable initialization", 'run(); export var value = "blue";', false],
+  ["unavailable host", "", false]
+] as const)(
+  "checks the selected forwarded binding of a live import: %s",
+  (_, producer, expected) => {
+    const filename = "/fixture/owner.ts";
+    const root = "/fixture/node_modules/preset";
+    const source =
+      'import { css, value } from "preset"; export const label=css(value);';
+    const program = parseModuleProgram(filename, source);
+    // Babel versions that track live ESM values independently of local writes.
+    program.scope.getBinding("value")!.constant = false;
+    const flow = analyzeExtractCalls({
+      source,
+      filename,
+      root: "/fixture",
+      program,
+      extractCalls: { preset: ["css"] }
+    });
+    let step = flow.next();
+    while (!step.done) {
+      const request = step.value;
+      if (request.kind === "resolve") {
+        step = flow.next(
+          request.source === "preset"
+            ? root + "/index.mjs"
+            : request.source === "./values.mjs"
+              ? root + "/values.mjs"
+              : null
+        );
+      } else if (request.kind === "load" && request.bindingSlotsOnly) {
+        const code = request.id.endsWith("/index.mjs")
+          ? 'export { value } from "./values.mjs";'
+          : producer;
+        step = flow.next(
+          code
+            ? {
+                source: code,
+                sourceHash: createHash("sha256").update(code).digest("hex"),
+                version: "1",
+                watchFiles: [request.id]
+              }
+            : null
+        );
+      } else step = flow.next(null);
+    }
+    expect(
+      step.value.exportOrigins?.[
+        root + "/index.mjs"
+      ]?.stableNamedBindings?.includes("value") ?? false
+    ).toBe(expected);
+  }
+);

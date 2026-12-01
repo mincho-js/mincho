@@ -269,7 +269,8 @@ class NativeCssRuntimeBridge {
     private readonly selectLoad: (
       args: OnLoadArgs,
       callback: RuntimeLoader,
-      scriptLoad?: RuntimeLoader
+      scriptLoad?: RuntimeLoader,
+      observedDecline?: RuntimeLoader
     ) => RuntimeLoader | undefined
   ) {}
 
@@ -336,7 +337,7 @@ class NativeCssRuntimeBridge {
     }
   }
 
-  async source(id: string) {
+  async source(id: string, observedDecline?: RuntimeLoader) {
     const { path, namespace, suffix } = parseEsbuildStaticCssEvalLoadId(id);
     if (namespace !== "file" || !cssFileFilter.test(path)) return undefined;
     const generation = this.generation;
@@ -349,7 +350,8 @@ class NativeCssRuntimeBridge {
       pluginData: undefined
     };
     const load =
-      this.hostLoad && this.selectLoad(args, this.hostLoad, this.scriptLoad);
+      this.hostLoad &&
+      this.selectLoad(args, this.hostLoad, this.scriptLoad, observedDecline);
     if (!load) return { watchFiles: [path] };
 
     try {
@@ -1415,6 +1417,18 @@ function createMinchoEsbuildPlugin(
                 ownedLoad(args)
               );
               if (!loaded) {
+                if (generation !== jsxGuardGeneration)
+                  return { watchFiles: [file], authoringId: file };
+                if (
+                  request?.purpose === "registered-binding-slots" &&
+                  !host.suffix
+                ) {
+                  // A compiled CSS module may also have a JS extension. Only
+                  // consult its native handler after the preceding script
+                  // handler actually declined these load arguments.
+                  const native = await runtimeBridge?.source(id, loadScript);
+                  if (native !== undefined) return native;
+                }
                 const registration = getBuildTransaction(
                   build.initialOptions
                 )?.loaders?.get(loadScript);
@@ -1423,6 +1437,34 @@ function createMinchoEsbuildPlugin(
                   runtimeBridge?.declinesScript(args);
                 const finalPlugin =
                   build.initialOptions.plugins?.at(-1) === plugin;
+                if (
+                  request?.purpose === "registered-binding-slots" &&
+                  host.namespace === "file" &&
+                  !host.suffix &&
+                  scriptLoader === "js" &&
+                  (nativeFallback ||
+                    finalPlugin ||
+                    ownsNativeTail?.(build, args))
+                ) {
+                  // Native JS owns this file after our observed decline. A
+                  // const export's binding cannot be replaced by define/inject.
+                  // This surface is consumed only for its lexical declaration.
+                  const source = (
+                    await (transaction
+                      ? transaction.snapshot.readFile(file)
+                      : fs.promises.readFile(file))
+                  ).toString("utf8");
+                  const sourceHash = createHash("sha256")
+                    .update(source)
+                    .digest("hex");
+                  return {
+                    source,
+                    sourceHash,
+                    version: sourceHash,
+                    watchFiles: [file],
+                    authoringId: file
+                  };
+                }
                 return nativeFallback ||
                   finalPlugin ||
                   ownsNativeTail?.(build, args)
@@ -1684,11 +1726,10 @@ export const minchoEsbuildPlugins = (
           ),
           externals: ["@mincho-js/transform-to-vanilla"]
         }),
-        (args, callback, scriptLoad) => {
-          const scriptDeclines = !getMinchoScriptLoader(
-            args.path,
-            build.initialOptions.loader
-          );
+        (args, callback, scriptLoad, observedDecline) => {
+          const scriptDeclines =
+            (observedDecline !== undefined && observedDecline === scriptLoad) ||
+            !getMinchoScriptLoader(args.path, build.initialOptions.loader);
           return getOwnedRuntimeLoader(
             build,
             callback,

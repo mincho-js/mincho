@@ -113,7 +113,11 @@ export async function driveModuleGraph<T>(
         }
         const runtime =
           request.purpose === "consumer-runtime"
-            ? await runtimeSource?.(loadKey ?? request.id)
+            ? request.bindingSlotsOnly
+              ? await runtimeSource?.(loadKey ?? request.id, {
+                  purpose: "registered-binding-slots"
+                })
+              : await runtimeSource?.(loadKey ?? request.id)
             : undefined;
 
         for (const file of runtime?.watchFiles ?? []) watchFiles.add(file);

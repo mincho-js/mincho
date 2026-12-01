@@ -21,6 +21,7 @@ import {
   getExtractionModuleReference,
   getModuleReference,
   isWriteFreeImportAlias,
+  isStableNamedImport,
   type ModuleReference,
   type ExtractionReferenceRole
 } from "../commonjs/bindings.js";
@@ -443,7 +444,8 @@ function matchesExtractionExport(
 function hasClosedProviderInitialization(
   program: NodePath<t.Program>,
   source: string,
-  initializer?: NodePath<t.CallExpression>
+  initializer?: NodePath<t.CallExpression>,
+  afterInitialization?: NodePath<t.Statement>
 ): boolean {
   const expression = (path: NodePath<t.Node | null | undefined>): boolean => {
     if (path.isIdentifier())
@@ -511,7 +513,19 @@ function hasClosedProviderInitialization(
       });
     return false;
   };
-  return program.get("body").every((statement) => {
+  const body = program.get("body");
+  const barrier = afterInitialization ? body.indexOf(afterInitialization) : -1;
+  if (afterInitialization && barrier < 0) return false;
+  return body.slice(barrier + 1).every((statement) => {
+    // Static imports and source reexports execute before a module const
+    // initializes, regardless of their textual position.
+    if (
+      afterInitialization &&
+      (statement.isImportDeclaration() ||
+        statement.isExportAllDeclaration() ||
+        (statement.isExportNamedDeclaration() && statement.node.source))
+    )
+      return true;
     if (statement.isImportDeclaration()) {
       if (statement.node.source.value === source) return true;
       // Previously proven calls have already moved to this same sidecar.
@@ -774,7 +788,6 @@ function proveExtractionReference(
         // locally invoked initializer, or synchronous callback can mutate the
         // provider before this call. Keep those uses in the invocation/order
         // proof rather than moving a later call ahead of unknown execution.
-        if (closedInitialization && isDeferredProviderInvocation(call)) return;
         const reference = moduleReference(sibling);
         if (!reference || reference.members.length !== 1) return;
         const id = config?.resolvedSources?.[reference.kind][reference.source];
@@ -784,7 +797,55 @@ function proveExtractionReference(
             id === undefined &&
             reference.kind === selectedKind &&
             reference.source === source);
-        if (sameProvider) providerInvocations.push(sibling);
+        if (!sameProvider) return;
+        if (
+          staticScope &&
+          source &&
+          target?.kind === "import" &&
+          isDeferredProviderInvocation(call)
+        ) {
+          if (closedInitialization) return;
+          // Evaluation of a direct const argument must finish before the
+          // invocation. Reentry during imports or earlier initializers can
+          // never invoke this sibling with an uninitialized argument.
+          if (
+            call.isCallExpression() &&
+            call.get("arguments").some((argument) => {
+              if (!argument.isIdentifier()) return false;
+              const binding = argument.scope.getBinding(argument.node.name);
+              if (
+                binding?.kind !== "const" ||
+                !binding.constant ||
+                !binding.path.isVariableDeclarator() ||
+                !t.isIdentifier(binding.path.node.id, {
+                  name: argument.node.name
+                })
+              )
+                return false;
+              const declaration = binding.path.parentPath;
+              if (
+                !declaration.isVariableDeclaration() ||
+                declaration.node.declarations.length !== 1
+              )
+                return false;
+              const statement =
+                declaration.parentPath.isExportNamedDeclaration()
+                  ? declaration.parentPath
+                  : declaration;
+              return (
+                statement.parentPath === program &&
+                hasClosedProviderInitialization(
+                  program,
+                  source,
+                  undefined,
+                  statement
+                )
+              );
+            })
+          )
+            return;
+        }
+        providerInvocations.push(sibling);
       }
     });
   }
@@ -1511,6 +1572,36 @@ function proveExtractionReference(
       // not physical freshness. Artifacts may share hidden runtime state. This
       // token never escapes this proof context into general mutation analysis.
       const runtimeArtifactIdentity = {};
+      // Follow plain projections of a published result to each local consumer.
+      // Defaults, computed keys and rest can execute code of their own.
+      const publicationBindings = (
+        declaration: NodePath<t.VariableDeclarator | t.FunctionDeclaration>
+      ): Binding[] | undefined => {
+        const id = declaration.node.id;
+        if (
+          !id ||
+          (!t.isIdentifier(id) &&
+            !(
+              t.isObjectPattern(id) &&
+              id.properties.length > 0 &&
+              id.properties.every(
+                (p) =>
+                  t.isObjectProperty(p) &&
+                  !p.computed &&
+                  t.isIdentifier(p.value)
+              )
+            ))
+        )
+          return;
+        const bindings: Binding[] = [];
+        for (const name of Object.keys(t.getBindingIdentifiers(id))) {
+          const binding = declaration.scope.getBinding(name);
+          if (!binding?.constant || binding.path.node !== declaration.node)
+            return;
+          bindings.push(binding);
+        }
+        return bindings;
+      };
       const hasBuildConsumer = (
         output: Binding,
         seen = new Set<Binding>()
@@ -1531,9 +1622,11 @@ function proveExtractionReference(
             )
               return true;
             if (owner.isVariableDeclarator() || owner.isFunctionDeclaration()) {
-              if (!owner.node.id || !t.isIdentifier(owner.node.id)) return true;
-              const alias = owner.scope.getBinding(owner.node.id.name);
-              return alias !== undefined && hasBuildConsumer(alias, next);
+              const aliases = publicationBindings(owner);
+              return (
+                !aliases ||
+                aliases.some((alias) => hasBuildConsumer(alias, next))
+              );
             }
           }
           return false;
@@ -1542,18 +1635,27 @@ function proveExtractionReference(
       const proveTerminalPublication = (
         producer: NodePath<t.CallExpression>
       ): boolean => {
-        const declaration = producer.parentPath;
+        let result: NodePath<t.Node> = producer;
+        while (
+          result.parentPath?.isObjectProperty() &&
+          result.parentPath.node.value === result.node &&
+          result.parentPath.parentPath?.isObjectExpression() &&
+          result.parentPath.parentPath.node.properties.every(
+            (property) => t.isObjectProperty(property) && !property.computed
+          )
+        )
+          result = result.parentPath.parentPath;
+        const declaration = result.parentPath;
         if (
-          !declaration.isVariableDeclarator() ||
-          declaration.node.init !== producer.node ||
-          !t.isIdentifier(declaration.node.id) ||
+          !declaration?.isVariableDeclarator() ||
+          declaration.node.init !== result.node ||
           producer.getFunctionParent()
         )
           return false;
-        const output = declaration.scope.getBinding(declaration.node.id.name);
+        const outputs = publicationBindings(declaration);
         if (
-          !output?.constant ||
-          hasBuildConsumer(output) ||
+          !outputs ||
+          outputs.some((output) => hasBuildConsumer(output)) ||
           isInsideExtractCallsImplementation(producer) ||
           isIgnoredExtractionCall(producer) ||
           !hasExtractableBindings(producer, analysis) ||
@@ -1690,7 +1792,8 @@ function proveExtractionReference(
         if (!isWriteFreeImportAlias(binding)) return false;
         // The same owned node is already a terminal sidecar value in the
         // evaluation plan. A live-import flag does not undo that publication.
-        if (isPublishedSidecarRead(value)) return true;
+        if (isPublishedSidecarRead(value) || isStableNamedImport(binding))
+          return true;
         const call = value.parentPath;
         if (!call?.isCallExpression() || call.node.callee !== value.node)
           return false;

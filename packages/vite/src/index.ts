@@ -3302,6 +3302,7 @@ function createMinchoViteEnvironmentPlugin(
               !hostPath.includes("\0") &&
               getScriptLoader(hostPath) !== undefined &&
               (request?.purpose === "intrinsic-runtime" ||
+                request?.purpose === "registered-binding-slots" ||
                 (!hasNodeModulesSegment(hostPath) &&
                   !/(^|[\\/])\.yarn[\\/]/.test(hostPath))) &&
               !hostPath.endsWith(".vanilla.js");

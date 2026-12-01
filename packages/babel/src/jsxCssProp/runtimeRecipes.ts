@@ -81,7 +81,16 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
     [];
   program.traverse({
     CallExpression(call) {
-      if (call.node.extra?.minchoEvaluationOwner !== "runtime") return;
+      const selected = call.node.extra?.minchoEvaluationOwner === "runtime";
+      const expression = call.parentPath;
+      const className =
+        expression.isJSXExpressionContainer() &&
+        expression.parentPath.isJSXAttribute() &&
+        t.isJSXIdentifier(expression.parentPath.node.name, {
+          name: "className"
+        }) &&
+        call.getFunctionParent();
+      if (!selected && !className) return;
       const callee = call.get("callee");
       // Replacing a namespace member would detach its receiver. The
       // registration identifies the export, not independence from its this.
@@ -95,9 +104,20 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
         reference.source === cssPropImportSource(call.scope) &&
         reference.members.length === 1 &&
         reference.members[0] === "cx" &&
+        (selected ||
+          (call
+            .get("arguments")
+            .some(
+              (arg) =>
+                arg.isCallExpression() &&
+                isExtractedResult(arg.get("callee"), new Set())
+            ) &&
+            !isExtractionCall(callee, false))) &&
         canCaptureExtractionCallable(callee)
-      )
+      ) {
+        retainRuntimeInvocation(call.node);
         captures.push({ callee, source: reference.source });
+      }
     }
   });
 

@@ -30,6 +30,17 @@ describe
     let url: string;
     const errors: string[] = [];
 
+    async function openExample() {
+      errors.length = 0;
+      page = await browser.newPage({
+        colorScheme: "light",
+        viewport: { width: 1280, height: 900 }
+      });
+      page.on("pageerror", (error) => errors.push(error.message));
+      await page.goto(url);
+      await page.locator("#dark h1").waitFor();
+    }
+
     beforeAll(async () => {
       const root = process.cwd();
       directory = await mkdtemp(join(tmpdir(), "mincho-theme-ui-browser-"));
@@ -95,6 +106,9 @@ describe
           process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ??
           process.env.MINCHO_BROWSER_BINARY
       });
+      // The first request compiles the dev graph. Finish that startup in
+      // this hook; each row still receives a fresh browser context.
+      await openExample();
     }, 60_000);
 
     afterAll(async () => {
@@ -110,14 +124,7 @@ describe
     });
 
     beforeEach(async () => {
-      errors.length = 0;
-      page = await browser.newPage({
-        colorScheme: "light",
-        viewport: { width: 1280, height: 900 }
-      });
-      page.on("pageerror", (error) => errors.push(error.message));
-      await page.goto(url);
-      await page.locator("#dark h1").waitFor();
+      if (page.isClosed()) await openExample();
     });
 
     afterEach(async () => {

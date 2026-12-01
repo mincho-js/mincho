@@ -78,6 +78,8 @@ export type ModuleGraphRequest =
       purpose?: "consumer-runtime";
       /** An opaque host identity is meaningful only with a runtime receipt. */
       runtimeOnly?: true;
+      /** Request direct lexical binding declarations, never value provenance. */
+      bindingSlotsOnly?: true;
     }
   | { kind: "token-reference"; id: string; name?: string; value?: string };
 

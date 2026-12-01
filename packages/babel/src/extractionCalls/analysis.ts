@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { everyPatternExpression } from "../jsxCssProp/patternExpressions.js";
 import type { SourceInvocationResult } from "./types.js";
 import type { ClosedOwnAllocationShape } from "./closedAllocation.js";
@@ -9,11 +10,13 @@ import {
   parseModuleProgram as parseProgram,
   exportedName,
   type SourceModule as Module,
+  type ModuleGraphFlow,
   type ModuleTarget as Target
 } from "../moduleGraph.js";
 import {
   getModuleReference,
   isWriteTarget,
+  isWriteFreeImportAlias,
   staticMemberName
 } from "../commonjs/bindings.js";
 import { commonJsExports } from "../commonjs/modules.js";
@@ -1005,6 +1008,106 @@ function isSkippedOptionalArgument(path: NodePath<t.Node>): boolean {
 }
 
 /** One graph walk, driven by synchronous Node I/O or asynchronous bundler I/O. */
+/** Inspect only real ESM slots. A forwarded binding needs its own issuer's
+ * selected module. Do not follow an expression or infer the returned object. */
+function exportedBindings(program: NodePath<t.Program>) {
+  const slots = new Map<string, true | { source: string; name: string }>();
+  // A closed emitted data module cannot call back into the importer while a
+  // hoisted string slot is uninitialized. Only admit its literal string slots.
+  let dataOnly: boolean | undefined;
+  const closedData = () => {
+    if (dataOnly !== undefined) return dataOnly;
+    const initialized = new Set<string>();
+    const dataValue = (value: t.Node | null | undefined): boolean => {
+      if (
+        t.isStringLiteral(value) ||
+        t.isNumericLiteral(value) ||
+        t.isBooleanLiteral(value) ||
+        t.isNullLiteral(value)
+      )
+        return true;
+      if (t.isIdentifier(value)) return initialized.has(value.name);
+      if (t.isArrayExpression(value))
+        return value.elements.every((item) => !item || dataValue(item));
+      return (
+        t.isObjectExpression(value) &&
+        value.properties.every(
+          (property) =>
+            t.isObjectProperty(property) &&
+            !property.computed &&
+            dataValue(property.value)
+        )
+      );
+    };
+    dataOnly = program.node.body.every((statement) => {
+      const declaration =
+        t.isExportNamedDeclaration(statement) && !statement.source
+          ? statement.declaration
+          : statement;
+      if (!declaration) return true;
+      return (
+        t.isVariableDeclaration(declaration) &&
+        declaration.declarations.every((item) => {
+          if (!t.isIdentifier(item.id) || !dataValue(item.init)) return false;
+          initialized.add(item.id.name);
+          return true;
+        })
+      );
+    });
+    return dataOnly;
+  };
+  const local = (id: string, name: string) => {
+    const binding = program.scope.getOwnBinding(id);
+    if (
+      binding?.constant &&
+      binding.path.isVariableDeclarator() &&
+      (binding.kind === "const" ||
+        (binding.kind === "var" &&
+          t.isStringLiteral(binding.path.node.init) &&
+          closedData())) &&
+      t.isIdentifier(binding.path.node.id, { name: id })
+    )
+      slots.set(name, true);
+    else if (
+      binding &&
+      isWriteFreeImportAlias(binding) &&
+      binding.path.isImportSpecifier() &&
+      binding.path.parentPath.isImportDeclaration() &&
+      !binding.path.parentPath.node.attributes?.length &&
+      !binding.path.parentPath.node.assertions?.length
+    )
+      slots.set(name, {
+        source: binding.path.parentPath.node.source.value,
+        name: exportedName(binding.path.node.imported)
+      });
+  };
+  for (const statement of program.node.body) {
+    if (
+      !t.isExportNamedDeclaration(statement) ||
+      statement.exportKind === "type" ||
+      statement.attributes?.length ||
+      statement.assertions?.length
+    )
+      continue;
+    if (t.isVariableDeclaration(statement.declaration))
+      for (const declaration of statement.declaration.declarations)
+        if (t.isIdentifier(declaration.id))
+          local(declaration.id.name, declaration.id.name);
+    for (const specifier of statement.specifiers) {
+      if (!t.isExportSpecifier(specifier) || specifier.exportKind === "type")
+        continue;
+      const name = exportedName(specifier.exported);
+      if (statement.source)
+        slots.set(name, {
+          source: statement.source.value,
+          name: specifier.local.name
+        });
+      else local(specifier.local.name, name);
+    }
+  }
+  return slots;
+}
+
 export function* analyzeExtractCalls(
   options: ExtractCallsAnalysisOptions
 ): ExtractCallsAnalysis {
@@ -1524,6 +1627,7 @@ export function* analyzeExtractCalls(
       import: Record<string, string>;
       require: Record<string, string>;
     } = { import: Object.create(null), require: Object.create(null) };
+    const liveImports = new Map<string, Set<string>>();
     const registeredReceiverPaths = new Map<string, string[][]>();
     const owner = {
       id: options.filename,
@@ -1636,6 +1740,17 @@ export function* analyzeExtractCalls(
       const id = yield* resolveImport(owner.id, source);
       const runtimeId = yield* consumerGraph.resolveImport(owner.id, source);
       if (runtimeId) resolvedSources.import[source] = runtimeId;
+      if (runtimeId && imports[source]?.length) {
+        for (const specifier of statement.node.specifiers) {
+          if (!t.isImportSpecifier(specifier)) continue;
+          const binding = owner.program.scope.getBinding(specifier.local.name);
+          if (!binding || binding.constant || !isWriteFreeImportAlias(binding))
+            continue;
+          const names = liveImports.get(runtimeId) ?? new Set<string>();
+          names.add(exportedName(specifier.imported));
+          liveImports.set(runtimeId, names);
+        }
+      }
 
       const names = id ? localTargets.get(id) : undefined;
 
@@ -1707,6 +1822,7 @@ export function* analyzeExtractCalls(
       {
         exports: Record<string, string>;
         esModule: boolean;
+        stableNamedBindings?: readonly string[];
         unknownExports?: readonly string[];
         unknownContents?: readonly string[];
         inertInvocations?: Readonly<Record<string, "call" | "construct">>;
@@ -1724,6 +1840,58 @@ export function* analyzeExtractCalls(
         closedDataPaths?: readonly string[];
       }
     > = Object.create(null);
+    const observedSlots = new Map<
+      string,
+      ReturnType<typeof exportedBindings>
+    >();
+    function* stableImport(
+      id: string,
+      name: string,
+      seen = new Set<string>()
+    ): ModuleGraphFlow<boolean> {
+      const key = JSON.stringify([id, name]);
+      if (seen.has(key) || seen.size >= 16) return false;
+      seen.add(key);
+      let slots = observedSlots.get(id);
+      if (!slots) {
+        const observed = consumerGraph.modules.get(id);
+        let program = observed?.runtimeSource ? observed.program : undefined;
+        if (!program) {
+          const view = yield {
+            kind: "load",
+            id,
+            purpose: "consumer-runtime",
+            runtimeOnly: true,
+            bindingSlotsOnly: true
+          };
+          if (
+            view &&
+            typeof view === "object" &&
+            "source" in view &&
+            view.version &&
+            createHash("sha256").update(view.source).digest("hex") ===
+              view.sourceHash
+          ) {
+            for (const file of view.watchFiles) dependencies.add(file);
+            try {
+              program = parseDependencyProgram(id, view.source);
+            } catch {
+              // An unsupported host dialect supplies no binding proof.
+            }
+          }
+        }
+        slots = program ? exportedBindings(program) : new Map();
+        observedSlots.set(id, slots);
+      }
+      const slot = slots.get(name);
+      if (!slot || slot === true) return slot === true;
+      const next = yield* consumerGraph.resolveImport(
+        id,
+        slot.source,
+        "import"
+      );
+      return !!next && (yield* stableImport(next, slot.name, seen));
+    }
     for (const id of new Set([
       ...Object.values(resolvedSources.import),
       ...Object.values(resolvedSources.require)
@@ -1740,14 +1908,23 @@ export function* analyzeExtractCalls(
         id,
         receiverPaths
       );
+      const demanded = liveImports.get(id);
+      const stableNamedBindings: string[] = [];
+      for (const name of demanded ?? []) {
+        if (yield* stableImport(id, name)) stableNamedBindings.push(name);
+      }
+      stableNamedBindings.sort();
       if (
         Object.keys(origins.exports).length ||
+        stableNamedBindings.length ||
         origins.unknownExports?.length ||
         origins.unknownContents?.length ||
         origins.readablePaths?.length ||
         origins.primitiveExports?.length
       )
-        exportOrigins[id] = origins;
+        exportOrigins[id] = stableNamedBindings.length
+          ? { ...origins, stableNamedBindings }
+          : origins;
     }
 
     // Both graphs have finished all requests. Earlier per-export snapshots
@@ -1844,6 +2021,7 @@ export function* analyzeExtractCalls(
                   {
                     exports,
                     esModule,
+                    stableNamedBindings,
                     unknownExports,
                     unknownContents,
                     inertInvocations,
@@ -1872,6 +2050,9 @@ export function* analyzeExtractCalls(
                       ];
                     })
                     .sort(),
+                  ...(stableNamedBindings?.length
+                    ? [["stableNamedBindings", stableNamedBindings]]
+                    : []),
                   ...(unknownExports?.length
                     ? [[...unknownExports].sort()]
                     : []),

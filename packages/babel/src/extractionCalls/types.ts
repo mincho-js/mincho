@@ -44,6 +44,8 @@ export interface PreparedExtractCalls {
       {
         readonly exports: Readonly<Record<string, string>>;
         readonly esModule: boolean;
+        /** Stable producer binding only. The value and its properties may mutate. */
+        readonly stableNamedBindings?: readonly string[];
         readonly unknownExports?: readonly string[];
         /** Known allocation, but properties/captures may reach another owner. */
         readonly unknownContents?: readonly string[];

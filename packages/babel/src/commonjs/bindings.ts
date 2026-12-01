@@ -42,6 +42,37 @@ export function isWriteFreeImportAlias(binding: Binding): boolean {
   );
 }
 
+export function isStableNamedImport(binding: Binding): boolean {
+  const specifier = binding.path;
+  if (
+    !isWriteFreeImportAlias(binding) ||
+    !specifier.isImportSpecifier() ||
+    !specifier.parentPath.isImportDeclaration()
+  )
+    return false;
+  const program = binding.scope.getProgramParent() as ProgramScope;
+  const data = program.minchoData;
+  const name = t.isIdentifier(specifier.node.imported)
+    ? specifier.node.imported.name
+    : specifier.node.imported.value;
+  const source = specifier.parentPath.node.source.value;
+  // The emitter creates and owns this exact export and its local import.
+  // A cloned reference still resolves to the same declaration after a crawl.
+  if (
+    source === data?.cssFile &&
+    data.imports.get(source + ":" + name)?.name === binding.identifier.name &&
+    program.getOwnBinding(binding.identifier.name) === binding
+  )
+    return true;
+  const config = data?.extractCalls;
+  const id =
+    config?.resolvedSources?.import[specifier.parentPath.node.source.value];
+  return (
+    !!id &&
+    config?.exportOrigins?.[id]?.stableNamedBindings?.includes(name) === true
+  );
+}
+
 export function staticMemberName(
   node: t.MemberExpression | t.ObjectProperty
 ): string | null {
@@ -348,6 +379,7 @@ function namespaceMutation(
 
   if (
     !binding.constant &&
+    !isStableNamedImport(binding) &&
     (proof?.immutable || (!memberWritesOnly && independentDepth === 0))
   )
     return `Reassigned binding ${binding.identifier.name}`;
