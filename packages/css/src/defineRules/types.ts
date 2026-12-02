@@ -211,6 +211,15 @@ type ResolverConditionMetadata<Expected> = Expected extends unknown
     : never
   : never;
 
+// With declared conditions, a factory can accept its own conditional field
+// and transform it before CSS sees it. A passthrough field retains the native
+// resolver metadata in its parameter type and still validates empty input.
+export type DefineRulesFactoryExpected<Field, Native> = [
+  Extract<ResolverConditionMetadata<Native>, { declaredConditions: true }>
+] extends [never]
+  ? Native
+  : Field;
+
 type ExpectedProperty<
   Expected,
   Key extends PropertyKey
@@ -357,7 +366,9 @@ type DefineRulesPropertyConditionInput<
   ResolverInput
 > = {
   base?: Value;
-  [defineRulesResolverInput]?: ResolverInput;
+  [defineRulesResolverInput]?: ResolverInput & {
+    declaredConditions: keyof Conditions extends never ? false : true;
+  };
 } & ToplevelSelectors<
   ResolveConditionableValue<Value, Conditions, ResolverInput>
 > & {

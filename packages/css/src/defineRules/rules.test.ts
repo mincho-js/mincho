@@ -262,6 +262,42 @@ describe("defineRules().rules", () => {
     void invalidInputs;
   });
 
+  it("accepts conditional factory arguments transformed into scalar resolver inputs", () => {
+    const { rules } = defineRules({
+      properties: { color: (value: string) => value.trim() },
+      conditions: { wide: { selector: "&:hover" } }
+    });
+    const factory = rules.with((form: { color: { base?: string } }) => ({
+      base: { color: form.color.base ?? "red" }
+    }));
+    expect(factory.raw({ color: {} }).base).toEqual({ color: "red" });
+    expect(factory.raw({ color: { base: "blue" } }).base).toEqual({
+      color: "blue"
+    });
+    const parent = factory({ color: {} });
+    expect(factory.extends(parent, { color: {} })()).toContain(parent());
+    expect(
+      factory
+        .multiple({
+          empty: { color: {} },
+          supplied: { color: { base: "blue" } }
+        })
+        .empty()
+    ).toBeTypeOf("string");
+
+    const typeChecks = () => {
+      // @ts-expect-error Unrecognized factory fields stay invalid.
+      factory.raw({ color: {}, other: true });
+      // @ts-expect-error The CSS result still needs a valid resolver input.
+      rules.with((_form: { color: { base?: string } }) => ({
+        base: { color: {} }
+      }));
+      // @ts-expect-error Empty direct CSS input reaches the scalar resolver unchanged.
+      rules.raw({ base: { color: {} } });
+    };
+    void typeChecks;
+  });
+
   it("evaluates local function definitions before serializing recipes", () => {
     const { rules } = defineRules({
       properties: { padding: (value: number) => value * 4 }

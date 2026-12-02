@@ -1,5 +1,8 @@
 import type { CSSRule } from "@mincho-js/transform-to-vanilla";
-import type { DefineRulesDirectCssInput } from "./types.js";
+import type {
+  DefineRulesDirectCssInput,
+  DefineRulesFactoryExpected
+} from "./types.js";
 import { rules as rootRules } from "../rules/index.js";
 import { mapValues } from "../rules/utils.js";
 import type {
@@ -164,7 +167,10 @@ type StyleInputCapture<
 > = Validate extends true
   ? {
       [Key in keyof Args & keyof Style]?: Key extends keyof Input
-        ? DefineRulesDirectCssInput<Args[Key], Input[Key]>
+        ? DefineRulesDirectCssInput<
+            Args[Key],
+            DefineRulesFactoryExpected<Style[Key], Input[Key]>
+          >
         : Args[Key];
     }
   : unknown;
@@ -173,18 +179,6 @@ type ScopedResult<Variants, Props extends PropsDefinition> = RuntimeFn<
   ResolvedVariants<Exclude<Variants, undefined>>,
   Exclude<Props, undefined>
 >;
-
-type StyleInputGate<
-  Style,
-  Input,
-  Validate extends boolean
-> = Validate extends true
-  ? [Pick<Style, keyof Style & keyof Input>] extends [
-      DefineRulesDirectCssInput<Pick<Style, keyof Style & keyof Input>, Input>
-    ]
-    ? unknown
-    : never
-  : unknown;
 
 type PatternsInputGate<
   Patterns,
@@ -240,7 +234,12 @@ interface ScopedRulesWith<
     styles: Styles &
       (Validate extends true
         ? {
-            [Key in keyof Styles]: StyleInputGate<Styles[Key], Input, true>;
+            [Key in keyof Styles]: StyleInputCapture<
+              Styles[Key],
+              Style,
+              Input,
+              true
+            >;
           }
         : unknown),
     debugId?: string
