@@ -4,6 +4,7 @@
     { "path": "../css" },
     { "path": "../preset-theme-ui" },
     { "path": "../react" },
+    { "path": "../transform-to-vanilla" },
     { "path": "../debug-log" },
     { "path": "../../configs/vite-config-custom" },
     { "path": "./tsconfig.node.json" },

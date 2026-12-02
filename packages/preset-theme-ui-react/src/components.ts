@@ -14,6 +14,7 @@ import {
   defineRules as adaptRules,
   type StyledComponent
 } from "@mincho-js/react";
+import { atRuleKeyInfo } from "@mincho-js/transform-to-vanilla";
 import type { ComponentPropsWithRef } from "react";
 
 export type Definition = {
@@ -65,6 +66,18 @@ export type ComponentGroupsInput<D extends Definition, Groups> =
           }
         : unknown)
     : never;
+
+const conditionAtRules = new Set([
+  "@layer",
+  "@supports",
+  "@media",
+  "@container"
+]);
+
+function isInlineCondition(key: string): boolean {
+  const { atRuleKey, isToplevelRules } = atRuleKeyInfo(key);
+  return isToplevelRules && conditionAtRules.has(atRuleKey);
+}
 
 // Component defaults follow Theme UI's Box and semantic primitive components.
 const primitives = {
@@ -270,6 +283,10 @@ function normalizeStockStyle(style: StyleObject): StyleObject {
     Object.entries(style).map(([key, value]) => {
       if (!isObject(value)) return [key, normalizeSourceValue(value)];
 
+      if (key.startsWith("@") && isInlineCondition(key)) {
+        return [key, normalizeStockStyle(value)];
+      }
+
       if (key === "selectors" || key.startsWith("@")) {
         return [
           key,
@@ -346,7 +363,12 @@ function resolveStyle(
   style: StyleObject,
   activePaths: readonly string[] = []
 ): StyleObject {
-  let result: StyleObject = {};
+  const entries = new Map<string, unknown>();
+  // Shortcuts expand later, so an overwritten key must occupy its last write position.
+  function write(key: string, value: unknown) {
+    entries.delete(key);
+    entries.set(key, value);
+  }
 
   for (const [key, value] of Object.entries(style)) {
     if (key === "variant") {
@@ -370,18 +392,19 @@ function resolveStyle(
         );
       }
 
-      result = {
-        ...result,
-        ...resolveStyle(source, inherited, [...activePaths, value])
-      };
-    } else if (isObject(value)) {
-      result[key] = resolveStyle(source, value, activePaths);
+      const resolved = resolveStyle(source, inherited, [...activePaths, value]);
+      for (const [name, entry] of Object.entries(resolved)) write(name, entry);
     } else {
-      result[key] = normalizeSourceValue(value);
+      write(
+        key,
+        isObject(value)
+          ? resolveStyle(source, value, activePaths)
+          : normalizeSourceValue(value)
+      );
     }
   }
 
-  return result;
+  return Object.fromEntries(entries);
 }
 
 /** Internal source boundary: raw upstream values retain native token-or-CSS fallback. */
@@ -408,6 +431,10 @@ export function compileComponents<D extends Definition>(
     return Object.fromEntries(
       Object.entries(style).map(([key, value]) => {
         if (!isObject(value)) return [key, value];
+
+        if (key.startsWith("@") && isInlineCondition(key)) {
+          return [key, raw(prepareSelectors(value))];
+        }
 
         if (key === "selectors" || key.startsWith("@")) {
           return [

@@ -133,7 +133,43 @@ describe("Theme UI component factories", () => {
     const css = JSON.stringify(emitted);
     expect(css).toContain('"color":"#111199"');
     expect(css).toContain('"color":"#171717","fontWeight":700');
-    expect(css).toContain('"color":"#996600","fontWeight":700');
+    expect(css).toContain('"fontWeight":700,"color":"#996600"');
+  });
+
+  it("expands shortcuts after positioning inherited and local declarations", () => {
+    const { Box } = createComponents(definition(), {
+      variants: {
+        parent: { px: 2, paddingLeft: 3 },
+        before: { paddingLeft: 2, variant: "variants.parent" },
+        after: { variant: "variants.parent", paddingLeft: 2 },
+        afterShortcut: { variant: "variants.parent", px: 4 }
+      }
+    });
+    const RuntimeBox = materialize(Box);
+    for (const [variant, left, right] of [
+      ["parent", 16, 8],
+      ["before", 16, 8],
+      ["after", 8, 8],
+      ["afterShortcut", 32, 32]
+    ] as const) {
+      const html = renderToStaticMarkup(<RuntimeBox variant={variant} />);
+      const classes = /class="([^"]+)"/.exec(html)![1].split(" ");
+      const selected = emitted
+        .filter(isGlobalRule)
+        .filter((entry) => classes.includes(entry.selector.slice(1)));
+      expect(selected).toContainEqual(
+        expect.objectContaining({
+          rule: {
+            "@layer": {
+              "mincho-theme-ui-variants": {
+                paddingLeft: left,
+                paddingRight: right
+              }
+            }
+          }
+        })
+      );
+    }
   });
 
   it("keeps literal primitive defaults separate from authored and themed values", () => {

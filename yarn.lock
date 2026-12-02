@@ -2575,6 +2575,7 @@ __metadata:
     "@mincho-js/debug-log": "workspace:^"
     "@mincho-js/preset-theme-ui": "workspace:^"
     "@mincho-js/react": "workspace:^"
+    "@mincho-js/transform-to-vanilla": "workspace:^"
     "@types/node": "catalog:"
     "@types/react": "catalog:"
     "@types/react-dom": "catalog:"
