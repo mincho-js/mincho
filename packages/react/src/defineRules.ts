@@ -9,6 +9,7 @@ import type {
 } from "@mincho-js/css";
 import { usesPixelUnits } from "@mincho-js/transform-to-vanilla";
 import type { ComponentProps } from "react";
+import { globalStyle } from "@vanilla-extract/css";
 import { addFunctionSerializer } from "@vanilla-extract/css/functionSerializer";
 import type { StyledComponent } from "./index.js";
 import type { $$styled } from "./runtime.js";
@@ -246,6 +247,20 @@ export function defineRules<Value extends Definition>(definition: Value) {
         ? options
         : { ...(options as object), props: normalizedProps }
     );
+
+    if (propNames.length > 0) {
+      // Custom properties inherit across elements. Bind each generated variable
+      // to its initial value here so an omitted prop uses this recipe's fallback.
+      const defaults = Object.fromEntries(
+        propNames.map((name) => [name, "initial"])
+      );
+      const variables = Object.keys(recipe.props(defaults));
+      globalStyle(`:where(.${recipe.classNames.base})`, {
+        vars: Object.fromEntries(
+          variables.map((variable) => [variable, "initial"])
+        )
+      });
+    }
 
     const component = () => {
       throw new Error(

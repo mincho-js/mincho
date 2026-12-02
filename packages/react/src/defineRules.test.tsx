@@ -398,6 +398,39 @@ describe("React defineRules adapter", () => {
     expect(strings).toMatch(/--[^:;]+:0[;"]/);
   });
 
+  it("resets private dynamic variables on the recipe class and keeps omitted props out of SSR markup", () => {
+    const emitted: Parameters<Adapter["appendCss"]>[0][] = [];
+    setAdapter({ ...mockAdapter, appendCss: (entry) => emitted.push(entry) });
+    try {
+      const { styled } = defineRules(defineCssRules({}));
+      const Box = materialize(
+        styled.div({
+          props: { width: { targets: ["width"], base: 12 } }
+        })
+      );
+      const plain = renderToStaticMarkup(<Box />);
+      const explicit = renderToStaticMarkup(
+        <Box width={24}>
+          <Box />
+        </Box>
+      );
+      const name = /style="(--[^:]+):24px"/.exec(explicit)![1];
+      const base = /class="([^" ]+)/.exec(plain)![1];
+      expect(emitted).toContainEqual(
+        expect.objectContaining({
+          type: "global",
+          selector: `:where(.${base})`,
+          rule: { vars: { [name]: "initial" } }
+        })
+      );
+      expect(plain).not.toContain("style=");
+      expect(explicit).toContain(plain);
+      expect(explicit).not.toContain("width=");
+    } finally {
+      removeAdapter();
+    }
+  });
+
   it("requires explicit strings for props combining length and unitless targets", () => {
     const { styled } = defineRules(defineCssRules({}));
     const Box = materialize(
