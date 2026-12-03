@@ -205,3 +205,113 @@ window.addEventListener("load", function () {
     await rm(profile, { recursive: true, force: true });
   }
 }
+
+/** Exercise the emitted consumer app at both sides of the System breakpoint. */
+export async function assertThemeUiBrowser(
+  consumerRoot: string
+): Promise<void> {
+  const executablePath = process.env.MINCHO_BROWSER_BINARY;
+  if (!executablePath) return;
+
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch({
+    executablePath,
+    args: ["--no-sandbox"]
+  });
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 900 }
+    });
+    const app = join(consumerRoot, "fixture", "theme-ui-react", "dist-browser");
+    await page.setContent('<div id="root"></div>');
+    await page.addStyleTag({ path: join(app, "app.css") });
+    await page.addScriptTag({ path: join(app, "app.js") });
+    await page.locator("#ratioOmitted").waitFor({ state: "attached" });
+
+    const read = (id: string) =>
+      page.locator(`#${id}`).evaluate((element) => {
+        const style = getComputedStyle(element);
+        return {
+          padding: [style.paddingLeft, style.paddingRight],
+          color: style.color,
+          ratio: style.aspectRatio,
+          width: style.width
+        };
+      });
+    const primary = "rgb(51, 51, 238)";
+    const secondary = "rgb(17, 17, 153)";
+    for (const [flat, variants, expected] of [
+      ["flat16", ["parent", "alone", "before", "beforePx"], ["16px", "8px"]],
+      ["flat8", ["after", "reversed"], ["8px", "8px"]],
+      ["flat32", ["afterPx"], ["32px", "32px"]]
+    ] as const) {
+      const { padding } = await read(flat);
+      assert.deepEqual(padding, expected, flat);
+      for (const variant of variants)
+        assert.deepEqual((await read(variant)).padding, padding, variant);
+    }
+
+    for (const [id, ratio, width] of [
+      ["ratioNumeric", "1.5 / 1", "24px"],
+      ["ratioParent", "2 / 1", "36px"],
+      ["ratioOmitted", "1.5 / 1", "12px"],
+      ["ratioSibling", "3 / 2", "16px"],
+      ["ratioDecimal", "1.5 / 1"],
+      ["ratioStringFallback", "3 / 2"],
+      ["ratioDecimalFallback", "1.5 / 1"],
+      ["reactRatio", "1.5 / 1"]
+    ] as const) {
+      const computed = await read(id);
+      assert.equal(computed.ratio, ratio, id);
+      if (width) assert.equal(computed.width, width, id);
+    }
+
+    for (const wide of [true, false]) {
+      await page.setViewportSize({ width: wide ? 1280 : 375, height: 900 });
+      assert.deepEqual(
+        await page.evaluate(() => [
+          matchMedia("(min-width: 64em)").matches,
+          CSS.supports("display", "grid"),
+          CSS.supports("display", "mincho-unsupported")
+        ]),
+        [wide, true, false]
+      );
+      for (const [id, left, right] of [
+        ["inline", "16px", "16px"],
+        ["grouped", "16px", "16px"],
+        ["named", "16px", "16px"],
+        ["responsive", "32px", "32px"],
+        ["falseQuery", "4px", "4px"],
+        ["inlineLast", "32px", "16px"],
+        ["groupedLast", "16px", "16px"]
+      ] as const) {
+        const computed = await read(id);
+        assert.deepEqual(
+          computed.padding,
+          wide ? [left, right] : ["4px", "4px"],
+          id
+        );
+        assert.equal(
+          computed.color,
+          wide && ["inline", "grouped", "named", "responsive"].includes(id)
+            ? primary
+            : secondary,
+          id
+        );
+      }
+      for (const id of ["hoverInline", "hoverGrouped"]) {
+        await page.mouse.move(0, 0);
+        assert.equal((await read(id)).color, secondary, id);
+        await page.locator(`#${id}`).hover();
+        assert.equal((await read(id)).color, wide ? primary : secondary, id);
+        await page.mouse.move(0, 0);
+        assert.equal((await read(id)).color, secondary, id);
+      }
+    }
+    console.log(
+      "[package-contract] Theme UI computed variant order, query and hover branches, and dynamic aspect ratios passed"
+    );
+  } finally {
+    await browser.close();
+  }
+}

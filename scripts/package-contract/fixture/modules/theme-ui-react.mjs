@@ -137,6 +137,31 @@ for (const jsxDev of [false, true]) {
   checkExports(code, css, jsxDev ? "development" : "production");
 }
 
+// The consumer owns the build and stylesheet resolution. The repository runner
+// opens the resulting app in Chromium using its own browser tooling.
+if (process.env.MINCHO_BROWSER_BINARY) {
+  await buildWithMincho({
+    absWorkingDir: root,
+    stdin: {
+      contents: `import {createRoot} from "react-dom/client";
+        import {createElement} from "react";
+        import {BoundaryCases} from "./entry.tsx";
+        import "@mincho-js/preset-theme-ui/styles.css";
+        createRoot(document.getElementById("root")).render(createElement(BoundaryCases));`,
+      resolveDir: root,
+      sourcefile: "browser-entry.js"
+    },
+    outfile: join(root, "dist-browser/app.js"),
+    platform: "browser",
+    format: "iife",
+    bundle: true,
+    define: { "process.env.NODE_ENV": '"production"' },
+    jsx: "automatic",
+    jsxImportSource: source,
+    mincho: { extractCalls, jsxCssProp }
+  });
+}
+
 console.log(
   "[package-contract] Theme UI React: pure ESM/CJS config, component variants, scoped JSX, Vite/esbuild production/development runtimes passed"
 );
@@ -173,9 +198,9 @@ function checkExports(code, css, nodeEnv = "production") {
             return require(specifier);
           }
         });
-        const { App, vars } = module.exports;
+        const { App, BoundaryCases, vars } = module.exports;
         const html = renderToStaticMarkup(createElement(App));
-        process.stdout.write(JSON.stringify({ html, vars }));
+        process.stdout.write(JSON.stringify({ html, boundary: renderToStaticMarkup(createElement(BoundaryCases)), vars }));
       `
     ],
     {
@@ -187,7 +212,23 @@ function checkExports(code, css, nodeEnv = "production") {
   assert.ifError(probe.error);
   assert.equal(probe.status, 0, probe.stderr);
 
-  const { html, vars } = JSON.parse(probe.stdout);
+  const { html, boundary, vars } = JSON.parse(probe.stdout);
+  const element = (id) => {
+    const tag = boundary.match(
+      new RegExp('<div[^>]*\\bid="' + id + '"[^>]*>')
+    )?.[0];
+    assert.ok(tag, id);
+    return tag;
+  };
+  const numeric = element("ratioNumeric");
+  const variable = numeric.match(/(--[^:;"]+):1\.5(?:;|")/)?.[1];
+  assert.ok(variable, numeric);
+  assert.match(numeric, /--[^:;"]+:24px(?:;|")/);
+  assert.doesNotMatch(numeric, / (?:ratio|width)=/);
+  assert.doesNotMatch(element("ratioOmitted"), / style=/);
+  assert.ok(
+    css.replace(/\s+/g, "").includes(`aspect-ratio:var(${variable},1.5)`)
+  );
   assert.match(html, /Documentation/);
   assert.match(html, /href="\/docs"/);
   assert.doesNotMatch(html, /\b(?:css|tone|variant)=/);
@@ -209,13 +250,13 @@ function checkExports(code, css, nodeEnv = "production") {
   assert.ok(layers.has(baseLayer) && layers.has(variantLayer));
   assert.ok(layers.get(baseLayer) < layers.get(variantLayer));
 
-  const declarations = (id) => {
-    const element = html.match(new RegExp(`<[^>]+\\bid="${id}"[^>]*>`))?.[0];
+  const declarations = (id, markup = html, pseudo = "") => {
+    const element = markup.match(new RegExp(`<[^>]+\\bid="${id}"[^>]*>`))?.[0];
     assert.ok(element, `Missing rendered component: ${id}`);
     const className = element.match(/class="([^"]+)"/)?.[1];
     assert.ok(className, `Missing class for component: ${id}`);
     const classes = new Set(className.split(/\s+/));
-    return declarationsForClasses(cssRoot, classes);
+    return declarationsForClasses(cssRoot, classes, pseudo);
   };
   const expectValue = (values, property, expected, active) => {
     const winner = winningDeclaration(
@@ -282,6 +323,26 @@ function checkExports(code, css, nodeEnv = "production") {
   assert.equal(responsive.layer, variantLayer);
   assert.equal(responsive.conditions.length, 1);
 
+  for (const id of ["hoverInline", "hoverGrouped"]) {
+    const hovered = declarations(id, boundary, ":hover").get("color") ?? [];
+    assert.ok(
+      hovered.some(
+        ({ value, layer, conditions }) =>
+          value === vars.colors.primary &&
+          layer === variantLayer &&
+          conditions.some(
+            ({ name, params }) =>
+              name === "media" && /min-width:\s*64em/.test(params)
+          ) &&
+          conditions.some(
+            ({ name, params }) =>
+              name === "supports" && /display:\s*grid/.test(params)
+          )
+      ),
+      `Missing query-owned hover color for ${id}`
+    );
+  }
+
   const rootVariant = declarations("root-variant");
   expectValue(rootVariant, "color", vars.colors.primary);
   expectValue(rootVariant, "font-family", vars.fonts.heading);
@@ -293,13 +354,13 @@ function checkExports(code, css, nodeEnv = "production") {
   expectValue(recipe, "padding-right", vars.space[1]);
 }
 
-function declarationsForClasses(root, classes) {
+function declarationsForClasses(root, classes, pseudo) {
   const values = new Map();
   root.walkRules((rule) => {
     if (
       !rule.selectors.some((selector) => {
-        const match = selector.match(/^\.([\w-]+)$/);
-        return match && classes.has(match[1]);
+        const match = selector.match(/^\.([\w-]+)(:hover)?$/);
+        return match && (match[2] ?? "") === pseudo && classes.has(match[1]);
       })
     ) {
       return;

@@ -36,6 +36,118 @@ const labelClass = css({ color: "primary" });
 const baseClass = base.css({ color: "text" });
 const darkClass = dark.css({ color: "text" });
 
+const alternate = { px: 1, color: "secondary" } as const;
+const responsive = { px: { base: 3, _lg: 4 }, color: "primary" } as const;
+const active = { px: 3, color: "primary" } as const;
+const hover = { color: { _hover: "primary" } } as const;
+
+const { Box } = system.components({
+  variants: {
+    parent: { px: 2, paddingLeft: 3 },
+    alone: { variant: "variants.parent" },
+    before: { paddingLeft: 2, variant: "variants.parent" },
+    after: { variant: "variants.parent", paddingLeft: 2 },
+    beforePx: { px: 4, variant: "variants.parent" },
+    afterPx: { variant: "variants.parent", px: 4 },
+    reversed: { paddingLeft: 3, px: 2 },
+    flat16: { paddingLeft: 3, paddingRight: 2 },
+    flat8: { paddingLeft: 2, paddingRight: 2 },
+    flat32: { paddingLeft: 4, paddingRight: 4 },
+    inline: { ...alternate, _lg: { "@supports (display: grid)": active } },
+    grouped: {
+      ...alternate,
+      _lg: { "@supports": { "(display: grid)": active } }
+    },
+    named: { ...alternate, _lg: active },
+    falseQuery: {
+      ...alternate,
+      _lg: { "@supports (display: mincho-unsupported)": active }
+    },
+    responsive: {
+      ...alternate,
+      _lg: { "@supports (display: grid)": responsive }
+    },
+    hoverInline: { ...alternate, _lg: { "@supports (display: grid)": hover } },
+    hoverGrouped: {
+      ...alternate,
+      _lg: { "@supports": { "(display: grid)": hover } }
+    },
+    inlineLast: {
+      ...alternate,
+      _lg: {
+        "@supports": { "(display: grid)": { px: 3 } },
+        "@supports (display: grid)": { paddingLeft: 4 }
+      }
+    },
+    groupedLast: {
+      ...alternate,
+      _lg: {
+        "@supports (display: grid)": { paddingLeft: 4 },
+        "@supports": { "(display: grid)": { px: 3 } }
+      }
+    }
+  }
+});
+
+const Ratio = styled.div({
+  props: {
+    ratio: { targets: ["aspectRatio"], base: 1.5 },
+    width: { targets: ["width"], base: 12 }
+  }
+});
+const StringRatio = styled.div({
+  props: {
+    ratio: { targets: ["aspectRatio"], base: "3 / 2" }
+  }
+});
+const DecimalRatio = styled.div({
+  props: {
+    ratio: { targets: ["aspectRatio"], base: "1.5" }
+  }
+});
+
+export function BoundaryCases() {
+  const variants = [
+    "parent",
+    "alone",
+    "before",
+    "after",
+    "beforePx",
+    "afterPx",
+    "reversed",
+    "flat16",
+    "flat8",
+    "flat32",
+    "inline",
+    "grouped",
+    "named",
+    "falseQuery",
+    "responsive",
+    "hoverInline",
+    "hoverGrouped",
+    "inlineLast",
+    "groupedLast"
+  ] as const;
+  return (
+    <section className={systemClass}>
+      {variants.map((variant) => (
+        <Box key={variant} id={variant} variant={variant}>
+          {variant}
+        </Box>
+      ))}
+      <Ratio id="ratioNumeric" ratio={1.5} width={24} />
+      <Ratio id="ratioParent" ratio={2} width={36}>
+        <Ratio id="ratioOmitted" />
+        <Ratio id="ratioSibling" ratio="3 / 2" width={16} />
+      </Ratio>
+      <Ratio id="ratioDecimal" ratio="1.5" />
+      <StringRatio id="ratioStringFallback" />
+      <DecimalRatio id="ratioDecimalFallback" />
+      <div id="reactRatio" style={{ aspectRatio: 1.5 }} />
+    </section>
+  );
+}
+
 export function App() {
   return (
     <main className={systemClass} css={{ p: 2, bg: "background" }}>
