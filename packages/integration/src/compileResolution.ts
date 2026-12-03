@@ -1,9 +1,13 @@
-import { realpath } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { effectiveLoader } from "./scriptLoaders.js";
+import Module, { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import defaultEsbuild, {
   type BuildOptions,
   type Metafile,
   type OnResolveArgs,
+  type OnResolveResult,
   type Plugin,
   type ResolveResult
 } from "esbuild";
@@ -19,7 +23,13 @@ import { internalStripStaticCssEvalRequestQuery } from "./staticCssEvalUtils.js"
 // exposes the optional host alias and resolved-import inputs.
 type ResolverOptions = Pick<
   CompileOptions,
-  "cwd" | "esbuild" | "externals" | "filePath" | "loader"
+  | "cwd"
+  | "esbuild"
+  | "externals"
+  | "filePath"
+  | "format"
+  | "loader"
+  | "readFile"
 > & {
   alias?: BuildOptions["alias"];
   resolvedImports?: Readonly<Record<string, string>>;
@@ -45,10 +55,21 @@ interface ResolutionIdentity {
 
 export interface CompileResolutionManifest {
   readonly version: 1;
+  readonly format?: "esm";
+  readonly fileScopeRuntime?: string;
   readonly records: readonly {
     readonly request: ResolutionRequest;
     readonly result: ResolutionIdentity;
   }[];
+}
+
+/** An injected build or context may change output, call hooks or resolve differently. */
+export function isNativeChildCompiler({ esbuild }: ResolverOptions): boolean {
+  return (
+    !esbuild ||
+    (esbuild.build === defaultEsbuild.build &&
+      esbuild.context === defaultEsbuild.context)
+  );
 }
 
 /** Compilation and proof replay must use the same native resolver settings. */
@@ -58,6 +79,10 @@ export function compilationResolutionOptions(
   return {
     absWorkingDir: options.cwd ?? process.cwd(),
     platform: "node",
+    // Preserve unspecified native defaults if a wrapper changes the platform.
+    ...(options.format || isNativeChildCompiler(options)
+      ? { format: options.format ?? "cjs" }
+      : {}),
     external: [
       "@vanilla-extract",
       "@mincho-js/css",
@@ -68,21 +93,287 @@ export function compilationResolutionOptions(
   };
 }
 
-export function resolvedImportPlugin(options: ResolverOptions): Plugin[] {
+export function entryImportMapping(
+  options: ResolverOptions,
+  { path, importer, namespace }: OnResolveArgs
+): string | undefined {
   const mappings = options.resolvedImports;
-  if (!mappings) return [];
+  if (
+    (!namespace || namespace === "file") &&
+    importer === options.filePath &&
+    mappings &&
+    Object.hasOwn(mappings, path)
+  )
+    return mappings[path];
+}
+
+function isRuntimeFileScope(args: OnResolveArgs, target: string): boolean {
+  try {
+    return target === createRequire(args.importer).resolve(args.path);
+  } catch {
+    // A host may provide a replacement even when the official module is absent.
+    return false;
+  }
+}
+
+// Probe the package export without the child compiler's external rule or host
+// redirects. No module is loaded. The result may preserve an ESM external,
+// but cannot grant the CommonJS evaluator a producer facade.
+async function nativeFileScopeImport(
+  build: Parameters<Plugin["setup"]>[0],
+  args: OnResolveArgs,
+  nodeDefaults: boolean
+): Promise<string | undefined> {
+  let target: string | undefined;
+  await build.esbuild.build({
+    platform: "node",
+    absWorkingDir: args.resolveDir,
+    // An explicit conditions list suppresses esbuild's automatic "module"
+    // condition; the native Node import and the bundler can select different
+    // public files from the same conditional export.
+    conditions: nodeDefaults ? [] : build.initialOptions.conditions,
+    mainFields: nodeDefaults ? ["main"] : build.initialOptions.mainFields,
+    tsconfigRaw: {},
+    stdin: { contents: "" },
+    write: false,
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "mincho:native-file-scope-import",
+        setup(probe) {
+          probe.onStart(async () => {
+            const result = await probe.resolve(args.path, {
+              importer: args.importer,
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              namespace: "file"
+            });
+            if (
+              !result.errors.length &&
+              !result.external &&
+              result.namespace === "file"
+            )
+              target = result.path;
+          });
+        }
+      }
+    ]
+  });
+  return target;
+}
+
+// This metadata only drives watches. The native resolver above decides whether
+// the export selects the mapped file. Resolve the package from the issuer, even
+// if its exported file is under a nested package scope or is itself a symlink.
+async function fileScopeManifest(issuer: string): Promise<string | undefined> {
+  const name = "@vanilla-extract/css";
+  const pnp = (
+    Module as typeof Module & {
+      findPnpApi?(issuer: string): {
+        resolveToUnqualified(name: string, issuer: string): string | null;
+      } | null;
+    }
+  ).findPnpApi?.(issuer);
+  if (pnp) {
+    try {
+      const directory = pnp.resolveToUnqualified(name, issuer);
+      if (directory) return join(directory, "package.json");
+    } catch {
+      // The mapping may replace an undeclared package.
+    }
+    return;
+  }
+  // A package self-reference is resolved before installed dependencies.
+  for (let dir = dirname(issuer); ; dir = dirname(dir)) {
+    const file = join(dir, "package.json");
+    const bytes = await readFile(file, "utf8").catch(() => undefined);
+    if (bytes !== undefined) {
+      try {
+        const pkg = JSON.parse(bytes.replace(/^\uFEFF/, ""));
+        if (pkg.name === name && pkg.exports) return file;
+      } catch {
+        /* Native resolution supplies any diagnostic. */
+      }
+      break;
+    }
+    if (dir === dirname(dir)) break;
+  }
+  for (const dir of createRequire(issuer).resolve.paths(name) ?? []) {
+    const file = join(dir, name, "package.json");
+    if (
+      await stat(file).then(
+        (s) => s.isFile(),
+        () => false
+      )
+    )
+      return file;
+  }
+}
+
+function mappedEsmNeedsChild(
+  path: string,
+  args: OnResolveArgs,
+  { define, loader, platform }: BuildOptions,
+  readerOwnsSource: boolean
+): boolean {
+  const type = args.with?.type;
+  return (
+    readerOwnsSource ||
+    platform !== "node" ||
+    Object.keys(define ?? {}).length > 0 ||
+    type === "text" ||
+    type === "bytes" ||
+    type === "json" ||
+    /[.](?:jsx|tsx)$/.test(path) ||
+    (!!loader &&
+      Object.keys(loader).some((ext) => path.endsWith(ext)) &&
+      (!/[.](?:cjs|mjs|js)$/.test(path) ||
+        effectiveLoader(path, loader) !== "js"))
+  );
+}
+
+export interface MappedScopeSelection {
+  result: OnResolveResult;
+  publicExport: boolean;
+  fileScopeRuntime?: string;
+}
+
+export function resolvedImportPlugin(
+  options: ResolverOptions,
+  officialFileScope?: (args: OnResolveArgs) => OnResolveResult | undefined,
+  selectMappedScope?: (
+    args: OnResolveArgs,
+    selection: MappedScopeSelection
+  ) => OnResolveResult | undefined,
+  readerOwnsSource = !!options.readFile
+): Plugin[] {
+  if (!options.resolvedImports) return [];
   return [
     {
       name: "mincho:resolved-imports",
       setup(build) {
-        build.onResolve({ filter: /.*/ }, async ({ path, importer }) =>
-          importer === options.filePath && Object.hasOwn(mappings, path)
-            ? { path: await canonicalFilePath(mappings[path]!) }
-            : undefined
-        );
+        // The build's proof probe and emitted edge must select the same target,
+        // including when a host mapping points through a symlink.
+        const targets = new Map<string, Promise<string>>();
+        // The exact host mapping has one target for this API and entry.
+        let manifest: Promise<string | undefined> | undefined;
+        let exportedImport: Promise<boolean> | undefined;
+        build.onStart(() => {
+          manifest = undefined;
+          exportedImport = undefined;
+          targets.clear();
+        });
+        build.onResolve({ filter: /.*/ }, async (args) => {
+          const mapping = entryImportMapping(options, args);
+          if (mapping === undefined) return;
+          let target = targets.get(mapping);
+          if (!target) {
+            target = canonicalFilePath(mapping);
+            targets.set(mapping, target);
+          }
+          const path = await target;
+          // A resolution-only query names the selected file at runtime. It
+          // neither bundles that file nor acquires a producer facade.
+          if (args.kind === "require-resolve") return { path, external: true };
+          if (args.path === "@vanilla-extract/css/fileScope") {
+            const esmImport =
+              args.kind === "import-statement" ||
+              args.kind === "dynamic-import";
+            const runtime = isRuntimeFileScope(args, path);
+            const mappedResult = async (
+              external: boolean,
+              publicExport: boolean
+            ) => {
+              manifest ??= fileScopeManifest(args.importer);
+              const metadata = await manifest;
+              const watchFiles = metadata ? [metadata] : [];
+              const result = external
+                ? {
+                    path: pathToFileURL(path).href,
+                    external: true,
+                    watchFiles: [...watchFiles, path]
+                  }
+                : { path, watchFiles };
+              return selectMappedScope
+                ? selectMappedScope(args, {
+                    result,
+                    publicExport,
+                    fileScopeRuntime:
+                      runtime &&
+                      !external &&
+                      !Object.keys(args.with ?? {}).length
+                        ? path
+                        : undefined
+                  })
+                : result;
+            };
+            if (runtime) {
+              const facade = officialFileScope?.(args);
+              if (facade) return facade;
+              if (!esmImport) return { path, external: true };
+            } else {
+              if (!esmImport || build.initialOptions.format !== "esm")
+                return { path };
+              // A private replacement stays the mapped file. Only a public
+              // package export participates in the native fileScope fallback.
+              exportedImport ??= (async () =>
+                path === (await nativeFileScopeImport(build, args, true)) ||
+                path === (await nativeFileScopeImport(build, args, false)))();
+              if (!(await exportedImport)) return mappedResult(false, false);
+            }
+            // A caller reader or loader owns the actual source. A Node file URL
+            // can preserve a native namespace only in a Node child.
+            const childFile =
+              esmImport &&
+              build.initialOptions.format === "esm" &&
+              mappedEsmNeedsChild(
+                path,
+                args,
+                build.initialOptions,
+                readerOwnsSource
+              );
+            return mappedResult(!childFile, true);
+          }
+          return { path };
+        });
       }
     }
   ];
+}
+
+/** Let a later SDK file loader handle the native private role before our Babel fallback. */
+export function deferHostRoleLoads(
+  hasLaterPlugins: () => boolean,
+  deferLoad: (file: string) => void
+): Plugin {
+  return {
+    name: "mincho:variant-host-loader",
+    setup(build) {
+      // Preserve existing priority for a late SDK role loader.
+      build.onResolve(
+        { filter: /^#mincho-variant-role$/, namespace: "file" },
+        (args) => {
+          if (!hasLaterPlugins() || !args.importer) return;
+          try {
+            const from = createRequire(args.importer);
+            const entry = from.resolve("@mincho-js/css");
+            const role = from.resolve(args.path);
+            const root = dirname(dirname(entry));
+            if (role !== join(dirname(entry), "runtime/variantRole.cjs"))
+              return;
+            for (const file of [
+              role,
+              join(root, "esm/runtime/variantRole.mjs")
+            ])
+              deferLoad(file);
+          } catch {
+            /* Native resolution determines the result. */
+          }
+          return undefined;
+        }
+      );
+    }
+  };
 }
 
 async function resolutionIdentity(
@@ -112,10 +403,12 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
   >();
   let unknown = false;
   let started = false;
+  let esm = false;
   const context = compilationResolutionOptions(options);
   const contextKeys = [
     ...Object.keys(context),
     "conditions",
+    "define",
     "mainFields",
     "nodePaths",
     "packages",
@@ -132,6 +425,7 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
     setup(build) {
       build.onStart(() => {
         started = true;
+        esm = build.initialOptions.format === "esm";
         if (signature(build.initialOptions) !== expectedContext) unknown = true;
       });
       build.onResolve({ filter: /.*/ }, async (args) => {
@@ -184,6 +478,7 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
   };
   return {
     plugin,
+    isProbe: (args: OnResolveArgs) => args.pluginData === resolving,
     /** Only the native resolver and our exact host mappings have replay semantics. */
     observePlugin(candidate: Plugin): Plugin {
       return {
@@ -199,7 +494,10 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
         }
       };
     },
-    finish(metafile?: Metafile): CompileResolutionManifest | undefined {
+    finish(
+      metafile?: Metafile,
+      fileScopeRuntime?: string
+    ): CompileResolutionManifest | undefined {
       if (!started || unknown || !metafile) return;
       const cwd = options.cwd ?? process.cwd();
       const synthetic = new Set([
@@ -296,6 +594,8 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
       }
       return {
         version: 1,
+        ...(esm ? { format: "esm" as const } : {}),
+        ...(fileScopeRuntime ? { fileScopeRuntime } : {}),
         records: [...records]
           .sort(([a], [b]) => a.localeCompare(b))
           .map(([, record]) => record)
@@ -307,15 +607,18 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
 /** Re-run the native resolver, including its unsuccessful higher-priority lookups. */
 export async function validateCompileResolutions(
   options: ResolverOptions,
-  manifest: CompileResolutionManifest | undefined
+  manifest: CompileResolutionManifest | undefined,
+  readerOwnsSource = !!options.readFile
 ): Promise<boolean> {
   if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.records))
     return false;
+  if ((manifest.format ?? "cjs") !== (options.format ?? "cjs")) return false;
   if (!manifest.records.length) return true;
   const esbuild = options.esbuild ?? defaultEsbuild;
   if (typeof esbuild.context !== "function") return false;
   return measureCompilationPhase("compile-resolution-validate", async () => {
     let valid = true;
+    let fileScopeRuntime: string | undefined;
     const context = await esbuild.context({
       ...compilationResolutionOptions(options),
       stdin: {
@@ -327,7 +630,16 @@ export async function validateCompileResolutions(
       write: false,
       logLevel: "silent",
       plugins: [
-        ...resolvedImportPlugin(options),
+        ...resolvedImportPlugin(
+          options,
+          undefined,
+          (_args, selected) => {
+            if (selected.fileScopeRuntime)
+              fileScopeRuntime = selected.fileScopeRuntime;
+            return selected.result;
+          },
+          readerOwnsSource
+        ),
         {
           name: "mincho:compile-resolution-validation",
           setup(build) {
@@ -352,6 +664,9 @@ export async function validateCompileResolutions(
     } finally {
       await context.dispose();
     }
+    // A mapped file can stay in the child while a change to the issuer's
+    // require export changes whether it needs its own producer wrapper.
+    valid &&= fileScopeRuntime === manifest.fileScopeRuntime;
     recordCompilationDiagnostic("compile-resolution-probes", {
       count: manifest.records.length,
       valid

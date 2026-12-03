@@ -2,8 +2,8 @@ import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { pathToFileURL } from "node:url";
-import { afterEach, expect, it } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, assert, expect, it } from "vitest";
 
 const roots: string[] = [];
 
@@ -80,16 +80,30 @@ it.each(
         await readFile(join(root, "reports/build.json"), "utf8")
       ) as {
         builds: Array<{
-          events: Array<{ phase: string; detail?: { key?: string } }>;
+          events: Array<{
+            phase: string;
+            detail?: { key?: string; retained?: boolean };
+          }>;
         }>;
       };
 
+      const events = report.builds.flatMap((build) => build.events);
+      const keys = (phase: string, retainedOnly = false) =>
+        events.flatMap((event) =>
+          event.phase === phase &&
+          event.detail?.key &&
+          (!retainedOnly || event.detail.retained === true)
+            ? [event.detail.key]
+            : []
+        );
+
       return {
         files: JSON.parse(stdout) as Array<[string, string]>,
-        hits: report.builds
-          .flatMap((build) => build.events)
-          .filter((event) => event.phase === "cache-hit")
-          .map((event) => event.detail?.key)
+        hits: keys("cache-hit"),
+        created: keys("cache-created"),
+        retained: keys("cache-created", true),
+        diskWrites: keys("disk-cache-write"),
+        diskHits: keys("disk-cache-hit")
       };
     };
 
@@ -99,12 +113,19 @@ it.each(
     expect(warm.files).toEqual(cold.files);
 
     if (persistent) {
-      expect(warm.hits, "validated transform and sidecar hits").toEqual(
-        expect.arrayContaining([
-          expect.stringMatching(/^transform:/),
-          expect.stringMatching(/^compile-v11-css-origins:/)
-        ])
-      );
+      for (const family of [/^transform:/, /^compile-v\d+-[^:]+:/]) {
+        const coldKeys = cold.created.filter((key) => family.test(key));
+        expect(
+          coldKeys,
+          `cold creations for ${family} among ${cold.created.join(", ")}`
+        ).toHaveLength(1);
+        const [key] = coldKeys;
+        expect(cold.retained, `cold build retained ${key}`).toContain(key);
+        expect(cold.diskWrites, `cold build wrote ${key}`).toContain(key);
+        expect(warm.diskHits, `new process loaded ${key}`).toContain(key);
+        expect(warm.hits, `new process reused ${key}`).toContain(key);
+        expect(warm.created, `warm build recreated ${key}`).not.toContain(key);
+      }
     } else {
       expect(warm.hits).toEqual([]);
     }
@@ -124,8 +145,15 @@ it.each(
     const changed = await run();
 
     expect(changed.files).not.toEqual(warm.files);
-    expect(changed.files.find(([path]) => path.endsWith(".png"))?.[1]).toBe(
-      "modified asset"
+    const changedPng = changed.files.find(([path]) => path.endsWith(".png"));
+    expect(changedPng?.[1]).toBe("modified asset");
+    const changedCss = changed.files.find(([path]) => path.endsWith(".css"));
+    const imageUrl = changedCss?.[1].match(
+      /\bbackground-image:\s*url\(\s*["']?([^"')\s]+)["']?\s*\)/
+    )?.[1];
+    assert(changedCss && imageUrl, "edited CSS has a background-image URL");
+    expect(fileURLToPath(new URL(imageUrl, pathToFileURL(changedCss[0])))).toBe(
+      changedPng?.[0]
     );
   },
   90_000

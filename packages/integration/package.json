@@ -60,8 +60,8 @@
     "clean": "yarn g:clean",
     "build": "yarn g:build",
     "build:watch": "yarn g:build-watch",
-    "coverage": "yarn g:coverage",
-    "test": "(node -e \"process.exit(process.env.TURBO_HASH ? 0 : 1)\" || yarn build) && yarn g:test",
+    "coverage": "(node -e \"process.exit(process.env.TURBO_HASH ? 0 : 1)\" || yarn run -T task build --filter=@mincho-js/integration) && yarn g:coverage",
+    "test": "(node -e \"process.exit(process.env.TURBO_HASH ? 0 : 1)\" || yarn run -T task build --filter=@mincho-js/integration) && yarn g:test",
     "lint": "yarn g:lint",
     "fix": "yarn g:fix",
     "check": "yarn g:check"
