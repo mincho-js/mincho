@@ -203,7 +203,11 @@ export function defineRules<Value extends Definition>(definition: Value) {
           ? [[prop, { targets: [prop] }]]
           : Object.entries(prop);
       const normalized = entries.map(([name, value]) => {
-        const units = new Set(value?.targets.map(usesPixelUnits));
+        const units = new Set(
+          value?.targets.map(
+            (target) => target !== "aspectRatio" && usesPixelUnits(target)
+          )
+        );
         const unit = units.has(true)
           ? units.has(false)
             ? "mixed"

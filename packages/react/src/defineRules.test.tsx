@@ -370,6 +370,7 @@ describe("React defineRules adapter", () => {
       props: [
         "width",
         "opacity",
+        "aspectRatio",
         { space: { targets: ["paddingLeft", "paddingRight"] } }
       ]
     });
@@ -381,12 +382,13 @@ describe("React defineRules adapter", () => {
 
     const Box = materialize(Compiled);
     const markup = renderToStaticMarkup(
-      <Box width={12} opacity={0.5} space={4} />
+      <Box width={12} opacity={0.5} aspectRatio={1.5} space={4} />
     );
 
     expect(markup).toMatch(/--[^:;]+:12px/);
     expect(markup).toMatch(/--[^:;]+:0.5/);
     expect(markup).toMatch(/--[^:;]+:4px/);
+    expect(markup).toMatch(/--[^:;]+:1\.5[;"]/);
     expect(markup).not.toContain("width=");
     expect(markup).not.toContain("space=");
 
@@ -431,20 +433,25 @@ describe("React defineRules adapter", () => {
     }
   });
 
-  it("requires explicit strings for props combining length and unitless targets", () => {
-    const { styled } = defineRules(defineCssRules({}));
-    const Box = materialize(
-      styled.div({ props: { amount: { targets: ["width", "opacity"] } } })
-    );
+  it.each(["opacity", "aspectRatio"] as const)(
+    "requires explicit strings for width combined with %s",
+    (target) => {
+      const { styled } = defineRules(defineCssRules({}));
+      const Box = materialize(
+        styled.div({ props: { amount: { targets: ["width", target] } } })
+      );
 
-    expect(() => renderToStaticMarkup(<Box amount={12} />)).toThrow(
-      /amount.*length and unitless.*string/
-    );
-    expect(renderToStaticMarkup(<Box amount="inherit" />)).toMatch(
-      /--[^:;]+:inherit/
-    );
-    expect(renderToStaticMarkup(<Box amount={0} />)).toMatch(/--[^:;]+:0[;"]/);
-  });
+      expect(() => renderToStaticMarkup(<Box amount={12} />)).toThrow(
+        /amount.*length and unitless.*string/
+      );
+      expect(renderToStaticMarkup(<Box amount="inherit" />)).toMatch(
+        /--[^:;]+:inherit/
+      );
+      expect(renderToStaticMarkup(<Box amount={0} />)).toMatch(
+        /--[^:;]+:0[;"]/
+      );
+    }
+  );
 
   it.each([
     ["length to unitless", ["width"], ["opacity"], 0.25, 0.5, ""],
@@ -501,6 +508,7 @@ describe("React defineRules adapter", () => {
           opacity: { targets: ["opacity"], base: 0.5 },
           lineHeight: { targets: ["lineHeight"], base: 1.5 },
           fontWeight: { targets: ["fontWeight"], base: 600 },
+          ratio: { targets: ["aspectRatio"], base: 1.5 },
           top: { targets: ["top"], base: 0 },
           zero: { targets: ["height", "flexGrow"], base: 0 },
           mixed: { targets: ["minHeight", "zIndex"], base: "inherit" },
@@ -521,6 +529,7 @@ describe("React defineRules adapter", () => {
         expect(declaration.rule).toEqual(
           expect.objectContaining({
             width: expect.stringMatching(/, 12px\)$/),
+            aspectRatio: expect.stringMatching(/, 1\.5\)$/),
             paddingLeft: expect.stringMatching(/, 4px\)$/),
             paddingRight: expect.stringMatching(/, 4px\)$/),
             opacity: expect.stringMatching(/, 0\.5\)$/),
