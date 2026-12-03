@@ -70,11 +70,14 @@ export type DefineRulesPatternOptions<
   }>;
 };
 
+// Recipe validation checks the authored shape, including readonly resolver arrays.
+type RecipeInput<Value, Input> = DefineRulesDirectCssInput<Value, Input, true>;
+
 type ValidatedStyle<Style, Input> = Style extends (
   ...args: infer Args
 ) => infer Result
-  ? (...args: Args) => DefineRulesDirectCssInput<Result, Input>
-  : DefineRulesDirectCssInput<Style, Input>;
+  ? (...args: Args) => RecipeInput<Result, Input>
+  : RecipeInput<Style, Input>;
 
 type ValidatedVariantValues<Values, Input> = {
   [Value in keyof Values]: ValidatedStyle<Values[Value], Input>;
@@ -106,7 +109,7 @@ type ValidatedPattern<Options, Input> = {
       : Key extends "compoundVariants"
         ? ValidatedCompounds<Options[Key], Input>
         : Key extends keyof Input
-          ? DefineRulesDirectCssInput<Options[Key], Input[Key]>
+          ? RecipeInput<Options[Key], Input[Key]>
           : Options[Key];
 };
 
@@ -167,7 +170,7 @@ type StyleInputCapture<
 > = Validate extends true
   ? {
       [Key in keyof Args & keyof Style]?: Key extends keyof Input
-        ? DefineRulesDirectCssInput<
+        ? RecipeInput<
             Args[Key],
             DefineRulesFactoryExpected<Style[Key], Input[Key]>
           >

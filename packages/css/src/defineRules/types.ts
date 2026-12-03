@@ -251,23 +251,37 @@ type DefineRulesAllowsEmptyInput<Args, Expected> =
 
 export type DefineRulesDirectCssInput<
   Args,
-  Expected = Args
+  Expected = Args,
+  PreserveArrayShape extends boolean = false
 > = Args extends DefineRulesNestedCallback
   ? never
   : Args extends readonly [infer Head, ...infer Tail]
     ? readonly [
-        DefineRulesDirectCssInput<Head, ExpectedArrayItem<Expected>>,
-        ...DefineRulesDirectCssInput<Tail, Expected>
+        DefineRulesDirectCssInput<
+          Head,
+          ExpectedArrayItem<Expected>,
+          PreserveArrayShape
+        >,
+        ...DefineRulesDirectCssInput<Tail, Expected, PreserveArrayShape>
       ]
     : Args extends ReadonlyArray<infer Item>
-      ? DefineRulesDirectCssInput<Item, ExpectedArrayItem<Expected>>[]
+      ? PreserveArrayShape extends true
+        ? {
+            [K in keyof Args]: DefineRulesDirectCssInput<
+              Args[K],
+              ExpectedArrayItem<Expected>,
+              true
+            >;
+          }
+        : DefineRulesDirectCssInput<Item, ExpectedArrayItem<Expected>>[]
       : Args extends object
         ? DefineRulesAllowsEmptyInput<Args, Expected> extends false
           ? never
           : {
               [Key in keyof Args]: DefineRulesDirectCssInput<
                 Args[Key],
-                ExpectedProperty<Expected, Key>
+                ExpectedProperty<Expected, Key>,
+                PreserveArrayShape
               >;
             }
         : Args;

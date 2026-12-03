@@ -45,6 +45,18 @@ function definitions() {
 }
 
 describe("defineRules().rules", () => {
+  it("preserves readonly resolver arrays in recipe inputs", () => {
+    const names: readonly string[] = ["Inter", "serif"];
+    const { rules } = defineRules({
+      properties: { fontFamily: (fonts: readonly string[]) => fonts.join(", ") }
+    });
+    expect(rules.raw({ base: { fontFamily: names } }).base).toEqual({
+      fontFamily: "Inter, serif"
+    });
+    const recipe = rules({ base: { fontFamily: names } });
+    expect(recipe()).toBeTruthy();
+  });
+
   it("resolves tokens, shortcuts and conditions in base, variants and compounds", () => {
     const { rules } = definitions();
     const recipe = rules({
