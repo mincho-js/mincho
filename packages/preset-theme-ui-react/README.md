@@ -27,7 +27,9 @@ export function Example() {
 }
 ```
 
-Configure the Vite compiler and scoped JSX runtime:
+The scoped JSX preset requires React 16.14 or later, which provides the production and development JSX runtimes.
+
+To configure the Vite compiler and scoped JSX runtime, install `@mincho-js/vite` and `@vanilla-extract/vite-plugin` as development dependencies.
 
 ```ts
 import { minchoVitePlugin } from "@mincho-js/vite";
@@ -54,9 +56,10 @@ export default {
 }
 ```
 
-Install `@mincho-js/react`, React, and React DOM alongside the preset. The core
-React package remains a direct peer so compiled components resolve its small
-runtime under strict package managers. Configuration imports are data only.
+Install `@mincho-js/preset-theme-ui` as a direct application dependency for the
+stylesheet import above. Install `@mincho-js/react`, React, and React DOM
+alongside the preset. The core React package remains a direct peer so compiled
+components resolve its small runtime under strict package managers. Configuration imports are data only.
 
 ## Component variants
 
@@ -111,18 +114,26 @@ same system contract and use the exported `systemModeClasses`.
 
 ## Custom definitions
 
-`createComponents` accepts a native definition and consumer-owned variant groups:
+Install `@mincho-js/css` as a direct application dependency to import `defineRules` in this example.
 
-```tsx
+Define the native tokens and component variants together in a style module so Vanilla Extract can compile them.
+
+```ts
+// brand.css.ts
 import { defineRules } from "@mincho-js/css";
 import { createComponents } from "@mincho-js/preset-theme-ui-react";
 
 const definition = defineRules({
   properties: { color: { brand: "rebeccapurple" } },
 });
-const { Text } = createComponents(definition, {
+export const { Text } = createComponents(definition, {
   text: { accent: { color: "brand" } },
 });
+```
+
+```tsx
+// Brand.tsx
+import { Text } from "./brand.css";
 
 export const Brand = () => <Text variant="accent">Mincho</Text>;
 ```

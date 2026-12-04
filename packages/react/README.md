@@ -10,6 +10,8 @@ The dynamic leaf behavior follows the same broad compile-away direction as Compi
 
 Enable both opt-ins:
 
+The scoped JSX runtimes require React 16.14 or later. The general React adapter and classic JSX support React 16.8 or later.
+
 1. TypeScript must use the scoped JSX runtime with `jsxImportSource: "@mincho-js/react"`.
 2. The Mincho transform must enable `jsxCssProp: true`.
 

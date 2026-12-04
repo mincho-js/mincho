@@ -12,6 +12,8 @@ export default (viteConfigEnv: ConfigEnv) => {
           stylesheets: resolve(process.cwd(), "src/stylesheets.ts"),
           "layout/index": resolve(process.cwd(), "src/layout/index.ts"),
           "squircle/index": resolve(process.cwd(), "src/squircle/index.ts"),
+          // Keep authoring-only CSS dependencies outside the JSX fallback root.
+          defineRules: resolve(process.cwd(), "src/defineRules.ts"),
           index: resolve(process.cwd(), "src/index.ts"),
           config: resolve(process.cwd(), "src/config.ts"),
           runtime: resolve(process.cwd(), "src/runtime.ts"),
@@ -32,7 +34,16 @@ export default (viteConfigEnv: ConfigEnv) => {
   // Replace, rather than concatenate, NodeConfig's output array.
   config.build!.rollupOptions!.output = ["es", "cjs"].map((format) => ({
     format: format as "es" | "cjs",
-    ...(format === "cjs" ? { interop: "compat" as const } : {}),
+    ...(format === "cjs"
+      ? { interop: "compat" as const }
+      : {
+          // Node ESM cannot address the extensionless React 16/17 subpaths.
+          // The internal Node target delegates through the compiled CJS entry.
+          paths: {
+            "react/jsx-runtime": "#native-jsx-runtime",
+            "react/jsx-dev-runtime": "#native-jsx-dev-runtime"
+          }
+        }),
     banner: (chunk: { name: string }) =>
       ["layout/index", "squircle/index"].includes(chunk.name)
         ? '"use client";'

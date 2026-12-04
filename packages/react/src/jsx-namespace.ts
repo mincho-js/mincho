@@ -1,5 +1,5 @@
 import type { ClassPrimitive, ComplexCSSRule } from "@mincho-js/css";
-import type { CSSProperties, JSX as ReactJSX } from "react";
+import type { CSSProperties, JSX as ReactJSX, ReactElement } from "react";
 import type { CssPropConfig } from "./index.js";
 
 type MinchoCssPropRecursiveArray<Rule = ClassPrimitive> =
@@ -93,7 +93,7 @@ type MinchoIntrinsicElements<
  */
 // eslint-disable-next-line @typescript-eslint/no-namespace -- TypeScript scoped JSX runtimes are modeled as exported JSX namespaces.
 export declare namespace CssPropJSX {
-  type ElementType = ReactJSX.ElementType;
+  type ElementType = ReactElement["type"];
   type Element = ReactJSX.Element;
   type ElementClass = ReactJSX.ElementClass;
   type ElementAttributesProperty = ReactJSX.ElementAttributesProperty;

@@ -5,14 +5,14 @@ import type {
   VariantGroups,
   VariantObjectSelection
 } from "@mincho-js/css";
-import {
+import React, {
   type ComponentProps,
   type ComponentType,
   type ElementType,
-  type Ref,
-  createElement,
-  forwardRef
+  type Ref
 } from "react";
+
+const { createElement, forwardRef } = React;
 
 type StyledRecipe = RuntimeFn<
   VariantGroups,
@@ -68,11 +68,16 @@ export function $$styled<T extends ComponentType<unknown>>(
           }
         }
 
-        otherProps.style = {
-          ...styles.props(dynamicProps as Parameters<StyledRecipe["props"]>[0]),
-          ...(otherProps.style as object | undefined)
-        };
-        canReuseProps = false;
+        const variables = styles.props(
+          dynamicProps as Parameters<StyledRecipe["props"]>[0]
+        );
+        if (Object.keys(variables).length > 0) {
+          otherProps.style = {
+            ...variables,
+            ...(otherProps.style as object | undefined)
+          };
+          canReuseProps = false;
+        }
       }
 
       const className = [styles(variantSelection), classNameProp].join(" ");

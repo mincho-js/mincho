@@ -1,6 +1,13 @@
 import { defineRules } from "@mincho-js/css";
 import { describe, expect, it } from "vitest";
-import { createComponents, css, system, styled } from "./index.js";
+import React from "react";
+import {
+  createElement,
+  createComponents,
+  css,
+  system,
+  styled
+} from "./index.js";
 
 // The function is typechecked without emitting component CSS at test runtime.
 function jsxTypes() {
@@ -62,4 +69,17 @@ function jsxTypes() {
 describe("scoped Theme UI JSX types", () => {
   it("keeps authoring in the typecheck", () =>
     expect(jsxTypes).toBeTypeOf("function"));
+});
+
+it("delegates the guarded key-after-spread fallback to React", () => {
+  const ref = React.createRef<HTMLDivElement>();
+  const props = { key: "last", ref, title: "scoped", children: "default" };
+  for (const children of [[], ["one"], ["one", "two"]]) {
+    const actual = createElement("div", props, ...children);
+    const expected = React.createElement("div", props, ...children);
+    expect(actual.key).toBe(expected.key);
+    expect(actual.props).toEqual(expected.props);
+  }
+  const missed = { ...props, css: "missed" };
+  expect(() => createElement("div", missed)).toThrow(/css/);
 });

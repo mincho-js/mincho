@@ -18,6 +18,7 @@ import {
   type MergedGroups
 } from "./components.js";
 
+export { createElement } from "@mincho-js/react";
 export { createComponents } from "./components.js";
 export type { ComponentGroups, Components } from "./components.js";
 

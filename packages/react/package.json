@@ -25,6 +25,16 @@
   "typings": "./dist/esm/index.d.ts",
   "main": "./dist/cjs/index.cjs",
   "module": "./dist/esm/index.mjs",
+  "imports": {
+    "#native-jsx-runtime": {
+      "node": "./dist/cjs/compiled-jsx-runtime.cjs",
+      "default": "react/jsx-runtime"
+    },
+    "#native-jsx-dev-runtime": {
+      "node": "./dist/cjs/compiled-jsx-dev-runtime.cjs",
+      "default": "react/jsx-dev-runtime"
+    }
+  },
   "exports": {
     ".": {
       "import": {

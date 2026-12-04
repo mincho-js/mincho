@@ -13,6 +13,7 @@ import type {
   ComponentType,
   ElementType,
   ForwardRefExoticComponent,
+  FunctionComponent,
   JSX,
   ReactNode,
   RefAttributes
@@ -20,6 +21,7 @@ import type {
 
 import { tags, type SupportedElements } from "./tags.js";
 
+export { createElement } from "./jsxCssPropRuntimeGuard.js";
 export { $$styled } from "./runtime.js";
 export { defineRules } from "./defineRules.js";
 export type { CssPropJSX, WithCssProp } from "./jsx-namespace.js";
@@ -186,7 +188,7 @@ export interface ComponentWithAs<
 > {
   <AsComponent extends ElementType = Component>(
     props: ComponentPropWithAs<Component, AsComponent, Props>
-  ): ReactNode;
+  ): Extract<ReactNode, ReturnType<FunctionComponent>>;
 
   /**
    * Ignored by React.
