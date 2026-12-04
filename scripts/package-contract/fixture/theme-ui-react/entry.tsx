@@ -8,6 +8,7 @@ import {
   styled,
   createComponents
 } from "@mincho-js/preset-theme-ui-react";
+import { step } from "./spacing.js";
 import { systemClass } from "@mincho-js/preset-theme-ui";
 
 const { Button, Heading, Link } = system.components({
@@ -106,7 +107,7 @@ const DecimalRatio = styled.div({
   }
 });
 
-const keyedClass = css({ p: 2, color: "primary" });
+const keyedClass = css({ p: step, color: "primary" });
 
 function DefaultStyleTarget({
   style = { opacity: 0.5 },

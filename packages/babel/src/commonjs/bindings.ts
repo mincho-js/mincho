@@ -20,6 +20,31 @@ export interface ModuleReference {
   interop?: boolean | "node";
 }
 
+export function extractionExportMembers(target: ModuleReference, name: string) {
+  return target.members.length === 1 && target.members[0] === name
+    ? [name]
+    : target.kind === "require" &&
+        target.members.length === 0 &&
+        name === "default"
+      ? []
+      : name.split(".");
+}
+
+export function matchesExtractionExport(
+  target: ModuleReference,
+  source: string,
+  name: string
+): boolean {
+  const members = extractionExportMembers(target, name);
+  return (
+    target.source === source &&
+    target.members.length === members.length &&
+    target.members.every(
+      (member, index) => member === null || member === members[index]
+    )
+  );
+}
+
 /** A local alias may be write-free even though its ESM export is live.
  * This does not say anything about the stability of the imported value. */
 export function isWriteFreeImportAlias(binding: Binding): boolean {

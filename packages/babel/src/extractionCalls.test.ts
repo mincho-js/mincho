@@ -3716,3 +3716,74 @@ it.each([
     ).toBe(expected);
   }
 );
+
+it.each([
+  ["direct const", "export const step = 2;", true],
+  ["forwarded const", 'export { step } from "./actual";', true],
+  [
+    "reassigned export",
+    "export let step = 2; export function set(n) { step = n; }",
+    false
+  ],
+  ["forwarded live export", 'export { live as step } from "./actual";', false],
+  ["unavailable", "", false]
+] as const)(
+  "checks the argument's selected data provider: %s",
+  (_, producer, stable) => {
+    const filename = "/app/entry.tsx";
+    const source = `import {css} from "preset";
+    import {step as padding, unrelated, deferred, skipped} from "./tokens";
+    function other(x) { return x; }
+    export const label = css({p: padding});
+    other(unrelated);
+    css(() => deferred);
+    css(false && skipped);`;
+    const program = parseModuleProgram(filename, source);
+    for (const name of ["padding", "unrelated", "deferred", "skipped"])
+      program.scope.getBinding(name)!.constant = false;
+    const flow = analyzeExtractCalls({
+      filename,
+      source,
+      program,
+      root: "/app",
+      extractCalls: { preset: ["css"] }
+    });
+    const selected = "/runtime/tokens.js";
+    const actual = "/runtime/actual.js";
+    const loads: string[] = [];
+    let step = flow.next();
+    while (!step.done) {
+      const request = step.value;
+      if (request.kind === "resolve") {
+        const base =
+          request.purpose === "consumer-runtime" ? "/runtime/" : "/authoring/";
+        step = flow.next(base + request.source.replace(/^\.\//, "") + ".js");
+      } else if (request.kind === "load" && request.bindingSlotsOnly) {
+        loads.push(request.id);
+        const code =
+          request.id === selected
+            ? producer &&
+              producer + " export const unrelated=1, deferred=2, skipped=3;"
+            : request.id === actual
+              ? "export const step=2; export let live=2; export function set(n) { live=n; }"
+              : "";
+        step = flow.next(
+          code
+            ? {
+                source: code,
+                sourceHash: createHash("sha256").update(code).digest("hex"),
+                version: "test",
+                watchFiles: [request.id]
+              }
+            : null
+        );
+      } else step = flow.next(null);
+    }
+    expect(loads).toEqual(
+      producer.includes('from "./actual"') ? [selected, actual] : [selected]
+    );
+    expect(
+      step.value.exportOrigins?.[selected]?.stableNamedBindings ?? []
+    ).toEqual(stable ? ["step"] : []);
+  }
+);

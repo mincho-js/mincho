@@ -15,10 +15,12 @@ import {
 } from "../moduleGraph.js";
 import {
   getModuleReference,
+  matchesExtractionExport,
   isWriteTarget,
   isWriteFreeImportAlias,
   staticMemberName
 } from "../commonjs/bindings.js";
+import { isProvablyUnexecuted } from "./evaluation.js";
 import { commonJsExports } from "../commonjs/modules.js";
 import { isObjectPrototypeSetter } from "../staticCssEval/propertySelection.js";
 import { getStaticCssEvalLiteralRequireImportPath } from "../staticCssEval/cjsBindings.js";
@@ -1627,7 +1629,7 @@ export function* analyzeExtractCalls(
       import: Record<string, string>;
       require: Record<string, string>;
     } = { import: Object.create(null), require: Object.create(null) };
-    const liveImports = new Map<string, Set<string>>();
+    const liveImportDeclarations: NodePath<t.ImportDeclaration>[] = [];
     const registeredReceiverPaths = new Map<string, string[][]>();
     const owner = {
       id: options.filename,
@@ -1740,17 +1742,7 @@ export function* analyzeExtractCalls(
       const id = yield* resolveImport(owner.id, source);
       const runtimeId = yield* consumerGraph.resolveImport(owner.id, source);
       if (runtimeId) resolvedSources.import[source] = runtimeId;
-      if (runtimeId && imports[source]?.length) {
-        for (const specifier of statement.node.specifiers) {
-          if (!t.isImportSpecifier(specifier)) continue;
-          const binding = owner.program.scope.getBinding(specifier.local.name);
-          if (!binding || binding.constant || !isWriteFreeImportAlias(binding))
-            continue;
-          const names = liveImports.get(runtimeId) ?? new Set<string>();
-          names.add(exportedName(specifier.imported));
-          liveImports.set(runtimeId, names);
-        }
-      }
+      if (runtimeId) liveImportDeclarations.push(statement);
 
       const names = id ? localTargets.get(id) : undefined;
 
@@ -1797,6 +1789,53 @@ export function* analyzeExtractCalls(
           [...names].map((name) => name.split(".").slice(0, -1))
         );
     }
+
+    // A data provider need not register any calls. Request its binding slot only
+    // for a value read in a registered call's arguments; the selected runtime
+    // module still has to prove that export stable before the read can move.
+    function readsRegisteredArgument(reference: NodePath): boolean {
+      for (
+        let child = reference, parent = child.parentPath;
+        parent;
+        child = parent, parent = parent.parentPath
+      ) {
+        if (parent.isFunction() || parent.isTSType()) break;
+        if (child.listKey !== "arguments" || !parent.isCallExpression())
+          continue;
+        const target = getModuleReference(parent.get("callee"));
+        if (!target || target.unsafe || target.members.includes(null)) continue;
+        const registrations = target.kind === "import" ? imports : requires;
+        if (
+          registrations[target.source]?.some((name) =>
+            matchesExtractionExport(target, target.source, name)
+          )
+        )
+          return !isProvablyUnexecuted(reference);
+      }
+      return false;
+    }
+
+    const liveImports = new Map<string, Set<string>>();
+    if (needsConsumerOrigins)
+      for (const declaration of liveImportDeclarations) {
+        const source = declaration.node.source.value;
+        const id = resolvedSources.import[source]!;
+        for (const specifier of declaration.node.specifiers) {
+          if (!t.isImportSpecifier(specifier)) continue;
+          const binding = declaration.scope.getBinding(specifier.local.name);
+          if (
+            !binding ||
+            binding.constant ||
+            !isWriteFreeImportAlias(binding) ||
+            (!imports[source]?.length &&
+              !binding.referencePaths.some(readsRegisteredArgument))
+          )
+            continue;
+          const names = liveImports.get(id) ?? new Set<string>();
+          names.add(exportedName(specifier.imported));
+          liveImports.set(id, names);
+        }
+      }
 
     const consumedPaths = new Map<string, string[][]>();
     if (hasTargets)

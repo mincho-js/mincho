@@ -18,6 +18,8 @@ import {
 import { type NodePath, types as t } from "@babel/core";
 export { markBuildEvaluation } from "./evaluation.js";
 import {
+  extractionExportMembers,
+  matchesExtractionExport,
   getExtractionModuleReference,
   getModuleReference,
   isWriteFreeImportAlias,
@@ -408,31 +410,6 @@ function isUnconditionalModuleCall(
       return false;
   }
   return false;
-}
-
-function extractionExportMembers(target: ModuleReference, name: string) {
-  return target.members.length === 1 && target.members[0] === name
-    ? [name]
-    : target.kind === "require" &&
-        target.members.length === 0 &&
-        name === "default"
-      ? []
-      : name.split(".");
-}
-
-function matchesExtractionExport(
-  target: ModuleReference,
-  source: string,
-  name: string
-): boolean {
-  const members = extractionExportMembers(target, name);
-  return (
-    target.source === source &&
-    target.members.length === members.length &&
-    target.members.every(
-      (member, index) => member === null || member === members[index]
-    )
-  );
 }
 
 /**
