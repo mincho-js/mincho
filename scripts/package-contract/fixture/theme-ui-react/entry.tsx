@@ -106,7 +106,21 @@ const DecimalRatio = styled.div({
   }
 });
 
+const keyedClass = css({ p: 2, color: "primary" });
+
+function DefaultStyleTarget({
+  style = { opacity: 0.5 },
+  ...props
+}: {
+  id?: string;
+  className?: string;
+  style?: { opacity?: number };
+}) {
+  return <div {...props} style={style} />;
+}
+
 export function BoundaryCases() {
+  const shared = { title: "scoped" };
   const variants = [
     "parent",
     "alone",
@@ -135,6 +149,30 @@ export function BoundaryCases() {
           {variant}
         </Box>
       ))}
+      <div key="before" {...shared} id="keyBefore" className={keyedClass} />
+      <div {...shared} key="after" id="keyAfter" className={keyedClass} />
+      <div
+        key="beforeCss"
+        {...shared}
+        id="keyBeforeCss"
+        className={keyedClass}
+        css={{ paddingLeft: 3 }}
+      />
+      <div
+        {...shared}
+        key="afterCss"
+        id="keyAfterCss"
+        className={keyedClass}
+        css={{ paddingLeft: 3 }}
+      />
+      <Ratio as={DefaultStyleTarget} id="defaultStyle" />
+      <Ratio as={DefaultStyleTarget} id="emptyStyle" style={{}} />
+      <Ratio
+        as={DefaultStyleTarget}
+        id="callerStyle"
+        width={24}
+        style={{ opacity: 0.75 }}
+      />
       <Ratio id="ratioNumeric" ratio={1.5} width={24} />
       <Ratio id="ratioParent" ratio={2} width={36}>
         <Ratio id="ratioOmitted" />

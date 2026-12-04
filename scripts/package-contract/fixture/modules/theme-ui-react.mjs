@@ -220,6 +220,14 @@ function checkExports(code, css, nodeEnv = "production") {
     assert.ok(tag, id);
     return tag;
   };
+  for (const id of ["keyBefore", "keyAfter", "keyBeforeCss", "keyAfterCss"]) {
+    assert.match(element(id), / title="scoped"/);
+    assert.match(element(id), / class="[^"]+"/);
+    assert.doesNotMatch(element(id), / (?:key|css)=/);
+  }
+  assert.match(element("defaultStyle"), /style="opacity:0\.5"/);
+  assert.doesNotMatch(element("emptyStyle"), /opacity:/);
+  assert.match(element("callerStyle"), /opacity:0\.75/);
   const numeric = element("ratioNumeric");
   const variable = numeric.match(/(--[^:;"]+):1\.5(?:;|")/)?.[1];
   assert.ok(variable, numeric);

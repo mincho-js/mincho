@@ -7,7 +7,8 @@ import {
   cx,
   rules,
   styled,
-  createComponents
+  createComponents,
+  createElement
 } from "@mincho-js/preset-theme-ui-react";
 import { extractCalls } from "@mincho-js/preset-theme-ui-react/config";
 import type { CSSProperties } from "react";
@@ -67,3 +68,6 @@ export const forwarding = <Forwarding css={{ px: 2 }} />;
 const Plain = (_props: { label: string }) => null;
 // @ts-expect-error Components must forward className and style for css.
 export const plain = <Plain label="label" css={{ px: 2 }} />;
+
+export const scopedCreateElement: typeof import("react").createElement =
+  createElement;

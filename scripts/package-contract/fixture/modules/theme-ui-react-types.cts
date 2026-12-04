@@ -13,3 +13,7 @@ const components = preset.system.components({
 });
 const Button: typeof components.Button = components.Button;
 void [calls, developmentProps, className, Button];
+
+const scopedCreateElement: typeof import("react").createElement =
+  preset.createElement;
+void scopedCreateElement;

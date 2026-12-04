@@ -234,12 +234,32 @@ export async function assertThemeUiBrowser(
         return {
           padding: [style.paddingLeft, style.paddingRight],
           color: style.color,
+          opacity: style.opacity,
           ratio: style.aspectRatio,
           width: style.width
         };
       });
     const primary = "rgb(51, 51, 238)";
     const secondary = "rgb(17, 17, 153)";
+    for (const [id, left] of [
+      ["keyBefore", "8px"],
+      ["keyAfter", "8px"],
+      ["keyBeforeCss", "16px"],
+      ["keyAfterCss", "16px"]
+    ] as const) {
+      const computed = await read(id);
+      assert.equal(computed.color, primary, id);
+      assert.deepEqual(computed.padding, [left, "8px"], id);
+    }
+    for (const [id, width, opacity] of [
+      ["defaultStyle", "12px", "0.5"],
+      ["emptyStyle", "12px", "1"],
+      ["callerStyle", "24px", "0.75"]
+    ] as const) {
+      const computed = await read(id);
+      assert.equal(computed.width, width, id);
+      assert.equal(computed.opacity, opacity, id);
+    }
     for (const [flat, variants, expected] of [
       ["flat16", ["parent", "alone", "before", "beforePx"], ["16px", "8px"]],
       ["flat8", ["after", "reversed"], ["8px", "8px"]],
