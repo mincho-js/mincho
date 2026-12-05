@@ -147,16 +147,18 @@ export class CompilationCache {
   }
 
   /** Standalone integrations get a fresh snapshot on every top-level call. */
-  async withInputs<T>(operation: () => Promise<T>): Promise<T> {
+  async withInputs<T>(
+    operation: (inputs: CompilationInputs) => Promise<T>
+  ): Promise<T> {
     // Create the cache directory before observing source-directory fingerprints.
     if (this.disk) await this.disk.prepare();
-    if (this.inputs) return operation();
+    if (this.inputs) return operation(this.inputs);
 
     const inputs = new CompilationInputs(undefined, this.io);
 
     return this.requestInputs.run(inputs, async () => {
       try {
-        const result = await operation();
+        const result = await operation(inputs);
         await this.validateInputs(inputs);
         await this.publishInputs(inputs);
 
@@ -237,7 +239,10 @@ export class CompilationCache {
 
     if (changed.files.length)
       throw new Error(
-        "Mincho inputs changed during compilation: " + changed.files.join(", ")
+        "Mincho inputs changed during compilation: " +
+          changed.files
+            .map((file) => inputs.describeChangedFile(file))
+            .join(", ")
       );
   }
 
@@ -368,26 +373,31 @@ export class CompilationCache {
       }
 
       if (previous) {
-        let valid = false;
+        const candidate = previous;
+        const accept = async () => {
+          try {
+            if (
+              !(await candidate.valid()) ||
+              (validate && !(await validate(candidate.value))) ||
+              generation !== this.generation
+            )
+              return false as const;
+          } catch {
+            // A failed validator falls through to the real compilation.
+            return false as const;
+          }
 
-        try {
-          valid =
-            (await previous.valid()) &&
-            (!validate || (await validate(previous.value)));
-        } catch {
-          /* Resolution failures must take the normal compilation/error path. */
-        }
-
-        if (valid && generation === this.generation) {
           if (this.entries.has(key)) {
             this.entries.delete(key);
-            this.entries.set(key, previous);
-          } else this.remember(key, previous);
+            this.entries.set(key, candidate);
+          } else this.remember(key, candidate);
 
           recordCompilationDiagnostic("cache-hit", { key });
-
-          return previous.value;
-        }
+          return candidate;
+        };
+        const inputs = this.inputs;
+        const hit = inputs ? await inputs.tryReplay(accept) : await accept();
+        if (hit) return hit.value;
 
         if (this.entries.get(key) === previous) this.remove(key);
         if (

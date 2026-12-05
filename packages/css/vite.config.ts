@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { normalizePath, transformWithEsbuild } from "vite";
@@ -10,7 +11,11 @@ import { layoutCss } from "./src/layout/stylesheet.js";
 export default (viteConfigEnv: ConfigEnv) => {
   const packageDir = process.cwd();
   const config = NodeConfig(viteConfigEnv, {
-    plugins: [pureRuntimeBoundaries(), selectorNamespace(packageDir)],
+    plugins: [
+      pureRuntimeBoundaries(),
+      selectorNamespace(packageDir),
+      privateVariantRole(packageDir)
+    ],
     build: {
       lib: {
         entry: {
@@ -80,6 +85,18 @@ export default (viteConfigEnv: ConfigEnv) => {
             "rules",
             "mapVarProps.ts"
           ),
+          "runtime/variantRoleRegistry": join(
+            packageDir,
+            "src",
+            "rules",
+            "variantRoleRegistry.ts"
+          ),
+          "runtime/variantRole": join(
+            packageDir,
+            "src",
+            "rules",
+            "variantRole.ts"
+          ),
           "runtime/createRuntimeFn": join(
             packageDir,
             "src",
@@ -119,6 +136,42 @@ export default (viteConfigEnv: ConfigEnv) => {
 
   return config;
 };
+
+// Bundler-owned ESM needs an ESM asset (including Vite's linked SSR loader).
+// Node's authoring path retains the shared CJS instance across import styles.
+function privateVariantRole(packageDir: string): Plugin {
+  return {
+    name: "mincho-private-variant-role",
+    apply: "build",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (
+        importer?.startsWith(normalizePath(join(packageDir, "src")) + "/") &&
+        /(?:^|\/)variantRole\.js$/.test(source)
+      )
+        return { id: "#mincho-variant-role", external: true };
+    },
+    generateBundle(output, bundle) {
+      const format = output.format === "es" ? "esm" : "cjs";
+      const registry = Object.values(bundle).find(
+        (item) =>
+          item.type === "chunk" &&
+          item.facadeModuleId ===
+            normalizePath(join(packageDir, "src/rules/variantRoleRegistry.ts"))
+      );
+      if (!registry || registry.type !== "chunk")
+        this.error("Missing variant receipt store");
+      this.emitFile({
+        type: "asset",
+        fileName: format + "/variantIssuers.json",
+        source: JSON.stringify({
+          file: registry.fileName,
+          digest: createHash("sha256").update(registry.code).digest("hex")
+        })
+      });
+    }
+  };
+}
 
 /** Rollup materializes re-exported namespaces as objects, retaining every method.
  * Transpile the two facades independently so consumers receive native ESM

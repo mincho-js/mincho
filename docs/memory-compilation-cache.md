@@ -49,6 +49,26 @@ the normal uncached path when their inputs cannot be tracked safely. Transform
 eligibility avoids running Mincho on ordinary modules, while the standalone
 Babel API still emits JavaScript and validates syntax.
 
+### Child compiler JSON loaders
+
+Register child loaders in `CompileOptions.plugins` when a host supplies JSON
+independently of the source file. A loader that returns contents owns that
+result. When it declines, later loaders and the native esbuild loader can run.
+
+An SDK can also append a loader after Mincho. For a managed file import with
+`with { type: "json" }` on the standard cache path and a known data loader,
+Mincho checks the readable backing through publication. If it changes while
+the final loader is unobserved, that request fails. This can also happen when
+the SDK returned its own valid JSON and the edit was unrelated to that value.
+A subsequent watch build runs the loaders again. The child result is ineligible
+for memory and filesystem replay.
+
+This additional check applies to data normally read by the managed compiler.
+Unmanaged compilations, unknown data extensions and host-managed paths such
+as a custom manifest reader or a separate declared plugin chain keep their
+own publication behavior. An explicit byte reader retains the interpretation
+of the file's configured loader.
+
 ## Semantic dependencies and CSS effects
 
 For a closed, declarative ESM dependency, an inspected export can retain its

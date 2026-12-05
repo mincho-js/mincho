@@ -1,3 +1,4 @@
+import { countNativeBuilds, originalBuild } from "./test/nativeBuild.js";
 import { resolveCssScopeOrigin } from "./fileScopeRuntime.js";
 import esbuild from "esbuild";
 import { addFileScope } from "@vanilla-extract/integration";
@@ -11,7 +12,7 @@ import {
   writeFile
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   compile,
   currentPackageInfo,
@@ -119,7 +120,7 @@ describe("co-located preset package scopes", () => {
             )
             .join("\n") +
           `import {name as manual} from './manual.mjs';export const values=[o0,n0,o1,n1,o2,n2,manual];`;
-        const build = vi.fn(esbuild.build);
+        const build = countNativeBuilds();
         const run = () =>
           compile({
             cwd: app,
@@ -564,7 +565,7 @@ describe("co-located preset package scopes", () => {
           cache.configure(undefined, join(root, "results"), "entry-origin");
           return cache;
         };
-        const build = vi.fn(esbuild.build);
+        const build = countNativeBuilds();
         const options = {
           filePath,
           originalPath: filePath,
@@ -712,19 +713,23 @@ describe("co-located preset package scopes", () => {
           join(root, "nested/value.ts"),
           "export const value=42;"
         );
-        const build = vi.fn(
-          async (options: Parameters<typeof esbuild.build>[0]) => {
-            if (build.mock.calls.length > 1) return esbuild.build(options);
-            await writeFile(manifest, JSON.stringify({ name: "transient-B" }));
-            try {
-              return await esbuild.build(options);
-            } finally {
-              if (missing) await rm(manifest);
-              else
-                await writeFile(manifest, JSON.stringify({ name: "nested-A" }));
-            }
+        const build = countNativeBuilds();
+        const nativeBuild = await originalBuild();
+        // Drop this fixture's unused one-shot even when compile fails before build.
+        // The test SDK's vi.fn(nativeBuild) resets to its original implementation.
+        onTestFinished(() => {
+          build.mockReset();
+        });
+        build.mockImplementationOnce(async (options) => {
+          await writeFile(manifest, JSON.stringify({ name: "transient-B" }));
+          try {
+            return await nativeBuild(options);
+          } finally {
+            if (missing) await rm(manifest);
+            else
+              await writeFile(manifest, JSON.stringify({ name: "nested-A" }));
           }
-        );
+        });
         const run = () =>
           compile({
             cache,
@@ -864,7 +869,7 @@ describe("co-located preset package scopes", () => {
             logLevel: "silent"
           });
           const cache = new CompilationCache();
-          const build = vi.fn(esbuild.build);
+          const build = countNativeBuilds();
           const run = () =>
             compile({
               cache,
@@ -1070,7 +1075,7 @@ describe("co-located preset package scopes", () => {
         next.configure(undefined, join(root, "cache"), "css-origins");
         return next;
       };
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       try {
         await mkdir(app);
         await writeFile(join(app, "package.json"), '{"name":"scope-app"}');
@@ -1429,7 +1434,7 @@ it.each([false, true])(
       globalStyle(".from-dependency", { color: "blue" });`
       );
       const cache = new CompilationCache();
-      const build = vi.fn(esbuild.build);
+      const build = countNativeBuilds();
       const run = () =>
         compile({
           cwd,

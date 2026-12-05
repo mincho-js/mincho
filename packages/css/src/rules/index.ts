@@ -1,6 +1,5 @@
 import deepmerge from "@fastify/deepmerge";
 import { createVar, fallbackVar } from "@vanilla-extract/css";
-import { addFunctionSerializer } from "@vanilla-extract/css/functionSerializer";
 import { getFileScope, setFileScope } from "@vanilla-extract/css/fileScope";
 import type {
   ComplexCSSRule,
@@ -12,6 +11,7 @@ import { css } from "../css/index.js";
 import type { CSSRuleWith } from "../css/types.js";
 import { identifierName, getDebugName, getVarName } from "../utils.js";
 import { createRuntimeFn } from "./createRuntimeFn.js";
+import { createSerializedVariant } from "./variantRole.js";
 import {
   compilerRecipeStart,
   recordCompilerRecipe
@@ -30,7 +30,6 @@ import type {
   PropDefinitionOutput,
   PropTarget,
   PropVars,
-  Serializable,
   VariantStringMap,
   VariantStyle,
   RecipeStyleRule
@@ -375,19 +374,11 @@ function compileRules<
 
   recordCompilerRecipe(config, resourceStart);
 
-  return addFunctionSerializer<
-    RuntimeFn<Present<Exclude<Variants, undefined>>, PureProps>
-  >(
-    createRuntimeFn({ ...config, propVars }) as RuntimeFn<
-      Present<Exclude<Variants, undefined>>,
-      PureProps
-    >,
-    {
-      importPath: "@mincho-js/css/rules/createRuntimeFn",
-      importName: "createCompiledRuntimeFn",
-      args: [config as Serializable, propVars]
-    }
-  );
+  return createSerializedVariant<Exclude<Variants, undefined>, PureProps>(
+    config,
+    propVars,
+    createRuntimeFn
+  ) as RuntimeFn<Present<Exclude<Variants, undefined>>, PureProps>;
 }
 
 function joinClasses(parent: string | undefined, child: string): string {

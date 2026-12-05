@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -12,17 +13,38 @@ type Input = { digest: string | null; bytes?: Uint8Array; readError?: unknown };
 
 type Reader = (file: string) => Promise<Uint8Array>;
 
+function publicationInputs() {
+  return {
+    files: new Set<string>(),
+    callerBacking: new Set<string>(),
+    resolutions: new Set<() => Promise<string[]>>(),
+    revisions: new Set<{
+      file: string;
+      matches: () => Promise<boolean>;
+      reason?: string;
+    }>()
+  };
+}
+
 /**
  * An input snapshot belongs to one build/request, never to a dev server's
  * lifetime. Content checks, including absent configuration files, are shared.
  */
 export class CompilationInputs {
   private readonly inputs = new Map<string, Promise<Input>>();
+  private readonly publication = publicationInputs();
+  private readonly replayReads = new AsyncLocalStorage<
+    ReturnType<typeof publicationInputs>
+  >();
   private readonly configurations = new Map<string, readonly string[]>();
   private readonly directories = new Set<string>();
   private readonly packages = new Map<string, Promise<boolean>>();
+  private readonly callerBacking = new Map<string, Promise<Input>>();
   private cancelled = false;
   private closed = false;
+
+  private readonly reader: Reader;
+  readonly hasCallerReader: boolean;
 
   get active(): boolean {
     return !this.closed;
@@ -31,21 +53,51 @@ export class CompilationInputs {
   close(): void {
     this.closed = true;
     this.inputs.clear();
+    this.publication.revisions.clear();
+    this.publication.files.clear();
+    this.publication.callerBacking.clear();
+    this.publication.resolutions.clear();
+    this.replayReads.disable();
     this.configurations.clear();
     this.directories.clear();
     this.packages.clear();
+    this.callerBacking.clear();
   }
 
   constructor(
-    private readonly reader: Reader = readFile,
+    reader?: Reader,
     private readonly io: CompilationIoPool = getCompilationIoPool()
-  ) {}
+  ) {
+    this.hasCallerReader = reader !== undefined;
+    this.reader = reader ?? readFile;
+  }
 
   cancel(): void {
     this.cancelled = true;
   }
 
+  /** A rejected cache entry cannot make its old graph part of a fresh build. */
+  async tryReplay<T>(operation: () => Promise<T | false>): Promise<T | false> {
+    const parent = this.replayReads.getStore() ?? this.publication;
+    const reads = publicationInputs();
+    const result = await this.replayReads.run(reads, operation);
+    if (result !== false) {
+      for (const file of reads.files) parent.files.add(file);
+      for (const file of reads.callerBacking) parent.callerBacking.add(file);
+      for (const validate of reads.resolutions)
+        parent.resolutions.add(validate);
+      for (const revision of reads.revisions) parent.revisions.add(revision);
+    }
+    return result;
+  }
+
   private input(file: string): Promise<Input> {
+    (this.replayReads.getStore() ?? this.publication).files.add(file);
+    return this.probeFile(file);
+  }
+
+  /** Cache discovery shares the request snapshot without claiming a compiler read. */
+  probeFile(file: string): Promise<Input> {
     let pending = this.inputs.get(file);
 
     if (!pending) {
@@ -94,9 +146,18 @@ export class CompilationInputs {
     for (const [file, digest] of files)
       if (digest?.startsWith("directory:")) this.directories.add(file);
 
-    const current = await this.fingerprint(files.keys());
+    const matches = await Promise.all(
+      [...files].map(
+        async ([file, digest]) => (await this.probeFile(file)).digest === digest
+      )
+    );
+    if (!matches.every(Boolean)) return false;
 
-    return [...files].every(([file, digest]) => current.get(file) === digest);
+    // A successful replay depends on its manifest through publication. A miss
+    // starts an independent compilation that can select different inputs.
+    const { files: reads } = this.replayReads.getStore() ?? this.publication;
+    for (const file of files.keys()) reads.add(file);
+    return true;
   }
 
   configurationFiles(files: Iterable<string>): string[] {
@@ -131,8 +192,9 @@ export class CompilationInputs {
       let pending = this.packages.get(file);
 
       if (!pending) {
-        pending = this.readFile(file).then(
-          (bytes) => {
+        pending = this.probeFile(file).then(
+          ({ bytes }) => {
+            if (!bytes) return true;
             try {
               return Boolean(
                 JSON.parse(Buffer.from(bytes).toString("utf8")).babel
@@ -152,25 +214,88 @@ export class CompilationInputs {
     return false;
   }
 
+  /** Keep a readable file backing through publication while the caller owns
+   * the returned contents. The caller may supply an overlay or a virtual file. */
+  async observeCallerBacking(file: string): Promise<boolean> {
+    let pending = this.callerBacking.get(file);
+    if (!pending) {
+      pending = fileDigest(file, this.io).then((digest) => ({ digest }));
+      this.callerBacking.set(file, pending);
+    }
+    try {
+      await pending;
+      (this.replayReads.getStore() ?? this.publication).callerBacking.add(file);
+      return true;
+    } catch (error) {
+      if (this.callerBacking.get(file) === pending)
+        this.callerBacking.delete(file);
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EACCES" && code !== "EPERM") throw error;
+      return false;
+    }
+  }
+
+  /** Kept until the outer build publishes, including warm compilation results. */
+  observeResolutions(validate: () => Promise<string[]>): void {
+    (this.replayReads.getStore() ?? this.publication).resolutions.add(validate);
+  }
+
+  /** Check the physical file after all asynchronous resolver validation. */
+  observeFileRevision(
+    file: string,
+    matches: () => Promise<boolean>,
+    reason?: string
+  ): void {
+    (this.replayReads.getStore() ?? this.publication).revisions.add({
+      file,
+      matches,
+      reason
+    });
+  }
+
+  describeChangedFile(file: string): string {
+    for (const revision of this.publication.revisions)
+      if (file === revision.file && revision.reason)
+        return file + " (" + revision.reason + ")";
+    return file;
+  }
+
   /** Check real inputs again before accepting results, even with a custom reader. */
   async validate(): Promise<{ files: string[]; directories: string[] }> {
     const files: string[] = [];
     const directories: string[] = [];
+    // Resolvers may wait for the host. Validate the bytes after that work settles.
+    for (const validate of this.publication.resolutions)
+      for (const file of await validate())
+        if (!files.includes(file)) files.push(file);
+    const paths = new Set([
+      ...this.publication.files,
+      ...this.publication.callerBacking
+    ]);
     await Promise.all(
-      [...this.inputs].map(async ([file, pending]) => {
-        const previous = await pending;
+      [...paths].map(async (file) => {
+        const observed = await Promise.all([
+          this.publication.files.has(file) && this.inputs.get(file),
+          this.publication.callerBacking.has(file) &&
+            this.callerBacking.get(file)
+        ]);
+        if (!observed.some(Boolean)) return;
         recordCompilationDiagnostic("input-validate", { file });
-
         const current = await fileDigest(file, this.io);
-
-        if (current !== previous.digest)
-          (previous.digest?.startsWith("directory:") &&
-          current?.startsWith("directory:")
-            ? directories
-            : files
-          ).push(file);
+        const changes = observed.filter(
+          (input): input is Input => !!input && input.digest !== current
+        );
+        if (!changes.length) return;
+        const changedDirectory =
+          current?.startsWith("directory:") &&
+          changes.every((input) => input.digest?.startsWith("directory:"));
+        (changedDirectory ? directories : files).push(file);
       })
     );
+
+    for (const { file, matches } of this.publication.revisions) {
+      if (!(await matches()) && !files.includes(file)) files.push(file);
+    }
 
     if (this.cancelled)
       throw new Error(

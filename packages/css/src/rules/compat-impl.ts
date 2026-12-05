@@ -1,7 +1,6 @@
 import deepmerge from "@fastify/deepmerge";
 import { createVar, fallbackVar } from "@vanilla-extract/css";
 import { setFileScope } from "@vanilla-extract/css/fileScope";
-import { addFunctionSerializer } from "@vanilla-extract/css/functionSerializer";
 import type {
   ComplexCSSRule,
   CSSRule,
@@ -11,6 +10,7 @@ import type {
 import { css } from "../css/index.js";
 import { identifierName, getDebugName, getVarName } from "../utils.js";
 import { createRuntimeFn } from "./createRuntimeFn.js";
+import { createSerializedVariant } from "./variantRole.js";
 import {
   compilerRecipeStart,
   recordCompilerRecipe
@@ -27,7 +27,6 @@ import type {
   PropDefinitionOutput,
   PropTarget,
   PropVars,
-  Serializable,
   VariantStyle,
   RecipeStyleRule
 } from "./types.js";
@@ -160,19 +159,11 @@ export function recipe<
 
   recordCompilerRecipe(config, resourceStart);
 
-  return addFunctionSerializer<
-    RuntimeFn<Present<Exclude<Variants, undefined>>, PureProps>
-  >(
-    createRuntimeFn({ ...config, propVars }) as RuntimeFn<
-      Present<Exclude<Variants, undefined>>,
-      PureProps
-    >,
-    {
-      importPath: "@mincho-js/css/rules/createRuntimeFn",
-      importName: "createCompiledRuntimeFn",
-      args: [config as Serializable, propVars]
-    }
-  );
+  return createSerializedVariant<Exclude<Variants, undefined>, PureProps>(
+    config,
+    propVars,
+    createRuntimeFn
+  ) as RuntimeFn<Present<Exclude<Variants, undefined>>, PureProps>;
 }
 
 // Helper function to safely set properties on a CSSRule
@@ -228,6 +219,23 @@ if (import.meta.vitest) {
 
   const debugId = "recipe";
   setFileScope("test-compat");
+
+  it("does not reflect on authored default variants while registering recipes", () => {
+    const defaults = new Proxy(
+      { tone: "red" as const },
+      {
+        getPrototypeOf() {
+          throw new Error("Do not inspect authored defaults at registration");
+        }
+      }
+    );
+    const style = recipe({
+      variants: { tone: { red: { color: "red" }, blue: { color: "blue" } } },
+      defaultVariants: defaults
+    });
+    expect(style({})).toBe(style({ tone: "red" }));
+    expect(style({ tone: "blue" })).not.toBe(style({ tone: "red" }));
+  });
 
   describe.concurrent("Compound Variants Type Test", () => {
     function assertCompoundVariants<Variants extends VariantGroups>(
