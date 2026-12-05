@@ -20,7 +20,12 @@ export default (viteConfigEnv: ConfigEnv) => {
             this.emitFile({
               type: "asset",
               fileName: `native/${runtime}.mjs`,
-              source: `export { default } from "react/${runtime}";\n`
+              source: [
+                `import peer from "react/${runtime}";`,
+                "export default peer;",
+                `export const { ${bindings.join(", ")} } = peer;`,
+                ""
+              ].join("\n")
             });
             // Native CommonJS has the issuer's loader, including under PnP.
             // It also resolves React 16/17's extensionless JSX paths. A

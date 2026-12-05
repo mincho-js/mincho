@@ -28,11 +28,11 @@
   "imports": {
     "#native-jsx-runtime": {
       "node": "./dist/native/jsx-runtime.cjs",
-      "default": "react/jsx-runtime"
+      "default": "./dist/native/jsx-runtime.mjs"
     },
     "#native-jsx-dev-runtime": {
       "node": "./dist/native/jsx-dev-runtime.cjs",
-      "default": "react/jsx-dev-runtime"
+      "default": "./dist/native/jsx-dev-runtime.mjs"
     }
   },
   "exports": {

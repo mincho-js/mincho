@@ -76,24 +76,29 @@ const root = join(import.meta.dirname, "../theme-ui-react");
 const jsxCssProp = { importSource: source };
 const external = /^react(?:\/|$)/;
 
-// Exercise Node ESM with the application's React peer kept external.
-const peerEntry = join(root, "dist-node/jsx-peers.mjs");
-await esbuild({
-  stdin: {
-    contents: `export { jsx } from "@mincho-js/react/compiled-jsx-runtime";
-      export { jsxDEV } from "@mincho-js/react/compiled-jsx-dev-runtime";`,
-    resolveDir: root
-  },
-  bundle: true,
-  platform: "node",
-  format: "esm",
-  external: ["react", "react/*"],
-  outfile: peerEntry
-});
-const peers = await import(pathToFileURL(peerEntry).href);
-assert.equal(peers.jsx, (await import("react/jsx-runtime")).jsx);
-assert.equal(peers.jsxDEV, (await import("react/jsx-dev-runtime")).jsxDEV);
-assert.equal(peers.jsx("span", { children: "peer" }).props.children, "peer");
+// A package-level external must keep the application's JSX peer in ESM.
+for (const platform of ["node", "browser"]) {
+  const peerEntry = join(root, `dist-${platform}/jsx-peers.mjs`);
+  await esbuild({
+    stdin: {
+      contents: `export { jsx } from "@mincho-js/react/compiled-jsx-runtime";
+        export { jsxDEV } from "@mincho-js/react/compiled-jsx-dev-runtime";
+        export { jsx as guarded } from "@mincho-js/react/jsx-runtime";`,
+      resolveDir: root
+    },
+    bundle: true,
+    platform,
+    format: "esm",
+    external: platform === "node" ? ["react", "react/*"] : ["react"],
+    outfile: peerEntry
+  });
+  const peers = await import(pathToFileURL(peerEntry).href);
+  assert.equal(peers.jsx, (await import("react/jsx-runtime")).jsx);
+  assert.equal(peers.jsxDEV, (await import("react/jsx-dev-runtime")).jsxDEV);
+  for (const jsx of [peers.jsx, peers.guarded]) {
+    assert.equal(jsx("span", { children: "peer" }).props.children, "peer");
+  }
+}
 
 const vite = await build({
   root,
