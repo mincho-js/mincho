@@ -27,11 +27,11 @@
   "module": "./dist/esm/index.mjs",
   "imports": {
     "#native-jsx-runtime": {
-      "node": "./dist/cjs/compiled-jsx-runtime.cjs",
+      "node": "./dist/native/jsx-runtime.cjs",
       "default": "react/jsx-runtime"
     },
     "#native-jsx-dev-runtime": {
-      "node": "./dist/cjs/compiled-jsx-dev-runtime.cjs",
+      "node": "./dist/native/jsx-dev-runtime.cjs",
       "default": "react/jsx-dev-runtime"
     }
   },

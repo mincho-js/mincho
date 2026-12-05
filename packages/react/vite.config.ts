@@ -6,6 +6,39 @@ import { resolve } from "node:path";
 // https://vitejs.dev/config/#build-lib
 export default (viteConfigEnv: ConfigEnv) => {
   const config = NodeConfig(viteConfigEnv, {
+    plugins: [
+      {
+        name: "mincho-native-jsx-peers",
+        generateBundle({ format }) {
+          if (format !== "es") return;
+          for (const [runtime, bindings] of [
+            ["jsx-runtime", ["Fragment", "jsx", "jsxs"]],
+            ["jsx-dev-runtime", ["Fragment", "jsxDEV"]]
+          ] as const) {
+            // A bundled peer must remain a static import so the host can
+            // either link it or leave it external with the ESM import kind.
+            this.emitFile({
+              type: "asset",
+              fileName: `native/${runtime}.mjs`,
+              source: `export { default } from "react/${runtime}";\n`
+            });
+            // Native CommonJS has the issuer's loader, including under PnP.
+            // It also resolves React 16/17's extensionless JSX paths. A
+            // bundled CommonJS module instead links the local ESM relay.
+            this.emitFile({
+              type: "asset",
+              fileName: `native/${runtime}.cjs`,
+              source: [
+                "const load = module.require;",
+                `const peer = load ? load.call(module, "react/${runtime}") : require("./${runtime}.mjs").default;`,
+                ...bindings.map((name) => `exports.${name} = peer.${name};`),
+                ""
+              ].join("\n")
+            });
+          }
+        }
+      }
+    ],
     build: {
       lib: {
         entry: {
@@ -38,7 +71,7 @@ export default (viteConfigEnv: ConfigEnv) => {
       ? { interop: "compat" as const }
       : {
           // Node ESM cannot address the extensionless React 16/17 subpaths.
-          // The internal Node target delegates through the compiled CJS entry.
+          // Keep native peer selection local to this package.
           paths: {
             "react/jsx-runtime": "#native-jsx-runtime",
             "react/jsx-dev-runtime": "#native-jsx-dev-runtime"

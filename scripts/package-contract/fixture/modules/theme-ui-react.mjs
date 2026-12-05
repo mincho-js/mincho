@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
 import { build } from "vite";
 import { vanillaExtractPlugin } from "@vanilla-extract/vite-plugin";
 import { minchoVitePlugin } from "@mincho-js/vite";
@@ -74,6 +75,25 @@ assert.equal(configProbe.status, 0, configProbe.stderr);
 const root = join(import.meta.dirname, "../theme-ui-react");
 const jsxCssProp = { importSource: source };
 const external = /^react(?:\/|$)/;
+
+// Exercise Node ESM with the application's React peer kept external.
+const peerEntry = join(root, "dist-node/jsx-peers.mjs");
+await esbuild({
+  stdin: {
+    contents: `export { jsx } from "@mincho-js/react/compiled-jsx-runtime";
+      export { jsxDEV } from "@mincho-js/react/compiled-jsx-dev-runtime";`,
+    resolveDir: root
+  },
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  external: ["react", "react/*"],
+  outfile: peerEntry
+});
+const peers = await import(pathToFileURL(peerEntry).href);
+assert.equal(peers.jsx, (await import("react/jsx-runtime")).jsx);
+assert.equal(peers.jsxDEV, (await import("react/jsx-dev-runtime")).jsxDEV);
+assert.equal(peers.jsx("span", { children: "peer" }).props.children, "peer");
 
 const vite = await build({
   root,
