@@ -9,7 +9,10 @@ import React, {
   type ComponentProps,
   type ComponentType,
   type ElementType,
-  type Ref
+  type ForwardRefExoticComponent,
+  type PropsWithoutRef,
+  type Ref,
+  type RefAttributes
 } from "react";
 
 const { createElement, forwardRef } = React;
@@ -25,12 +28,16 @@ type StyledProps = {
   [key: string]: unknown;
 };
 
+type StyledRuntimeComponent<Props> = ForwardRefExoticComponent<
+  PropsWithoutRef<Props> & RefAttributes<unknown>
+>;
+
 export function $$styled<T extends ComponentType<unknown>>(
   component: T,
   styles: StyledRecipe,
   propNames: readonly string[] = [],
   numericUnits: Readonly<Record<string, "px" | "mixed">> = {}
-) {
+): StyledRuntimeComponent<ComponentProps<T> & StyledProps> {
   type Props = ComponentProps<typeof component> & StyledProps;
 
   const variantKeys = getVariantKeys(styles);
@@ -103,7 +110,7 @@ export function $$styledChain(
     styles: StyledRecipe;
     variantKeys: readonly string[];
   }[]
-) {
+): StyledRuntimeComponent<StyledProps> {
   const compiledStages = stages.map(({ styles, variantKeys }) => ({
     styles,
     variantKeys: new Set(variantKeys)

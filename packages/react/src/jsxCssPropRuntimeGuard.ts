@@ -1,12 +1,12 @@
-import React from "react";
+import React, { type createElement as reactCreateElement } from "react";
 
 // TypeScript falls back to the scoped root when key follows a spread.
 export const createElement = ((
-  ...args: Parameters<typeof React.createElement>
+  ...args: Parameters<typeof reactCreateElement>
 ) => {
   throwForOwnCssProp(args[1]);
   return React.createElement(...args);
-}) as typeof React.createElement;
+}) as typeof reactCreateElement;
 
 const missedTransformErrorMessage =
   "Mincho JSX css prop was not compiled. Enable the Mincho transform with jsxCssProp: true and ensure it runs before React JSX transform.";
