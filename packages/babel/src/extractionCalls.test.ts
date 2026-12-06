@@ -3610,6 +3610,90 @@ describe("source invocation primitive result receipts", () => {
 });
 
 describe("published preset results", () => {
+  it.each(["inert", "mutate", "throw"] as const)(
+    "preserves object evaluation order with a %s suffix",
+    (suffix) => {
+      const source = `import { make, css } from "preset";
+        import { touch } from "effects";
+        const shared = { color: "red" };
+        export const panels = {
+          first: make(shared),
+          nested: { second: make(shared) },
+          tail: ${suffix === "inert" ? "1" : "touch()"}
+        };
+        export const label = css(shared);`;
+      const { code, result } = babelTransform(source, {
+        extractCalls: { preset: ["make", "css"] }
+      });
+      const events: string[] = [];
+      let palette = "red";
+      const modules = {
+        preset: {
+          make(input: { color: string }) {
+            events.push(`make ${input.color}`);
+            return input.color;
+          },
+          css() {
+            events.push(`css ${palette}`);
+            return palette;
+          }
+        },
+        effects: {
+          touch() {
+            events.push("touch");
+            if (suffix === "throw") throw new Error("palette unavailable");
+            palette = "blue";
+            return 1;
+          }
+        }
+      };
+      const sheet = executeModule(result[1], modules);
+      if (suffix === "inert")
+        expect(events).toEqual(["make red", "make red", "css red"]);
+      const run = () => executeModule(code, { ...modules, [result[0]]: sheet });
+      if (suffix === "throw") {
+        expect(run).toThrow("palette unavailable");
+        expect(events).toEqual(["make red", "make red", "touch"]);
+      } else {
+        expect(run().label).toBe(suffix === "inert" ? "red" : "blue");
+        expect(events).toEqual(
+          suffix === "inert"
+            ? ["make red", "make red", "css red"]
+            : ["make red", "make red", "touch", "css blue"]
+        );
+      }
+    }
+  );
+
+  it("extracts every selected call in a nested static rule group", () => {
+    const source = `import { make, css } from "preset";
+      const shared = { color: "red" };
+      export const panels = {
+        base: make(shared),
+        variants: { active: true ? make(shared) : unused() },
+        rules: [css(shared), css(shared)]
+      };
+      export const label = css(shared);`;
+    const { code, result } = babelTransform(source, {
+      extractCalls: { preset: ["make", "css"] }
+    });
+    const events: string[] = [];
+    const preset = {
+      make: () => events.push("make"),
+      css: () => events.push("css")
+    };
+    const sheet = executeModule(result[1], { preset });
+    expect(events).toEqual(["make", "make", "css", "css", "css"]);
+    const app = executeModule(code, { preset, [result[0]]: sheet });
+    expect(app.panels).toEqual({
+      base: 1,
+      variants: { active: 2 },
+      rules: [3, 4]
+    });
+    expect(app.label).toBe(5);
+    expect(events).toHaveLength(5);
+  });
+
   it("leaves object projections at runtime and publishes each producer in order", () => {
     const source = `import { make, css } from "preset";
       const shared = { color: "red" };
