@@ -3694,6 +3694,41 @@ describe("published preset results", () => {
     expect(events).toHaveLength(5);
   });
 
+  it.each(["", "left", "right"])(
+    "tracks build consumers through converging projections (%s)",
+    (arm) => {
+      const source = `import { make, css } from "preset";
+      const shared = { color: "red" };
+      const output = make(shared);
+      const { a, b } = { a: output.a, b: output.b };
+      const { left, right } = { left: a, right: b };
+      export const label = css(shared);
+      export function read() { return [left, right, label]; }
+      ${arm && `export const selected = css(${arm});`}`;
+      const { code, result } = babelTransform(source, {
+        extractCalls: { preset: ["make", "css"] }
+      });
+      const events: string[] = [];
+      const preset = {
+        make: () => {
+          events.push("make");
+          return { a: "left", b: "right" };
+        },
+        css: (value: { color: string } | string) => {
+          const color = typeof value === "string" ? value : value.color;
+          events.push(color);
+          return color;
+        }
+      };
+      const sheet = executeModule(result[1], { preset });
+      expect(events).toEqual(arm ? [] : ["make", "red"]);
+      const app = executeModule(code, { preset, [result[0]]: sheet });
+      expect((app.read as () => unknown)()).toEqual(["left", "right", "red"]);
+      if (arm) expect(app.selected).toBe(arm);
+      expect(events).toEqual(arm ? ["make", "red", arm] : ["make", "red"]);
+    }
+  );
+
   it("leaves object projections at runtime and publishes each producer in order", () => {
     const source = `import { make, css } from "preset";
       const shared = { color: "red" };
