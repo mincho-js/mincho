@@ -205,10 +205,22 @@ type DefineRulesNestedCallback = (...args: never[]) => unknown;
 // resolvers whose object argument accepts {} keep that valid input.
 declare const defineRulesResolverInput: unique symbol;
 
-type ResolverConditionMetadata<Expected> = Expected extends unknown
+type ResolverConditionMap<Expected> = Expected extends unknown
   ? typeof defineRulesResolverInput extends keyof Expected
-    ? Exclude<Expected[typeof defineRulesResolverInput], undefined>
+    ? Expected
     : never
+  : never;
+
+type ResolverConditionMetadata<Expected> = Exclude<
+  ExpectedProperty<
+    ResolverConditionMap<Expected>,
+    typeof defineRulesResolverInput
+  >,
+  undefined
+>;
+
+type ResolverArgument<Metadata> = Metadata extends { input: infer Arg }
+  ? Arg
   : never;
 
 // With declared conditions, a factory can accept its own conditional field
@@ -249,46 +261,94 @@ type DefineRulesAllowsEmptyInput<Args, Expected> =
           : true
       : true;
 
+// The resolver owns data at a final leaf. Untyped parameters provide no
+// evidence that a method belongs to the payload.
+type ResolverObjectArgument<Expected> =
+  ResolverArgument<ResolverConditionMetadata<Expected>> extends infer Arg
+    ? unknown extends Arg
+      ? never
+      : Extract<Arg, object>
+    : never;
+
+type IsResolverObject<Args, Expected> =
+  Args extends ResolverObjectArgument<Expected>
+    ? [keyof Args] extends [keyof ResolverConditionMap<Expected>]
+      ? false
+      : true
+    : false;
+
+// A condition map's base goes straight to the resolver, even when the payload
+// has condition-like keys. Other conditions recur through normal dispatch.
+type FinalResolverObject<Value, Expected> =
+  Value extends DefineRulesNestedCallback
+    ? never
+    : Extract<Value, ResolverObjectArgument<Expected>>;
+
 export type DefineRulesDirectCssInput<
   Args,
   Expected = Args,
   PreserveArrayShape extends boolean = false
 > = Args extends DefineRulesNestedCallback
   ? never
-  : Args extends readonly [infer Head, ...infer Tail]
-    ? readonly [
-        DefineRulesDirectCssInput<
-          Head,
-          ExpectedArrayItem<Expected>,
-          PreserveArrayShape
-        >,
-        ...DefineRulesDirectCssInput<Tail, Expected, PreserveArrayShape>
-      ]
-    : Args extends ReadonlyArray<infer Item>
-      ? PreserveArrayShape extends true
-        ? {
-            [K in keyof Args]: DefineRulesDirectCssInput<
-              Args[K],
-              ExpectedArrayItem<Expected>,
-              true
-            >;
-          }
-        : DefineRulesDirectCssInput<Item, ExpectedArrayItem<Expected>>[]
-      : Args extends object
-        ? DefineRulesAllowsEmptyInput<Args, Expected> extends false
-          ? never
-          : {
-              [Key in keyof Args]: DefineRulesDirectCssInput<
-                Args[Key],
-                ExpectedProperty<Expected, Key>,
-                PreserveArrayShape
+  : IsResolverObject<Args, Expected> extends true
+    ? Args
+    : Args extends readonly [infer Head, ...infer Tail]
+      ? readonly [
+          DefineRulesDirectCssInput<
+            Head,
+            ExpectedArrayItem<Expected>,
+            PreserveArrayShape
+          >,
+          ...DefineRulesDirectCssInput<Tail, Expected, PreserveArrayShape>
+        ]
+      : Args extends ReadonlyArray<infer Item>
+        ? PreserveArrayShape extends true
+          ? {
+              [K in keyof Args]: DefineRulesDirectCssInput<
+                Args[K],
+                ExpectedArrayItem<Expected>,
+                true
               >;
             }
-        : Args;
+          : DefineRulesDirectCssInput<Item, ExpectedArrayItem<Expected>>[]
+        : Args extends object
+          ? DefineRulesAllowsEmptyInput<Args, Expected> extends false
+            ? never
+            : {
+                [Key in keyof Args]:
+                  | (Key extends "base"
+                      ? FinalResolverObject<Args[Key], Expected>
+                      : never)
+                  | DefineRulesDirectCssInput<
+                      Args[Key],
+                      ExpectedProperty<Expected, Key>,
+                      PreserveArrayShape
+                    >;
+              }
+          : Args;
+
+// Without resolver metadata, validate only the authored CSS structure.
+type DefineRulesStructuralCssInput<Args> =
+  Args extends DefineRulesNestedCallback
+    ? never
+    : Args extends readonly [infer Head, ...infer Tail]
+      ? readonly [
+          DefineRulesStructuralCssInput<Head>,
+          ...DefineRulesStructuralCssInput<Tail>
+        ]
+      : Args extends ReadonlyArray<infer Item>
+        ? DefineRulesStructuralCssInput<Item>[]
+        : Args extends object
+          ? { [Key in keyof Args]: DefineRulesStructuralCssInput<Args[Key]> }
+          : Args;
+
+type DefineRulesCssArgument<Args, Expected> = [Expected] extends [never]
+  ? DefineRulesStructuralCssInput<Args>
+  : DefineRulesDirectCssInput<Args, Expected>;
 
 type DefineRulesContextualCssInput<Args, Context, Expected = Args> = (
   context: Context
-) => DefineRulesDirectCssInput<Args, Expected>;
+) => DefineRulesCssArgument<Args, Expected>;
 
 type NeedsEmptyInputValidation<Definition> = Definition extends (
   arg: infer Input
@@ -323,7 +383,7 @@ export interface DefineRulesCss<
     >
   ): string;
   <const Args extends CssInput>(
-    args: DefineRulesDirectCssInput<
+    args: DefineRulesCssArgument<
       Args,
       ValidateEmptyInputs extends true ? CssInput : never
     >
@@ -336,7 +396,7 @@ export interface DefineRulesCss<
     >
   ): CSSRule;
   raw<const Args extends CssInput>(
-    args: DefineRulesDirectCssInput<
+    args: DefineRulesCssArgument<
       Args,
       ValidateEmptyInputs extends true ? CssInput : never
     >
