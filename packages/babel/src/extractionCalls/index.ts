@@ -327,8 +327,43 @@ function collectArgumentEvaluation(
   return { values, unknown, selectedBranches, ownedCalls };
 }
 
+// A later call that consumes the whole initializer already evaluates these
+// fields in order. Keep this exception local to its captured declaration.
+function capturesCompleteInitializer(
+  callee: NodePath<t.Node>,
+  object: NodePath<t.ObjectExpression>,
+  analysis: ReplayAnalysis
+): boolean {
+  const call = callee.parentPath;
+  const declaration = object.findParent(
+    (path) =>
+      path.isVariableDeclarator() || path.isFunction() || path.isStatement()
+  );
+  if (
+    !call?.isCallExpression() ||
+    call.node.callee !== callee.node ||
+    !declaration?.isVariableDeclarator() ||
+    !t.isIdentifier(declaration.node.id) ||
+    declaration.parentPath.parentPath?.isExportDeclaration()
+  )
+    return false;
+  const plan = planExtractionBindings(call, undefined, analysis);
+  return (
+    !plan.runtimeBinding &&
+    plan.bindings.some(
+      (binding) =>
+        binding.constant &&
+        binding.path === declaration &&
+        binding.referencePaths.every((use) =>
+          use.findParent((owner) => owner === call)
+        )
+    )
+  );
+}
+
 function isUnconditionalModuleCall(
   callee: NodePath<t.Node>,
+  peer: NodePath<t.Node>,
   analysis: ReplayAnalysis,
   replay: (value: NodePath<t.Node>) => EvaluationProof,
   sharedValue: (value: NodePath<t.Node>) => EvaluationProof,
@@ -400,12 +435,28 @@ function isUnconditionalModuleCall(
     if (!step || step.kind !== "evaluate") return false;
 
     if (step.operand.execution !== "eager") return false;
+    if (insideReplayedCall) continue;
     if (
-      !insideReplayedCall &&
       analysis.branches.proveSteps(
         plan.steps.slice(0, stepIndex),
         requirements
       ) === "unknown"
+    )
+      return false;
+
+    // A provider call after the object also depends on its remaining fields.
+    // A peer within the object already checks its own evaluation prefix.
+    if (
+      parent.isObjectExpression() &&
+      (peer.getFunctionParent() !== parent.getFunctionParent() ||
+        peer.node.start == null ||
+        parent.node.end == null ||
+        peer.node.start >= parent.node.end) &&
+      analysis.branches.proveSteps(
+        plan.steps.slice(stepIndex + 1),
+        requirements
+      ) === "unknown" &&
+      !capturesCompleteInitializer(peer, parent, analysis)
     )
       return false;
   }
@@ -1324,6 +1375,7 @@ function proveExtractionReference(
           if (
             !isUnconditionalModuleCall(
               callee,
+              sibling,
               analysis,
               isReplayedValue,
               isSharedValue,
@@ -1332,6 +1384,7 @@ function proveExtractionReference(
             ) ||
             !isUnconditionalModuleCall(
               sibling,
+              callee,
               analysis,
               isReplayedValue,
               isSharedValue,
