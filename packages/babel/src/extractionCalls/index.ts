@@ -1632,35 +1632,39 @@ function proveExtractionReference(
         }
         return bindings;
       };
-      const hasBuildConsumer = (
-        output: Binding,
-        seen = new Set<Binding>()
-      ): boolean => {
-        if (seen.has(output)) return false;
-        const next = new Set(seen).add(output);
-        return output.referencePaths.some((reference) => {
-          for (
-            let owner: NodePath<t.Node> | null = reference.parentPath;
-            owner;
-            owner = owner.parentPath
-          ) {
-            if (
-              owner.isCallExpression() &&
-              (!owner.getFunctionParent() || buildEvaluationOwner(owner)) &&
-              !isRuntimeInvocation(owner.get("callee")) &&
-              isRegisteredExtractionReference(owner.get("callee"))
-            )
-              return true;
-            if (owner.isVariableDeclarator() || owner.isFunctionDeclaration()) {
-              const aliases = publicationBindings(owner);
-              return (
-                !aliases ||
-                aliases.some((alias) => hasBuildConsumer(alias, next))
-              );
+      const hasBuildConsumer = (outputs: Binding[]): boolean => {
+        const pending = [...outputs];
+        const visited = new Set<Binding>();
+        while (pending.length) {
+          const output = pending.pop()!;
+          if (visited.has(output)) continue;
+          visited.add(output);
+          for (const reference of output.referencePaths) {
+            for (
+              let owner: NodePath<t.Node> | null = reference.parentPath;
+              owner;
+              owner = owner.parentPath
+            ) {
+              if (
+                owner.isCallExpression() &&
+                (!owner.getFunctionParent() || buildEvaluationOwner(owner)) &&
+                !isRuntimeInvocation(owner.get("callee")) &&
+                isRegisteredExtractionReference(owner.get("callee"))
+              )
+                return true;
+              if (
+                owner.isVariableDeclarator() ||
+                owner.isFunctionDeclaration()
+              ) {
+                const aliases = publicationBindings(owner);
+                if (!aliases) return true;
+                for (const alias of aliases) pending.push(alias);
+                break;
+              }
             }
           }
-          return false;
-        });
+        }
+        return false;
       };
       const proveTerminalPublication = (
         producer: NodePath<t.CallExpression>
@@ -1685,7 +1689,7 @@ function proveExtractionReference(
         const outputs = publicationBindings(declaration);
         if (
           !outputs ||
-          outputs.some((output) => hasBuildConsumer(output)) ||
+          hasBuildConsumer(outputs) ||
           isInsideExtractCallsImplementation(producer) ||
           isIgnoredExtractionCall(producer) ||
           !hasExtractableBindings(producer, analysis) ||
