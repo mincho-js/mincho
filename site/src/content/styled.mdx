@@ -430,7 +430,10 @@ HTML and SVG element names, so `defineRules(definition).styled(MyComponent, opti
 is not supported in any extraction context. Author these intrinsic component
 definitions in a `.css.ts` file, a `mincho$()` static block, or a module registered
 with `extractCalls`. The output uses the existing styled runtime and compiled
-recipe classes.
+recipe classes. For the `button.css.ts` example above, install
+`@vanilla-extract/vite-plugin` and add `vanillaExtractPlugin()` after
+`minchoVitePlugin()` in your Vite plugins. See the
+[complete Vite configuration](/docs/theme-ui#install-and-configure).
 
 To wrap a React component function, use the separate top-level `styled` export
 from `@mincho-js/react`: `styled(MyComponent, options)`. This call must be processed

@@ -15,6 +15,7 @@ import {
   type StyledComponent
 } from "@mincho-js/react";
 import { atRuleKeyInfo } from "@mincho-js/transform-to-vanilla";
+import selectorParser from "postcss-selector-parser";
 import type { ComponentPropsWithRef } from "react";
 
 export type Definition = {
@@ -260,13 +261,15 @@ function mergeGroups(source: StyleObject, groups: StyleObject): StyleObject {
       }
 
       assertNativeValues(style);
+      const overrides = { ...style };
+      if (overrides.variant === undefined) delete overrides.variant;
       next[name] = {
         ...Object.fromEntries(
           Object.entries(isObject(previous[name]) ? previous[name] : {}).filter(
-            ([key]) => !Object.hasOwn(style, key)
+            ([key]) => !Object.hasOwn(overrides, key)
           )
         ),
-        ...style
+        ...overrides
       };
     }
 
@@ -274,6 +277,26 @@ function mergeGroups(source: StyleObject, groups: StyleObject): StyleObject {
   }
 
   return merged;
+}
+
+// Scope each native selector-list member to the component before raw() lowers it.
+function scopeSelectorList(key: string): string {
+  if (!key.includes(",")) return key;
+  return selectorParser((root) => {
+    root.each((member) => {
+      let nested = false;
+      member.walkNesting(() => {
+        nested = true;
+      });
+      if (nested) return;
+      const first = member.nodes.find((node) => node.type !== "comment");
+      if (!first) return;
+      member.first.spaces.before = "";
+      if (first.type !== "pseudo" && first.type !== "attribute")
+        member.prepend(selectorParser.combinator({ value: " " }));
+      member.prepend(selectorParser.nesting({ value: "&" }));
+    });
+  }).processSync(key);
 }
 
 // Source Theme UI style objects use implicit descendant selectors. Native
@@ -441,7 +464,7 @@ export function compileComponents<D extends Definition>(
             key,
             Object.fromEntries(
               Object.entries(value).map(([condition, child]) => [
-                condition,
+                key === "selectors" ? scopeSelectorList(condition) : condition,
                 isObject(child) ? raw(prepareSelectors(child)) : child
               ])
             )
@@ -449,7 +472,7 @@ export function compileComponents<D extends Definition>(
         }
 
         if (key.includes("&") || key.startsWith(":") || key.startsWith("[")) {
-          return [key, raw(prepareSelectors(value))];
+          return [scopeSelectorList(key), raw(prepareSelectors(value))];
         }
 
         return [key, key.startsWith("_") ? prepareSelectors(value) : value];

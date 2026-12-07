@@ -81,7 +81,8 @@
   "dependencies": {
     "@mincho-js/css": "workspace:^",
     "@mincho-js/preset-theme-ui": "workspace:^",
-    "@mincho-js/transform-to-vanilla": "workspace:^"
+    "@mincho-js/transform-to-vanilla": "workspace:^",
+    "postcss-selector-parser": "catalog:"
   },
   "peerDependencies": {
     "@mincho-js/react": "workspace:^",

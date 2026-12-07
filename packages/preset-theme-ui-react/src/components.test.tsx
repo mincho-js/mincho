@@ -136,6 +136,82 @@ describe("Theme UI component factories", () => {
     expect(css).toContain('"fontWeight":700,"color":"#996600"');
   });
 
+  it("treats a forwarded optional inheritance path like omission", () => {
+    const core = definition();
+    function variants(variant?: string) {
+      return createComponents(core, {
+        text: {
+          parent: { color: "primary" },
+          omitted: { fontWeight: "body" },
+          forwarded: { variant, fontWeight: "body" }
+        }
+      });
+    }
+    const Text = materialize(variants().Text);
+    function appliedRules(variant: "omitted" | "forwarded") {
+      const markup = renderToStaticMarkup(<Text variant={variant} />);
+      const classes = /class="([^"]+)"/.exec(markup)![1].split(" ");
+      return emitted
+        .filter(isGlobalRule)
+        .filter((rule) => classes.includes(rule.selector.slice(1)));
+    }
+    expect(appliedRules("omitted").length).toBeGreaterThan(0);
+    expect(appliedRules("forwarded")).toEqual(appliedRules("omitted"));
+
+    variants("text.parent");
+    expect(JSON.stringify(emitted)).toContain(
+      '"color":"#111199","fontWeight":400'
+    );
+    expect(() => variants("text.missing")).toThrow(/Unknown/);
+    expect(() =>
+      compileComponents(core, { text: { child: { variant: null } } })
+    ).toThrow(/must be a string/);
+  });
+
+  it("keeps an inherited stock path when its override forwards undefined", () => {
+    compileComponents(
+      definition(),
+      { text: { child: { variant: undefined, fontWeight: "body" } } },
+      {
+        text: {
+          parent: { color: "primary" },
+          child: { variant: "text.parent" }
+        }
+      }
+    );
+    expect(JSON.stringify(emitted)).toContain(
+      '"color":"#111199","fontWeight":400'
+    );
+  });
+
+  it("scopes each selector-list branch within a native condition", () => {
+    const core = defineRules({
+      properties: { color: { brand: "green" } },
+      conditions: { wide: { "@media": "(min-width: 1px)" } }
+    });
+    createComponents(core, {
+      text: {
+        accent: {
+          _wide: {
+            ":hover, :focus": { color: "brand" },
+            ":is(:hover, :focus), &[data-active]": { color: "brand" }
+          }
+        }
+      }
+    });
+    const selectors = emitted
+      .filter(isGlobalRule)
+      .map((entry) => entry.selector);
+    expect(selectors).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^(\.[\w-]+):hover,\s*\1:focus$/),
+        expect.stringMatching(
+          /^(\.[\w-]+):is\(:hover,\s*:focus\),\s*\1\[data-active\]$/
+        )
+      ])
+    );
+  });
+
   it("expands shortcuts after positioning inherited and local declarations", () => {
     const { Box } = createComponents(definition(), {
       variants: {

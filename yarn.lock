@@ -2581,6 +2581,7 @@ __metadata:
     "@types/react-dom": "catalog:"
     "@vanilla-extract/css": "catalog:"
     eslint-config-custom: "workspace:^"
+    postcss-selector-parser: "catalog:"
     prettier-config-custom: "workspace:^"
     react: "catalog:"
     react-dom: "catalog:"
