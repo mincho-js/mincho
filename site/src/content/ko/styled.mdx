@@ -430,6 +430,9 @@ React 컴포넌트에서 `<Button tone="muted">Continue</Button>`처럼 사용�
 추출 컨텍스트에서도 지원하지 않습니다. 기본 요소를 사용하는 이 컴포넌트 정의는
 `.css.ts` 파일, `mincho$()` 정적 블록 또는 `extractCalls`에 등록한 모듈에서
 작성하세요. 결과물은 기존 styled 런타임과 컴파일된 recipe 클래스를 사용합니다.
+위의 `button.css.ts` 예제를 Vite로 빌드하려면 `@vanilla-extract/vite-plugin`을 설치하고
+Vite 플러그인 목록에서 `minchoVitePlugin()` 뒤에 `vanillaExtractPlugin()`을 추가하세요.
+[전체 Vite 설정](/ko/docs/theme-ui#install-and-configure)을 참고하세요.
 
 React 컴포넌트 함수를 감싸려면 `@mincho-js/react`에서 별도로 내보내는 최상위
 `styled`를 가져와 `styled(MyComponent, options)`로 호출하세요.
