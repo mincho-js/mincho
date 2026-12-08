@@ -13,7 +13,8 @@ module.exports = defineConfig({
     // supports earlier React versions. Keep all other peer comparisons intact.
     /** @param {ReturnType<typeof ctx.Yarn.dependencies>[number]} dep */
     const scopedReactPeer = (dep) =>
-      dep.workspace.ident === "@mincho-js/preset-theme-ui-react" &&
+      (dep.workspace.ident === "@mincho-js/preset-theme-ui-react" ||
+        dep.workspace.ident === "@mincho-js/preset-tailwind-react") &&
       dep.type === "peerDependencies" &&
       dep.ident === "react";
     /** @type {typeof ctx.Yarn.dependencies} */
