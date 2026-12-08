@@ -193,6 +193,11 @@ async function main(): Promise<void> {
       );
       await assertThemeUiBrowser(consumerRoot);
       await runNode(
+        ["fixture/modules/tailwind.mjs"],
+        join(consumerRoot, "fixture", "tailwind"),
+        true
+      );
+      await runNode(
         ["fixture/modules/define-rules-language-service.mjs"],
         join(consumerRoot, "fixture", "modules"),
         true
