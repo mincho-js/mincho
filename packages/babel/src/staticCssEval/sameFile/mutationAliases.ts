@@ -3572,24 +3572,23 @@ function analyzeAliasedMutationUnchecked(
       ? evaluation.logicalAssignmentWrite(operator, value)
       : undefined;
   };
-  const hasDormantLocalOwner = (site: NodePath<t.Node>) => {
-    const fn = site.getFunctionParent();
-    const declaration = fn?.parentPath;
+  const isDormantModuleFunction = (
+    fn: NodePath<t.Function> | null,
+    site?: NodePath<t.Node>
+  ) => {
+    if (program.node.sourceType !== "module" || !fn) return false;
+    const declaration = fn.isFunctionDeclaration()
+      ? fn
+      : fn.key === "init" && fn.parentPath.isVariableDeclarator()
+        ? fn.parentPath
+        : undefined;
+    const id = declaration?.node.id;
+    if (!t.isIdentifier(id)) return false;
+    const binding = program.scope.getOwnBinding(id.name);
     if (
-      program.node.sourceType !== "module" ||
-      !fn?.isArrowFunctionExpression() ||
-      fn.key !== "init" ||
-      !declaration?.isVariableDeclarator() ||
-      declaration.parentPath?.parentPath !== program
-    )
-      return false;
-    const id = declaration.get("id");
-    if (!id.isIdentifier()) return false;
-    const binding = id.scope.getBinding(id.node.name);
-    if (
-      binding?.kind !== "const" ||
+      !binding?.constant ||
       binding.path !== declaration ||
-      !binding.constant
+      (declaration.isVariableDeclarator() && binding.kind !== "const")
     )
       return false;
     const evidence = (storeEvidence ??= collectRuntimeSourceEvidence(program));
@@ -3597,8 +3596,26 @@ function analyzeAliasedMutationUnchecked(
       evidence.bindingsCurrent &&
       !evidence.hasGlobalEval &&
       !evidence.isExported(binding) &&
-      evidence.references(binding).length === 0
+      evidence.references(binding).every((reference) => {
+        // Generator parameters run at invocation. The body requires resumption.
+        if (
+          !fn.node.generator ||
+          !site ||
+          !site.findParent((p) => p === fn.get("body"))
+        )
+          return false;
+        const call = reference.parentPath;
+        return (
+          call.isCallExpression() &&
+          reference.key === "callee" &&
+          call.parentPath.isExpressionStatement()
+        );
+      })
     );
+  };
+  const hasDormantLocalOwner = (site: NodePath<t.Node>) => {
+    const fn = site.getFunctionParent();
+    return fn?.isArrowFunctionExpression() && isDormantModuleFunction(fn);
   };
   function* storedMemberValues(
     consumption: NodePath<t.Node>,
@@ -4380,11 +4397,12 @@ function analyzeAliasedMutationUnchecked(
     if (sourceRuleTargets.size === 0) return;
     const path = operand.parentPath;
     if (!path) return;
-    // A discarded member expression still invokes the selected getter.
+    // The program walk visits unused function bodies too. A receiver origin
+    // identifies the getter but cannot establish that its read executes.
     if (
       path.isExpressionStatement() &&
       operand.isMemberExpression() &&
-      (activeOrigin || !hasDormantLocalOwner(operand)) &&
+      !isDormantModuleFunction(operand.getFunctionParent(), operand) &&
       !isProvablyUnexecuted(operand)
     ) {
       const name = selectedMemberName(operand);

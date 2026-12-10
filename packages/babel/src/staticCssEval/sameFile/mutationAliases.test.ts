@@ -2736,6 +2736,20 @@ describe("css prop alias mutation diagnostics", () => {
         false
       ],
       [
+        "a called local helper reads the standalone getter",
+        returnedObject +
+          "const holder=make(style); function read(){holder.label;} read();",
+        ["getter"],
+        true
+      ],
+      [
+        "a synchronous callback reads the standalone getter",
+        returnedObject +
+          "const holder=make(style); [0].forEach(() => {holder.label;});",
+        ["getter"],
+        true
+      ],
+      [
         "holding the returned object leaves its getter dormant",
         returnedObject + "const held = make(style);",
         [],
@@ -4041,4 +4055,42 @@ describe("validated primitive module members", () => {
       inspect(`const style = require('factory').defineStyle; ${mutation}`)
     ).toBe("may-mutate");
   });
+});
+
+it.each([
+  ["discarded iterator", "function* read(){holder.label;} read();", "red"],
+  [
+    "resumed iterator",
+    "function* read(){holder.label;} read().next();",
+    "blue"
+  ],
+  ["deleted getter", "delete holder.label;holder.label;", "red"],
+  ["surviving getter", "holder.label;", "blue"],
+  [
+    "conditional deletion",
+    "if (flag) delete holder.label;holder.label;",
+    "blue"
+  ],
+  ["inherited getter", "delete holder.label;holder.label;", "green"],
+  [
+    "restored getter",
+    "delete holder.label;Object.defineProperty(holder,'label',{get(){style.color='blue'}});holder.label;",
+    "blue"
+  ]
+])("observes the actual rule color for a %s", (name, usage, color) => {
+  const source = `const style={color:"red"};const make=rule=>({
+    ${name === "inherited getter" ? '__proto__:{get label(){rule.color="green";return 1}},' : ""}
+    get label(){rule.color="blue";return 2}
+  }); const holder=make(style); ${usage}`;
+  expect(new Function("flag", source + "; return style.color;")(false)).toBe(
+    color
+  );
+  const { options, run } = cssTransform(source, "same-file");
+  if (color === "red") {
+    run();
+    expect(options.result[1]).toMatch(/color: ["']red["']/);
+  } else {
+    expect(run).toThrow();
+    expect(options.result[1]).toBe("");
+  }
 });
