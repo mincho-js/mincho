@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { resolveFromModule } from "../moduleResolution.js";
+import { resolvePackageImport } from "./packageImport.js";
 import type { ExtractCallsAnalysis, PreparedExtractCalls } from "./types.js";
 
 const scriptExtensions = [
@@ -25,7 +26,8 @@ export function canonicalExtractCallsFile(filename: string): string {
 /** Node/PnP resolution, plus the source extensions commonly used with TypeScript. */
 export function resolveExtractCallsFile(
   importer: string,
-  source: string
+  source: string,
+  mode: "import" | "require" = "require"
 ): string | null {
   if (source.startsWith(".") || isAbsolute(source)) {
     const path = resolve(dirname(importer), source);
@@ -52,6 +54,8 @@ export function resolveExtractCallsFile(
         /* Try the next source extension. */
       }
     }
+  } else if (mode === "import") {
+    return resolvePackageImport(importer, source);
   }
 
   try {
@@ -72,7 +76,11 @@ export function runExtractCallsAnalysisSync(
     try {
       const value =
         request.kind === "resolve"
-          ? resolveExtractCallsFile(request.importer, request.source)
+          ? resolveExtractCallsFile(
+              request.importer,
+              request.source,
+              request.mode
+            )
           : readFileSync(request.id, "utf8");
 
       step = analysis.next(value);

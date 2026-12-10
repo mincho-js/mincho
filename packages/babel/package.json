@@ -58,6 +58,7 @@
     "@babel/helper-module-imports": "catalog:",
     "@babel/preset-typescript": "catalog:",
     "@babel/traverse": "catalog:",
+    "@dual-bundle/import-meta-resolve": "catalog:",
     "@emotion/hash": "catalog:",
     "@mincho-js/css": "workspace:^",
     "@mincho-js/transform-runtime": "workspace:^",
