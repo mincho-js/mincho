@@ -12,7 +12,7 @@ import disk, {
   symlink,
   unlink
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, parse, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import esbuild from "esbuild";
@@ -3118,6 +3118,213 @@ it.each([true, false])(
   }
 );
 
+function cssOnLoadResult(
+  contents: string,
+  { watchFiles, watchDirs }: Awaited<ReturnType<typeof compile>>
+): esbuild.OnLoadResult {
+  return {
+    contents,
+    loader: "css",
+    watchFiles,
+    watchDirs
+  };
+}
+
+it.each([
+  { edit: "explicit file", preserveSymlinks: false },
+  { edit: "inherited parent", preserveSymlinks: false },
+  { edit: "inherited parent", preserveSymlinks: true }
+])(
+  "watches an explicit child tsconfig through external Babel ($edit, preserveSymlinks=$preserveSymlinks)",
+  async ({ edit, preserveSymlinks }) => {
+    const sdkDirectory = process.cwd();
+    const load = createRequire(join(sdkDirectory, "package.json"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "explicit-tsconfig-"))
+    );
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    // Model a project entered after the SDK loaded. Using the current cwd to
+    // resolve its default would select a different file even after normalizing "..".
+    const babelRoot = join(
+      root,
+      relative(parse(sdkDirectory).root, sdkDirectory)
+    );
+    await mkdir(babelRoot, { recursive: true });
+    useCacheFixtureCwd(babelRoot);
+    const work = join(root, "child");
+    const configs = join(root, "configs");
+    await Promise.all([mkdir(work), mkdir(configs)]);
+    const filePath = join(root, "entry.tsx");
+    const contents = 'export {color} from "./view.tsx";';
+    const alternate = join(configs, "alternate.json");
+    const link = join(work, "selected.json");
+    const parent = join(preserveSymlinks ? work : configs, "base.json");
+    const edited = edit === "explicit file" ? alternate : parent;
+    const choose = (file: string, factory: string) =>
+      writeFile(
+        file,
+        JSON.stringify({ compilerOptions: { jsxFactory: factory } })
+      );
+    await Promise.all([
+      writeFile(join(root, "package.json"), '{"name":"caller-style"}'),
+      writeFile(join(babelRoot, "babel.config.json"), "{}"),
+      writeFile(filePath, contents),
+      writeFile(join(root, "view.tsx"), 'export const color="disk";'),
+      choose(join(root, "tsconfig.json"), "unused"),
+      writeFile(alternate, '{"extends":"./base.json"}'),
+      choose(join(configs, "base.json"), "h"),
+      choose(join(work, "base.json"), "h"),
+      symlink(alternate, link)
+    ]);
+    const supply = (): esbuild.OnLoadResult => ({
+      contents:
+        'function h(){return "blue"} function paint(){return "red"} export const color=<swatch/>;',
+      loader: "tsx"
+    });
+    const caller: esbuild.Plugin = {
+      name: "caller-view",
+      setup(b) {
+        if (edit === "explicit file") {
+          delete b.initialOptions.absWorkingDir;
+          b.initialOptions.tsconfig = relative(sdkDirectory, link);
+        } else {
+          b.initialOptions.absWorkingDir = work;
+          b.initialOptions.tsconfig = "selected.json";
+        }
+        b.initialOptions.preserveSymlinks = preserveSymlinks;
+        b.onLoad({ filter: /[/\\]view\.tsx$/, namespace: "file" }, supply);
+      }
+    };
+    const resolverCache = new Map<string, string>();
+    const run = (plugins = [caller]) =>
+      compile({
+        cwd: root,
+        filePath,
+        originalPath: filePath,
+        contents,
+        plugins,
+        resolverCache
+      });
+    function css(source: string) {
+      const mod = { exports: { color: "" } };
+      new Function("module", "exports", "require", source)(
+        mod,
+        mod.exports,
+        load
+      );
+      return `.swatch{color:${mod.exports.color}}`;
+    }
+    const stockCss = async () =>
+      css(
+        (
+          await esbuild.build({
+            entryPoints: [filePath],
+            bundle: true,
+            write: false,
+            platform: "node",
+            format: "cjs",
+            plugins: [caller]
+          })
+        ).outputFiles[0].text
+      );
+
+    const styles: string[] = [];
+    const errors: string[] = [];
+    let watches: string[] = [];
+    const ctx = await esbuild.context({
+      absWorkingDir: root,
+      entryPoints: ["render:swatch"],
+      bundle: true,
+      write: false,
+      minifyWhitespace: true,
+      tsconfigRaw: {},
+      outfile: "out.css",
+      plugins: [
+        {
+          name: "render-style",
+          setup(b) {
+            b.onResolve({ filter: /^render:swatch$/ }, () => ({
+              path: "swatch.css",
+              namespace: "render"
+            }));
+            b.onLoad({ filter: /.*/, namespace: "render" }, async () => {
+              const out = await run();
+              watches = out.watchFiles;
+              return cssOnLoadResult(css(out.source), out);
+            });
+            b.onEnd((result) => {
+              errors.push(...result.errors.map((e) => e.text));
+              if (!result.errors.length)
+                styles.push(result.outputFiles![0].text.trim());
+            });
+          }
+        }
+      ]
+    });
+    const expectColor = async (color: string) => {
+      const stock = await stockCss();
+      expect(stock).toBe(`.swatch{color:${color}}`);
+      await vi.waitFor(
+        () => {
+          expect(errors).toEqual([]);
+          expect(styles.at(-1), JSON.stringify({ styles, watches })).toBe(
+            stock
+          );
+        },
+        { timeout: 5000 }
+      );
+    };
+    try {
+      await ctx.watch();
+      await expectColor("blue");
+      expect(watches).toContain(join(babelRoot, "babel.config.json"));
+      await choose(edited, "paint");
+      await expectColor("red");
+      expect(watches).not.toContain(join(root, "tsconfig.json"));
+      expect(watches).not.toContain(
+        join(preserveSymlinks ? configs : work, "base.json")
+      );
+    } finally {
+      await ctx.dispose();
+    }
+
+    // The file can change before the first child load or its completed metafile.
+    await expect(
+      run([
+        caller,
+        {
+          name: "edit-before-publication",
+          setup(b) {
+            b.onStart(() => choose(edited, "h"));
+          }
+        }
+      ])
+    ).rejects.toThrow(edited);
+    if (edit === "explicit file") {
+      const inline = await run([
+        caller,
+        {
+          name: "inline-config",
+          setup(b) {
+            delete b.initialOptions.tsconfig;
+            b.initialOptions.tsconfigRaw = {
+              compilerOptions: { jsxFactory: "paint" }
+            };
+          }
+        }
+      ]);
+      expect(css(inline.source)).toBe(".swatch{color:red}");
+      for (const config of [
+        link,
+        alternate,
+        parent,
+        join(root, "tsconfig.json")
+      ])
+        expect(inline.watchFiles).not.toContain(config);
+    }
+  }
+);
+
 it.each(["local", "package"] as const)(
   "publishes the selected dependency tsconfig and %s parent through an external Babel bypass",
   checkDependencyConfig
@@ -3341,12 +3548,10 @@ async function checkDependencyConfig(layout: "local" | "package") {
             }));
             b.onLoad({ filter: /.*/, namespace: "render" }, async () => {
               const out = await compileStyle();
-              return {
-                contents: `.swatch{color:${execute(out.source)}}`,
-                loader: "css",
-                watchFiles: out.watchFiles,
-                watchDirs: out.watchDirs
-              };
+              return cssOnLoadResult(
+                `.swatch{color:${execute(out.source)}}`,
+                out
+              );
             });
             b.onEnd((r) => {
               if (!r.errors.length)

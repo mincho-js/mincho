@@ -2410,6 +2410,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "explicit-tsconfig-caller-tsx-loader",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\"",
+    "count": 1,
+    "reason": "The caller supplies view.tsx with esbuild's built-in TSX loader so the watch fixture can compare JSX factory changes against a stock esbuild build.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "external-babel-config-rendered-style",
     "file": "packages/integration/src/compileCache.test.ts",
     "type": "warning",
@@ -2424,7 +2434,7 @@
     "file": "packages/integration/src/compileCache.ts",
     "type": "warning",
     "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
-    "source": "if (directory.split(sep).includes(\"node_modules\")) return files;",
+    "source": "else if (!root.directory.split(sep).includes(\"node_modules\")) {",
     "count": 1,
     "reason": "esbuild skips project JSX settings inside the physical node_modules installation. The directory boundary limits which tsconfig inputs can guard publication.",
     "expires": "2026-12-31"

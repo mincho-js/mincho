@@ -11,7 +11,7 @@ import {
   resolve,
   sep
 } from "node:path";
-import type { BuildOptions, Loader, Plugin } from "esbuild";
+import esbuild, { type BuildOptions, type Loader, type Plugin } from "esbuild";
 import { CompilationInputs, fileDigest } from "./compilationInputs.js";
 import { effectiveLoader, isScriptLoader } from "./scriptLoaders.js";
 import type { CompileOptions, ScopedDependencyOptions } from "./compile.js";
@@ -53,11 +53,20 @@ type Compiled = {
   resolutions?: CompileResolutionManifest;
 };
 
+type TsconfigRoot = { file: string } | { directory: string };
+type TsconfigContext = Pick<
+  BuildOptions,
+  "absWorkingDir" | "platform" | "conditions" | "preserveSymlinks"
+>;
+
+export type PrepareDirectoryTsconfig = (
+  directory: string
+) => Promise<(timing: "before-resolution" | "watch-only") => void>;
+
 export interface CompileInputObservation {
-  prepareTsconfig?(
-    directory: string,
-    context?: Pick<BuildOptions, "platform" | "conditions">
-  ): Promise<(timing: "before-resolution" | "watch-only") => void>;
+  configureTsconfig?(
+    child: BuildOptions
+  ): Promise<PrepareDirectoryTsconfig | undefined>;
   readOwnedFile(file: string): Promise<Uint8Array>;
   readReceiptEvidence(file: string): Promise<Uint8Array | undefined>;
   beforeBabel(file: string): Promise<
@@ -148,6 +157,26 @@ export async function cachedCompile(
   } finally {
     inputs.close();
   }
+}
+
+let nativeWorkingDir: string | undefined;
+
+async function explicitTsconfigFile(file: string, absWorkingDir?: string) {
+  if (isAbsolute(file)) return resolve(file);
+  if (absWorkingDir) return resolve(absWorkingDir, file);
+  // A plugin can clear Mincho's working directory. The SDK then uses the
+  // directory it captured at import, even after process.chdir(). Its in-memory
+  // output path exposes that directory without reading a project config.
+  if (!nativeWorkingDir) {
+    const result = await esbuild.build({
+      stdin: { contents: "" },
+      outfile: "out.js",
+      tsconfigRaw: {},
+      write: false
+    });
+    nativeWorkingDir = dirname(result.outputFiles[0].path);
+  }
+  return resolve(nativeWorkingDir, file);
 }
 
 // esbuild accepts comments and trailing commas in tsconfig. Read only literal
@@ -479,8 +508,8 @@ async function compileWithInputs(
       string,
       { digest: string; revision?: string }
     >();
-    // Keep lookup candidates private until a completed script load uses their
-    // directory. Only a sample taken before native resolution can guard publication.
+    // Implicit directory candidates are provisional until a completed script
+    // load selects them. Only a pre-resolution sample can guard publication.
     // A directory at a file candidate can be replaced by a regular file. Changes
     // to entries inside the directory do not affect that choice.
     const directoryCandidate = Symbol("directory candidate");
@@ -488,13 +517,12 @@ async function compileWithInputs(
       string,
       string | null | typeof directoryCandidate | (() => Promise<boolean>)
     >;
-    type ConfigContext = Pick<BuildOptions, "platform" | "conditions">;
     const exportSelections = new Map<string, Promise<string | undefined>>();
     function configExport(
       issuer: string,
       request: string,
       pnp: boolean,
-      context: ConfigContext,
+      context: TsconfigContext,
       fresh = false
     ) {
       const platform = context.platform ?? "browser";
@@ -510,7 +538,7 @@ async function compileWithInputs(
         // tsconfig extends uses the export conditions of the active build but
         // does not apply browser replacements intended for JavaScript imports.
         const resolver = localGraphResolver({
-          absWorkingDir: options.cwd ?? process.cwd(),
+          absWorkingDir: context.absWorkingDir,
           platform: "neutral",
           conditions: [
             ...(platform === "neutral" ? [] : [platform]),
@@ -537,11 +565,9 @@ async function compileWithInputs(
       }
       return selected;
     }
-    const tsconfigChains = new Map<string, Promise<ConfigInputs>>();
-    async function tsconfigChain(directory: string, context?: ConfigContext) {
+    async function tsconfigChain(root: TsconfigRoot, context: TsconfigContext) {
       const files: ConfigInputs = new Map();
-      // esbuild skips project tsconfig settings for installed dependencies.
-      if (directory.split(sep).includes("node_modules")) return files;
+      const targets = new Map<string, string>();
 
       async function probe(file: string) {
         const input = await babelDisk.probeFile(file);
@@ -563,6 +589,19 @@ async function compileWithInputs(
         }
         if (!bytes) return false;
         visited.add(file);
+        if (!context.preserveSymlinks) {
+          // Native resolves extends from the physical config, including when
+          // only a directory on its path is a link. Guard the selected issuer
+          // as well as its bytes if the spelling is retargeted during the build.
+          const physical = await realpath(file);
+          targets.set(file, physical);
+          if (file !== physical) {
+            files.set(physical, files.get(file)!);
+            if (visited.has(physical)) return true;
+            visited.add(physical);
+            file = physical;
+          }
+        }
         for (const request of tsconfigParents(
           Buffer.from(bytes).toString("utf8")
         )) {
@@ -620,7 +659,6 @@ async function compileWithInputs(
             // Let the stock resolver interpret condition order and subpath maps.
             // esbuild's npm tsconfig lookup uses require conditions; its PnP
             // lookup uses import conditions. Neither runs child plugin callbacks.
-            if (!context) return;
             const selected = await configExport(
               issuer,
               request,
@@ -678,31 +716,26 @@ async function compileWithInputs(
             return;
         }
       }
-      for (let dir = directory; ; dir = dirname(dir)) {
-        if (
-          (await include(join(dir, "tsconfig.json"))) ||
-          (await include(join(dir, "jsconfig.json"))) ||
-          dir === dirname(dir)
-        )
-          break;
+      if ("file" in root) await include(root.file);
+      // Native skips implicit project config lookup for installed dependencies.
+      else if (!root.directory.split(sep).includes("node_modules")) {
+        for (let dir = root.directory; ; dir = dirname(dir)) {
+          if (
+            (await include(join(dir, "tsconfig.json"))) ||
+            (await include(join(dir, "jsconfig.json"))) ||
+            dir === dirname(dir)
+          )
+            break;
+        }
       }
-      return files;
-    }
-    async function prepareTsconfig(directory: string, context?: ConfigContext) {
-      // Without declared child plugins, the stock Node settings are already
-      // known before entry compilation. Dependencies use the finalized options.
-      context ??= plugins.length ? undefined : { platform: "node" };
-      const key = JSON.stringify([
-        directory,
-        context ? [context.platform ?? "browser", context.conditions] : null
-      ]);
-      let chain = tsconfigChains.get(key);
-      if (!chain) {
-        chain = tsconfigChain(directory, context);
-        tsconfigChains.set(key, chain);
-      }
-      const files = await chain;
       return (timing: "before-resolution" | "watch-only") => {
+        if (timing === "before-resolution")
+          for (const [file, physical] of targets)
+            inputs.observeFileRevision(
+              file,
+              async () =>
+                (await realpath(file).catch(() => undefined)) === physical
+            );
         for (const [path, digest] of files) {
           nativeDataWatches.add(path);
           if (timing === "before-resolution") {
@@ -722,6 +755,32 @@ async function compileWithInputs(
           }
         }
       };
+    }
+    async function configureTsconfig(child: BuildOptions) {
+      if (child.tsconfigRaw !== undefined) return;
+      const { absWorkingDir, platform, conditions, preserveSymlinks } = child;
+      const context = { absWorkingDir, platform, conditions, preserveSymlinks };
+      if (child.tsconfig) {
+        const file = await explicitTsconfigFile(child.tsconfig, absWorkingDir);
+        const receipt = await tsconfigChain({ file }, context);
+        receipt("before-resolution");
+        return;
+      }
+      const directories = new Map<string, ReturnType<typeof tsconfigChain>>();
+      const prepareDirectory: PrepareDirectoryTsconfig = (directory) => {
+        let chain = directories.get(directory);
+        if (!chain) {
+          chain = tsconfigChain({ directory }, context);
+          directories.set(directory, chain);
+        }
+        return chain;
+      };
+      const directory = child.stdin?.resolveDir;
+      if (directory === dirname(options.filePath)) {
+        const receipt = await prepareDirectory(directory);
+        receipt("before-resolution");
+      }
+      return prepareDirectory;
     }
     let rootAbsences: Promise<unknown> | undefined;
     async function managedDataLoader(file: string) {
@@ -859,7 +918,7 @@ async function compileWithInputs(
       {
         readOwnedFile,
         ...(externalBabel &&
-          isNativeChildCompiler(options) && { prepareTsconfig }),
+          isNativeChildCompiler(options) && { configureTsconfig }),
         prepareConfig,
         async readReceiptEvidence(file) {
           // Sharing a store is optional. Adopt the snapshot only if its bytes
