@@ -1,9 +1,13 @@
+import { transformSync as transformJsx } from "esbuild";
+import { executeModule } from "./testUtils/executeModule.js";
+import { vx } from "@mincho-js/transform-runtime";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { STATIC_CSS_EVAL_LIMITS } from "./staticCssEval/types.js";
 import {
   babelTransform,
   captureJsxCssPropFailure,
+  executeJsxCssPropRuntime,
   collectDynamicCssVariableRuleSnapshot,
   createUnsupportedReexportStaticCssEvalProvider,
   jsxCssPropErrorMessages,
@@ -41,6 +45,97 @@ describe("minchoBabelPlugin", () => {
     expect(code).not.toContain("getVarName");
     expect(code).not.toContain("ix");
     expect(code).not.toMatch(/vx[^\n]+from "@mincho-js\/css"/);
+  });
+
+  it.each([
+    ["padding: spacing(8), color: tone", 8],
+    ["color: tone, padding: spacing(8)", 8],
+    ["padding: spacing(), color: tone", 4]
+  ])(
+    "keeps a local spacing call alongside a render-time color (%s)",
+    (declarations, padding) => {
+      const source = `
+        function spacing(px = 4) { return px; }
+        const App = ({ tone }: { tone: string }) => <div css={{ ${declarations} }} />;
+      `;
+      const { code, result } = babelTransform(source, {
+        jsxCssProp: true,
+        optimize: { pureFunctions: true }
+      });
+
+      expect(result[1]).toMatch(new RegExp(`\\bpadding: ${padding}\\s*[,}]`));
+      expect(result[1]).toMatch(/color: _\$mincho\$\$App\w*ColorVar/);
+      expect(code).toContain('_vx(tone, "px", true)');
+      expect(
+        executeJsxCssPropRuntime(code, 'return App({ tone: "red" });')
+      ).toEqual({
+        className: "css-rule",
+        style: { "css-rule": "red" }
+      });
+    }
+  );
+
+  it.each([
+    ["8", "8px", ["color", "after"]],
+    ["", "4px", ["color", "default", "after"]]
+  ] as const)(
+    "preserves default evaluation in a mixed declaration call spacing(%s)",
+    (argument, padding, events) => {
+      const source = `
+        const events = [];
+        function readDefault() { events.push("default"); return 4; }
+        function spacing(px = readDefault()) { return px; }
+        function App(read) {
+          return <div css={{ color: read("color"), padding: spacing(${argument}) }}
+            title={read("after")} />;
+        }
+      `;
+      expect(
+        runJsxCssPropRuntime(
+          source,
+          `
+        const props = App(name => { events.push(name); return "red"; });
+        return { events, className: props.className, padding: Object.values(props.style)[0] };
+      `
+        )
+      ).toEqual({ events, className: "css-rule", padding });
+    }
+  );
+
+  it("evaluates an effectful sibling helper once before later CSS and JSX reads", () => {
+    const source = `
+      const events = [];
+      function spacing(px = 4) { return px; }
+      function margin(px) { events.push("margin"); return px; }
+      function App(read) {
+        return <div css={{ padding: spacing(8), margin: margin(3), color: read("color") }}
+          title={read("after")} />;
+      }
+    `;
+    const { result } = babelTransform(source, { jsxCssProp: true });
+    expect(result[1]).toMatch(/\bpadding: 8\s*[,}]/);
+    expect(result[1]).not.toContain("margin(3)");
+    expect(
+      runJsxCssPropRuntime(
+        source,
+        `
+      App(name => { events.push(name); return "red"; });
+      return events;
+    `
+      )
+    ).toEqual(["margin", "color", "after"]);
+  });
+
+  it("rejects a local object-returning helper as a mixed declaration value", () => {
+    const failure = captureJsxCssPropFailure(
+      `function rule(px = 4) { return { padding: px }; }
+       function App(tone) { return <div css={{ padding: rule(8), color: tone }} />; }`,
+      { jsxCssProp: true }
+    );
+    expect(failure.error.message).toContain(
+      "call expressions are not evaluated by Babel"
+    );
+    expect(failure.code).not.toContain("_css(");
   });
 
   it("lowers static-shape array spread dynamic leaves through CSS variables and rejects runtime spreads", () => {

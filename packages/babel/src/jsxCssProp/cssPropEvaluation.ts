@@ -2,6 +2,14 @@ import type { NodePath } from "@babel/core";
 import { types as t } from "@babel/core";
 import type { Scope } from "@babel/traverse";
 import { isNestedCssObjectKey } from "../cssProperty.js";
+import { runtimeParameterOffset } from "../extractionCalls/evaluation.js";
+import { createModuleGraph } from "../moduleGraph.js";
+import { collectRuntimeSourceEvidence } from "../optimizations/runtimeSourceReference.js";
+import {
+  createStaticExpressionBudget,
+  evaluateStaticExpression,
+  StaticExpressionDeopt
+} from "../optimizations/staticExpression.js";
 import { unwrapTransparentCssRuleExpression } from "../staticCssEval/candidates.js";
 import type { PartialEvalDeoptTaxonomyEntry } from "../staticCssEval/deopt.js";
 import { PARTIAL_EVAL_DEOPT_TAXONOMY } from "../staticCssEval/deopt.js";
@@ -279,6 +287,90 @@ export function getCssPropDynamicCssVariableRule(options: {
       getCssPropShapeExpression(options.partialEvalResult),
     scope: options.scope
   });
+}
+
+/** The whole rule deopts on its render-time sibling. Try the closed-expression
+ * interpreter on direct declaration calls, keeping every other evaluation in place. */
+export function getMixedCssPropRule(
+  path: NodePath<t.ObjectExpression>,
+  program: NodePath<t.Program>,
+  ownerFile: string
+): { expression: t.ObjectExpression; rule: DynamicCssVariableRule } | null {
+  const properties = path.get("properties");
+  if (
+    program.node.sourceType !== "module" ||
+    properties.length < 2 ||
+    !properties.every((p) => p.isObjectProperty() && !p.node.computed)
+  )
+    return null;
+
+  const candidates = properties.flatMap((property, index) => {
+    if (!property.isObjectProperty()) return [];
+    const name = getStaticObjectPropertyKeyName(property.node.key);
+    const value = property.get("value");
+    if (
+      !name ||
+      isNestedCssObjectKey(name) ||
+      !value.isCallExpression() ||
+      !t.isIdentifier(value.node.callee) ||
+      !value.node.arguments.every(
+        (arg) => t.isExpression(arg) && isStaticCssPrimitiveExpression(arg)
+      )
+    )
+      return [];
+    const binding = value.scope.getBinding(value.node.callee.name);
+    if (
+      !binding?.constant ||
+      !binding.path.isFunctionDeclaration() ||
+      binding.scope !== program.scope ||
+      runtimeParameterOffset(binding.path.node.params) !== 0
+    )
+      return [];
+    return [{ index, value, binding }];
+  });
+  if (!candidates.length) return null;
+  const evidence = collectRuntimeSourceEvidence(program);
+  if (!evidence.bindingsCurrent || evidence.hasGlobalEval) return null;
+
+  const expression = t.cloneNode(path.node);
+  const budget = createStaticExpressionBudget();
+  let folded = false;
+  for (const { index, value, binding } of candidates) {
+    if (evidence.mayHaveUnmodeledShadow(value.scope, binding.identifier.name))
+      continue;
+    // A declaration leaf can use its parameters and closed local data.
+    // Captures and module requests retain their original extraction boundary.
+    const graph = createModuleGraph({
+      nativeArrayIteration: false,
+      onResolveBinding(_module, resolved) {
+        if (resolved !== binding) throw new StaticExpressionDeopt();
+      }
+    });
+    const owner = { id: ownerFile, program };
+    graph.modules.set(ownerFile, owner);
+    try {
+      const result = evaluateStaticExpression(
+        graph,
+        owner,
+        value,
+        budget
+      ).next();
+      const property = expression.properties[index];
+      if (
+        result.done &&
+        isStaticCssPrimitiveExpression(result.value) &&
+        t.isObjectProperty(property)
+      ) {
+        property.value = result.value;
+        folded = true;
+      }
+    } catch {
+      // An interpreter deopt leaves the authored call intact.
+    }
+  }
+  if (!folded) return null;
+  const rule = getDynamicCssVariableRule({ expression, scope: path.scope });
+  return rule ? { expression, rule } : null;
 }
 
 function getCssPropStaticEvalExpression(
