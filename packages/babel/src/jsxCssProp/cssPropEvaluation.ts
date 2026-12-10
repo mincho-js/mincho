@@ -349,15 +349,14 @@ export function getMixedCssPropRule(
     const owner = { id: ownerFile, program };
     graph.modules.set(ownerFile, owner);
     try {
-      const result = evaluateStaticExpression(
-        graph,
-        owner,
-        value,
-        budget
-      ).next();
+      const previousCalls = budget.calls;
+      const evaluation = evaluateStaticExpression(graph, owner, value, budget);
+      let result = evaluation.next();
+      while (!result.done) result = evaluation.next(null);
       const property = expression.properties[index];
       if (
-        result.done &&
+        // Only the direct helper's signature and binding were checked here.
+        budget.calls === previousCalls + 1 &&
         isStaticCssPrimitiveExpression(result.value) &&
         t.isObjectProperty(property)
       ) {
