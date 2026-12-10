@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { everyPatternExpression } from "../jsxCssProp/patternExpressions.js";
+import { isStaticCssShapeExpression } from "../jsxCssProp/expressionShape.js";
+import { isBuiltInExtractionCall } from "./builtins.js";
 import type { SourceInvocationResult } from "./types.js";
 import type { ClosedOwnAllocationShape } from "./closedAllocation.js";
 import type { AuthoringCallContract } from "./authoringContract.js";
@@ -887,6 +889,16 @@ function unwrapExpressionPath(path: NodePath<t.Node>): NodePath<t.Node> {
   return path;
 }
 
+function outerExpressionPath(expression: NodePath): NodePath {
+  let outer = expression;
+  while (
+    outer.parentPath &&
+    unwrapExpressionPath(outer.parentPath).node === expression.node
+  )
+    outer = outer.parentPath;
+  return outer;
+}
+
 function hasOnlyArrayReads(
   binding: Binding,
   seen = new Set<Binding>()
@@ -896,13 +908,7 @@ function hasOnlyArrayReads(
   seen.add(binding);
 
   return binding.referencePaths.every((reference) => {
-    let value = reference;
-    while (
-      value.parentPath &&
-      unwrapExpressionPath(value.parentPath).node === reference.node
-    )
-      value = value.parentPath;
-
+    const value = outerExpressionPath(reference);
     const parent = value.parentPath;
     if (!parent) return false;
     if (parent.isSpreadElement() || parent.isTSTypeQuery()) return true;
@@ -919,12 +925,7 @@ function hasOnlyArrayReads(
       parent.node.object === value.node
     ) {
       if (isWriteTarget(parent)) return false;
-      let member: NodePath<t.Node> = parent;
-      while (
-        member.parentPath &&
-        unwrapExpressionPath(member.parentPath).node === parent.node
-      )
-        member = member.parentPath;
+      const member = outerExpressionPath(parent);
       const consumer = member.parentPath;
       return !(
         (consumer?.isCallExpression() ||
@@ -1710,11 +1711,14 @@ export function* analyzeExtractCalls(
     }
 
     let needsConsumerOrigins = localBindings.size > 0;
+    let hasCssAttribute = false;
     const requireSources = new Set<string>();
     owner.program.traverse({
       JSXAttribute(path) {
-        if (t.isJSXIdentifier(path.node.name, { name: "css" }))
+        if (t.isJSXIdentifier(path.node.name, { name: "css" })) {
+          hasCssAttribute = true;
           needsConsumerOrigins = true;
+        }
       },
       JSXSpreadAttribute() {
         needsConsumerOrigins = true;
@@ -1790,6 +1794,16 @@ export function* analyzeExtractCalls(
         );
     }
 
+    function isRegisteredCallee(callee: NodePath): boolean {
+      const target = getModuleReference(callee);
+      if (!target || target.unsafe || target.members.includes(null))
+        return false;
+      const registrations = target.kind === "import" ? imports : requires;
+      return !!registrations[target.source]?.some((name) =>
+        matchesExtractionExport(target, target.source, name)
+      );
+    }
+
     // A data provider need not register any calls. Request its binding slot only
     // for a value read in a registered call's arguments; the selected runtime
     // module still has to prove that export stable before the read can move.
@@ -1802,17 +1816,94 @@ export function* analyzeExtractCalls(
         if (parent.isFunction() || parent.isTSType()) break;
         if (child.listKey !== "arguments" || !parent.isCallExpression())
           continue;
-        const target = getModuleReference(parent.get("callee"));
-        if (!target || target.unsafe || target.members.includes(null)) continue;
-        const registrations = target.kind === "import" ? imports : requires;
-        if (
-          registrations[target.source]?.some((name) =>
-            matchesExtractionExport(target, target.source, name)
-          )
-        )
+        if (isRegisteredCallee(parent.get("callee")))
           return !isProvablyUnexecuted(reference);
       }
       return false;
+    }
+
+    function callsExtractionResult(argument: NodePath): boolean {
+      if (!argument.isCallExpression()) return false;
+      const result = argument.get("callee");
+      if (!result.isIdentifier() && !result.isMemberExpression()) return false;
+      let init = result.resolve();
+      const seen = new Set<t.Node>();
+      while (init.isMemberExpression()) {
+        if (seen.has(init.node)) return false;
+        seen.add(init.node);
+        init = init.get("object").resolve();
+      }
+      if (!init.isCallExpression()) return false;
+      const factory = init.get("callee");
+      return (
+        isRegisteredCallee(factory) ||
+        isBuiltInExtractionCall(factory) ||
+        (factory.isIdentifier() &&
+          localBindings.has(factory.node.name) &&
+          factory.scope.getBinding(factory.node.name) ===
+            owner.program.scope.getOwnBinding(factory.node.name))
+      );
+    }
+
+    function flowsToCssProp(value: NodePath, seen: Set<Binding>): boolean {
+      value = outerExpressionPath(value);
+      for (let parent = value.parentPath; parent; parent = value.parentPath) {
+        if (
+          parent.isArrayExpression() ||
+          (parent.isConditionalExpression() && value.key !== "test") ||
+          (parent.isLogicalExpression({ operator: "&&" }) &&
+            value.key === "right")
+        ) {
+          value = outerExpressionPath(parent);
+          continue;
+        }
+        if (
+          parent.isVariableDeclarator() &&
+          t.isIdentifier(parent.node.id) &&
+          value.key === "init"
+        ) {
+          const alias = parent.scope.getBinding(parent.node.id.name);
+          if (!alias?.constant || seen.has(alias)) return false;
+          seen.add(alias);
+          return alias.referencePaths.some(
+            (use) => !isProvablyUnexecuted(use) && flowsToCssProp(use, seen)
+          );
+        }
+        return (
+          parent.isJSXExpressionContainer() &&
+          parent.parentPath.isJSXAttribute() &&
+          t.isJSXIdentifier(parent.parentPath.node.name, { name: "css" })
+        );
+      }
+      return false;
+    }
+
+    // JSX lowering can capture a retained named cx callee. Its local import
+    // can be write-free even when the selected producer reassigns the export.
+    function needsRenderCxSlot(reference: NodePath): boolean {
+      const callee = outerExpressionPath(reference);
+      const call = callee.parentPath;
+      if (
+        !call?.isCallExpression() ||
+        callee.key !== "callee" ||
+        isProvablyUnexecuted(call)
+      )
+        return false;
+      const container = call.parentPath;
+      if (
+        container.isJSXExpressionContainer() &&
+        container.parentPath.isJSXAttribute() &&
+        t.isJSXIdentifier(container.parentPath.node.name, { name: "className" })
+      )
+        return (
+          !!call.getFunctionParent() &&
+          call.get("arguments").some(callsExtractionResult)
+        );
+      return (
+        call.node.arguments.some(
+          (arg) => !t.isExpression(arg) || !isStaticCssShapeExpression(arg)
+        ) && flowsToCssProp(call, new Set())
+      );
     }
 
     const liveImports = new Map<string, Set<string>>();
@@ -1823,16 +1914,22 @@ export function* analyzeExtractCalls(
         for (const specifier of declaration.node.specifiers) {
           if (!t.isImportSpecifier(specifier)) continue;
           const binding = declaration.scope.getBinding(specifier.local.name);
-          if (
-            !binding ||
-            binding.constant ||
-            !isWriteFreeImportAlias(binding) ||
-            (!imports[source]?.length &&
-              !binding.referencePaths.some(readsRegisteredArgument))
-          )
-            continue;
+          if (!binding || !isWriteFreeImportAlias(binding)) continue;
+          const name = exportedName(specifier.imported);
+          const renderCx =
+            hasCssAttribute &&
+            name === "cx" &&
+            imports[source]?.includes(name) &&
+            !declaration.node.attributes?.length &&
+            !declaration.node.assertions?.length &&
+            binding.referencePaths.some(needsRenderCxSlot);
+          const liveRead =
+            !binding.constant &&
+            (imports[source]?.length ||
+              binding.referencePaths.some(readsRegisteredArgument));
+          if (!renderCx && !liveRead) continue;
           const names = liveImports.get(id) ?? new Set<string>();
-          names.add(exportedName(specifier.imported));
+          names.add(name);
           liveImports.set(id, names);
         }
       }

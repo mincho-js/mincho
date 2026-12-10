@@ -2658,5 +2658,15 @@
     "count": 1,
     "reason": "The simulated host returns an installed package ID so this fixture exercises external module classification and checks only the selected named export. It performs no package filesystem lookup.",
     "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-native-live-cx-tsx-fixture",
+    "file": "packages/babel/src/jsxCssProp/runtimeLiveCx.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "The ESM renderer fixture uses esbuild's built-in TSX loader, not a Webpack loader package.",
+    "expires": "2026-12-31"
   }
 ]

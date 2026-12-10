@@ -204,8 +204,7 @@ describe("JSX css prop importSource", () => {
   });
 
   it("retains static configured cx extraction and serializes dynamic aliases once", () => {
-    const { code, result } = babelTransform(
-      `
+    const source = `
       import {cx, rules} from "custom-preset";
       const recipe = rules({variants: {tone: {solid: {px: 3}}}});
       const staticClass = cx("external", false);
@@ -213,9 +212,28 @@ describe("JSX css prop importSource", () => {
         const merged = cx(active && recipe({tone}));
         return <><div css={merged} /><div css={cx(active && "second")} /><div css={staticClass} /></>;
       };
-    `,
-      { jsxCssProp, extractCalls: { "custom-preset": ["css", "rules", "cx"] } }
-    );
+    `;
+    const { code, result } = babelTransform(source, {
+      jsxCssProp,
+      preparedExtractCalls: {
+        imports: { "custom-preset": ["css", "rules", "cx"] },
+        localBindings: [],
+        protectedFunctions: [],
+        dependencies: [],
+        fingerprint: "stable-preset-cx",
+        resolvedSources: {
+          import: { "custom-preset": "/preset.mjs" },
+          require: {}
+        },
+        exportOrigins: {
+          "/preset.mjs": {
+            esModule: true,
+            exports: {},
+            stableNamedBindings: ["cx"]
+          }
+        }
+      }
+    });
 
     expect(result[1]).toContain('cx("external", false)');
     expect(result[1]).toContain("rules({");
