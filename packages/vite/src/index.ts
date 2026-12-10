@@ -2295,15 +2295,19 @@ function createMinchoViteEnvironmentPlugin(
       );
     },
 
-    resolveId(id: string, importer?: string) {
+    resolveId(
+      id: string,
+      importer?: string,
+      options?: { scan?: boolean; isEntry?: boolean }
+    ) {
       const marker = distChunkCss.resolve(id);
       if (marker) return marker;
 
       if (id.startsWith(commonJsRuntimePrefix)) {
-        const [file, specifier, external] = commonJsRuntimeRequest(id);
+        const [file, specifier, mode] = commonJsRuntimeRequest(id);
         if (
           this.environment?.config.consumer === "server" &&
-          (config.command !== "build" || external)
+          (config.command !== "build" || mode === true)
         )
           return id;
 
@@ -2312,20 +2316,26 @@ function createMinchoViteEnvironmentPlugin(
             ? this.environment.depsOptimizer
             : undefined;
 
+        if (options?.scan) return file;
         if (optimizer) {
-          if (
-            optimizer.options.exclude?.some(
-              (excluded) =>
-                specifier === excluded || specifier.startsWith(`${excluded}/`)
-            )
-          )
+          const excluded = optimizer.options.exclude?.some(
+            (excluded) =>
+              specifier === excluded || specifier.startsWith(`${excluded}/`)
+          );
+          const existing = optimizer.metadata.depInfoList.find(
+            (dependency) => dependency.src === file
+          );
+          // A different import condition cannot stand in for this namespace.
+          // Reuse only an entry Vite admitted for the exact host-selected ID.
+          if (mode === "esm")
+            return existing && !excluded
+              ? optimizer.getOptimizedDepId(existing)
+              : file;
+          if (excluded)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: it is excluded from Vite optimizeDeps.`
             );
 
-          const existing = Object.values(optimizer.metadata.optimized).find(
-            (dependency) => dependency.src === file
-          );
           if (!existing && optimizer.options.noDiscovery)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: enable optimizeDeps.noDiscovery: false or include ${file} in optimizeDeps.include.`
@@ -2337,6 +2347,7 @@ function createMinchoViteEnvironmentPlugin(
           return optimizer.getOptimizedDepId(dependency);
         }
 
+        if (mode === "esm") return file;
         if (this.environment?.mode === "dev")
           throw new Error(
             `Cannot load CommonJS runtime package ${specifier}: enable Vite dependency optimization with optimizeDeps.noDiscovery: false or optimizeDeps.include.`
@@ -3273,7 +3284,8 @@ function createMinchoViteEnvironmentPlugin(
           fileId,
           code,
           rootRealpath,
-          this.environment?.mode === "dev" ? this.environment : undefined
+          this.environment?.mode === "dev" ? this.environment : undefined,
+          id
         );
 
         const transformBabelOptions: BabelOptions = {

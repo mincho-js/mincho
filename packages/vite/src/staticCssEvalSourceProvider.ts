@@ -43,7 +43,8 @@ export function createViteStaticCssEvalSourceProvider(
   ownerId: string,
   ownerSource: string | undefined,
   rootRealpath: string,
-  devEnvironment?: DevEnvironment
+  devEnvironment?: DevEnvironment,
+  runtimeOwnerId?: string
 ): StaticCssEvalSourceProvider {
   return {
     async resolve(importerId, importPath, options) {
@@ -140,13 +141,36 @@ export function createViteStaticCssEvalSourceProvider(
             hasNodeModulesSegment(file) || /(^|[\\/])\.yarn[\\/]/.test(file)
         );
 
+      const packageRequire =
+        options?.kind === "require" &&
+        metadata.sourceKind === "package-source" &&
+        !localSource;
+      const clientPackage =
+        packageRequire &&
+        devEnvironment?.config?.consumer === "client" &&
+        typeof devEnvironment.pluginContainer?.resolveId === "function" &&
+        /^[\w@][^\\:?#\0]*$/.test(importPath);
+
       return {
         id: metadata.resolvedFile,
         ...metadata,
         consumerRuntimeId: resolved.id,
-        ...(options?.kind === "require" &&
-        metadata.sourceKind === "package-source" &&
-        !localSource
+        ...(clientPackage
+          ? {
+              commonJsEsmImport: {
+                exact: commonJsRuntimeId(resolved.id, importPath, "esm"),
+                // Vite keys an explicit file include by the file, even when
+                // both package conditions select it.
+                ...(importerId === runtimeOwnerId &&
+                !devEnvironment.config.optimizeDeps?.include?.includes(
+                  resolved.id
+                )
+                  ? { bareTarget: resolved.id }
+                  : {})
+              }
+            }
+          : {}),
+        ...(packageRequire
           ? {
               commonJsRuntimeId: commonJsRuntimeId(
                 metadata.resolvedFile,
