@@ -1,6 +1,7 @@
 import { keyframes, fontFace } from "@vanilla-extract/css";
 import { setFileScope } from "@vanilla-extract/css/fileScope";
 import type { Properties } from "@mincho-js/csstype";
+import { unitlessPropertiesMissingFromVanilla } from "../numericUnits.js";
 import {
   createNestedObject,
   createPathSetter,
@@ -365,7 +366,13 @@ function transformValueStyle(
       transformObjectValue(key, value, transformedKey, context);
     }
   } else {
-    context.result[transformedKey] = transformCommonValue(value, context);
+    const resolved = transformCommonValue(value, context);
+    context.result[transformedKey] =
+      typeof resolved === "number" &&
+      resolved !== 0 &&
+      unitlessPropertiesMissingFromVanilla.has(transformedKey)
+        ? String(resolved)
+        : resolved;
   }
 }
 
