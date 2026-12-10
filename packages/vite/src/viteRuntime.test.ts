@@ -720,6 +720,33 @@ it.each([
   }
 );
 
+it("recovers an SSR runtime load with the exported class and initialization order", async () => {
+  const { root, later, plugins } = await commonJsInitializationFixture();
+  let loads = 0;
+  const server = await createFixtureServer(root, [
+    {
+      name: "temporarily-unavailable-palette",
+      load(id) {
+        if (id === later && this.environment.name === "ssr" && ++loads === 1)
+          throw new Error("palette temporarily unavailable");
+      }
+    },
+    ...plugins
+  ]);
+  const env = server.environments.ssr!;
+  await expect(env.transformRequest("/src/later.cjs")).rejects.toThrow(
+    "palette temporarily unavailable"
+  );
+  const app = await server.ssrLoadModule("/src/main.cjs");
+  const output = await readCssPropOutput(env, "/src/main.cjs");
+  expect(loads).toBe(2);
+  expect(app.read()).toEqual([true, ["css-package", "observer"]]);
+  expect(app.className).toMatch(/^[\w-]+$/);
+  expect(output.css).toMatch(
+    new RegExp("\\." + app.className + "\\s*\\{\\s*color: red;")
+  );
+});
+
 it("retains order when the second live CommonJS child proves eager runtime use", async () => {
   const { root, main, later, calls, plugins, source } =
     await commonJsInitializationFixture(false, 0, undefined, false, true);
