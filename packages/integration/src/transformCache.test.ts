@@ -19,48 +19,62 @@ import { createStaticCssEvalPrepass } from "./staticCssEvalPrepass.js";
 import { MinchoProjectEngine } from "./staticCssEvalProjectEngine.js";
 
 describe("Babel transform cache", () => {
-  it("revalidates a host pattern contract on cache hits even with unchanged bytes/version", async () => {
-    const root = await mkdtemp(join(tmpdir(), "host-pattern-cache-"));
-    try {
-      const filename = join(root, "entry.ts");
-      const source = "export const value=4;";
-      await writeFile(filename, source);
-      let current = true;
-      const runtime: ConsumerRuntimeSource = {
-        source,
-        sourceHash: createHash("sha256").update(source).digest("hex"),
-        version: "same",
-        watchFiles: [filename],
-        validatesPatternIntrinsicEffects: () => current
-      };
-      const cache = new CompilationCache();
-      const transform = vi.fn(async (input: BabelTransformSourceOptions) => {
-        const observed = await input.babel!.consumerRuntimeSource!(filename, {
-          purpose: "intrinsic-runtime"
-        });
-        return {
-          code: hasValidatedPatternIntrinsicEffects(observed)
-            ? "approved"
-            : "observed",
-          result: ["", ""] as [string, string]
+  it.each([false, true])(
+    "revalidates the consumed host pattern contract (changes during the first transform: %s)",
+    async (changed) => {
+      const root = await mkdtemp(join(tmpdir(), "host-pattern-cache-"));
+      try {
+        const filename = join(root, "entry.ts");
+        const source = "export const value=4;";
+        await writeFile(filename, source);
+        let current = !changed;
+        let activate = changed;
+        const runtime: ConsumerRuntimeSource = {
+          source,
+          sourceHash: createHash("sha256").update(source).digest("hex"),
+          version: "same",
+          watchFiles: [filename],
+          validatesPatternIntrinsicEffects: () => current
         };
-      });
-      const run = () =>
-        cachedTransform(
-          cache,
-          { filename, source, babel: { consumerRuntimeSource: () => runtime } },
-          transform
-        );
-      expect((await run()).code).toBe("approved");
-      expect((await run()).code).toBe("approved");
-      expect(transform).toHaveBeenCalledTimes(1);
-      current = false;
-      expect((await run()).code).toBe("observed");
-      expect(transform).toHaveBeenCalledTimes(2);
-    } finally {
-      await rm(root, { recursive: true, force: true });
+        const cache = new CompilationCache();
+        const transform = vi.fn(async (input: BabelTransformSourceOptions) => {
+          const observed = await input.babel!.consumerRuntimeSource!(filename, {
+            purpose: "intrinsic-runtime"
+          });
+          if (activate) {
+            current = true;
+            activate = false;
+          }
+          return {
+            code: hasValidatedPatternIntrinsicEffects(observed)
+              ? "approved"
+              : "observed",
+            result: ["", ""] as [string, string]
+          };
+        });
+        const run = () =>
+          cachedTransform(
+            cache,
+            {
+              filename,
+              source,
+              babel: { consumerRuntimeSource: () => runtime }
+            },
+            transform
+          );
+        expect((await run()).code).toBe("approved");
+        if (!changed) {
+          expect((await run()).code).toBe("approved");
+          expect(transform).toHaveBeenCalledTimes(1);
+        }
+        current = false;
+        expect((await run()).code).toBe("observed");
+        expect(transform).toHaveBeenCalledTimes(2);
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   it.each([false, true])(
     "retains raw and runtime closure cache inputs without per-view rediscovery (persistent: %s)",

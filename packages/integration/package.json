@@ -83,10 +83,12 @@
   "devDependencies": {
     "@mincho-js/debug-log": "workspace:^",
     "@mincho-js/react": "workspace:^",
+    "@tanstack/oracles": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@vanilla-extract/css": "catalog:",
     "eslint-config-custom": "workspace:^",
+    "fast-check": "catalog:",
     "prettier-config-custom": "workspace:^",
     "react": "catalog:",
     "react-dom": "catalog:",

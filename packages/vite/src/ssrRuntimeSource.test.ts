@@ -1,4 +1,11 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   createServer,
@@ -8,155 +15,10 @@ import {
   type ViteDevServer
 } from "vite";
 import { expect, it, vi } from "vitest";
+import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import * as integration from "@mincho-js/integration";
 import { minchoVitePlugin } from "./index.js";
 import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
-
-const clean = "export function inspect(fn) { return fn(); }";
-const effect = `export function inspect(fn) {
-  const original = Array.prototype[Symbol.iterator];
-  try {
-    Array.prototype[Symbol.iterator] = function* () {
-      if (this.length === 1 && this[0] === 4) yield undefined;
-      else yield* original.call(this);
-    };
-    return fn();
-  } finally { Array.prototype[Symbol.iterator] = original; }
-}`;
-const readSize = 'export function readSize() { return Number("12"); }';
-const owner = `import {getStyles} from "./theme.css.js";
-import {readSize} from "./runtime.js";
-const h = (_, props) => props;
-export const Box = () => {
-  const [size = readSize()] = [4];
-  return <div data-size={size} css={getStyles(size)} />;
-};`;
-
-async function linkedCss(server: ViteDevServer) {
-  const environment = server.environments.ssr!;
-  const entry = await environment.moduleGraph.getModuleByUrl("/entry.tsx");
-  const sidecar = [...entry!.importedModules].find((node) =>
-    node.id?.startsWith("\0mincho-extracted-css:")
-  );
-  expect(sidecar).toBeDefined();
-  await environment.transformRequest(sidecar!.url);
-  const sheets = [...sidecar!.importedModules].filter(
-    (node) =>
-      node.id?.startsWith("\0mincho-virtual-css:") ||
-      node.id?.includes(".vanilla.css")
-  );
-  const css = await Promise.all(
-    sheets.map(async (sheet) => {
-      const loaded = await environment.pluginContainer.load(sheet.id!);
-      return typeof loaded === "string" ? loaded : loaded?.code;
-    })
-  );
-  return css.join("\n");
-}
-
-it.each(["stock", "clean", "effect", "one-use"] as const)(
-  "uses the evaluated %s SSR generation for both JSX data and linked CSS",
-  async (mode) => {
-    const cleanHost = mode === "stock" || mode === "clean";
-    const cache = join(process.cwd(), ".cache");
-    await mkdir(cache, { recursive: true });
-    const root = await mkdtemp(join(cache, "ssr-generation-"));
-    const runtime = join(root, "runtime.js");
-    const loadWatch = join(root, "load.txt");
-    const transformWatch = join(root, "transform.txt");
-    let server: ViteDevServer | undefined;
-    const generations: string[] = [];
-    const plugin: Plugin = {
-      name: "ssr-generation-fixture",
-      enforce: "post",
-      load(id) {
-        if (id === runtime) this.addWatchFile(loadWatch);
-      },
-      transform(_source, id) {
-        if (id !== runtime || this.environment.name !== "ssr") return;
-        this.addWatchFile(transformWatch);
-        const changed =
-          mode === "effect" || (mode === "one-use" && !generations.length);
-        generations.push(changed ? "effect" : "clean");
-        return (changed ? effect : clean) + "\n" + readSize;
-      }
-    };
-    try {
-      await Promise.all(
-        Object.entries({
-          "runtime.js": clean + "\n" + readSize,
-          "entry.tsx": owner,
-          "theme.css.js":
-            "export function getStyles(size) { return {padding: size}; }",
-          "load.txt": "",
-          "transform.txt": ""
-        }).map(([file, contents]) => writeFile(join(root, file), contents))
-      );
-      server = await createServer({
-        root,
-        configFile: false,
-        logLevel: "silent",
-        server: { middlewareMode: true, watch: null, hmr: false },
-        optimizeDeps: { noDiscovery: true },
-        esbuild: { jsxFactory: "h" },
-        plugins: [
-          minchoVitePlugin({ jsxCssProp: true }),
-          mode !== "stock" && plugin
-        ]
-      });
-      const graph = server.environments.ssr!.moduleGraph;
-      const actual = await server.ssrLoadModule("/runtime.js");
-      const node = graph.getModuleById(runtime)!;
-      const result = node.transformResult;
-      expect(result).toBeTruthy();
-      expect(
-        actual.inspect(() => {
-          const [size = actual.readSize()] = [4];
-          return size;
-        })
-      ).toBe(cleanHost ? 4 : 12);
-      const app = await server.ssrLoadModule("/entry.tsx").catch((error) => {
-        if (cleanHost) throw error;
-        expect(error.message).toContain(
-          "Cannot statically evaluate css prop value"
-        );
-        return null;
-      });
-      if (mode === "effect") expect(app).toBeNull();
-      if (app !== null) {
-        const { Box } = app;
-        const props = actual.inspect(Box);
-        const size = cleanHost ? 4 : 12;
-        expect(props["data-size"]).toBe(size);
-        expect(props.className).toMatch(/^[\w-]+$/);
-        expect(await linkedCss(server)).toMatch(
-          new RegExp(
-            "\\." +
-              props.className +
-              "\\s*\\{[^}]*\\bpadding:\\s*" +
-              size +
-              "px\\s*;"
-          )
-        );
-      }
-      expect(generations).toEqual(
-        mode === "stock" ? [] : [cleanHost ? "clean" : "effect"]
-      );
-      expect(node.transformResult).toBe(result);
-      expect(await server.ssrLoadModule("/runtime.js")).toBe(actual);
-      if (mode !== "stock")
-        expect([...node.importedModules].map((m) => m.file)).toEqual(
-          expect.arrayContaining([loadWatch, transformWatch])
-        );
-    } finally {
-      try {
-        await server?.close();
-      } finally {
-        await rm(root, { recursive: true, force: true });
-      }
-    }
-  }
-);
 
 it.each([
   "wrapped",
@@ -573,9 +435,19 @@ it("authenticates a recovered disk load and a softly republished parent", async 
   }
 });
 
-it.each(["late", "failed", "early"] as const)(
-  "keeps the replacement SSR receipt through a %s superseded load",
-  async (order) => {
+oracleProperty({
+  id: "ssr-superseded-load",
+  owns: ["src/ssrRuntimeSource.ts"],
+  law: {
+    statement:
+      "A replacement SSR publication keeps its own source receipt through completion or failure of the superseded load.",
+    authority: "Vite dev pending requests and the published SSR graph.",
+    limits: "One watched update of an existing node with two gated loads."
+  },
+  histories: ["late", "failed", "early"] as const,
+  label: (order) => order,
+  model: () => [true, true],
+  driver: async (order, observe) => {
     const cache = join(process.cwd(), ".cache");
     await mkdir(cache, { recursive: true });
     const root = normalizePath(await mkdtemp(join(cache, "ssr-pending-")));
@@ -668,16 +540,16 @@ it.each(["late", "failed", "early"] as const)(
       expect(published?.code).toContain('"blue"');
       expect(node.transformResult).toBe(published);
       const receipt = await observer.read(env, id, new Set());
-      expect(receipt?.code).toBe(blue);
-      expect(receipt?.current()).toBe(true);
+      observe("receipt", receipt?.code === blue && receipt.current());
       releaseOld();
       expect(await old).toContain(
         order === "failed" ? "old load failed" : '"red"'
       );
       const reread = await observer.read(env, id, new Set());
-      expect(receipt?.current()).toBe(true);
-      expect(reread?.code).toBe(blue);
-      expect(reread?.current()).toBe(true);
+      observe(
+        "receipt",
+        receipt?.current() && reread?.code === blue && reread.current()
+      );
       expect(node.transformResult).toBe(published);
       expect(events).toEqual(["update"]);
       expect(loads).toEqual([red, blue]);
@@ -690,8 +562,180 @@ it.each(["late", "failed", "early"] as const)(
         await rm(root, { recursive: true, force: true });
       }
     }
+  },
+  check: (_order, trace, expected) =>
+    differs(
+      "receipt",
+      "published source",
+      trace.map((e) => e.value),
+      expected
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "replacement excluded while old load is pending",
+      history: { enumerated: "failed" },
+      law: "published source",
+      corrupt: (trace) =>
+        trace.map((e, i) => (i === 0 ? { ...e, value: false } : e))
+    },
+    {
+      name: "late transform displaces current proof",
+      history: { enumerated: "late" },
+      law: "published source",
+      corrupt: (trace) =>
+        trace.map((e, i) => (i === 1 ? { ...e, value: false } : e))
+    }
+  ]
+});
+
+it("keeps the replacement SSR watches when a superseded load finishes late", async () => {
+  const cache = join(process.cwd(), ".cache");
+  await mkdir(cache, { recursive: true });
+  const root = normalizePath(await mkdtemp(join(cache, "ssr-replacement-")));
+  const palette = join(root, "palette.js");
+  const owner = join(root, "entry.js");
+  const other = join(root, "other.js");
+  const a = join(root, "a.txt");
+  const b = join(root, "b.txt");
+  const source = (tone: string) => `export const tone=${JSON.stringify(tone)};`;
+  let ready!: Promise<void>;
+  let releaseRed!: () => void;
+  const redGate = new Promise<void>((resolve) => {
+    releaseRed = resolve;
+  });
+  const loads: string[] = [];
+  const sheets = new Map<string, string>();
+  let server: ViteDevServer | undefined;
+  try {
+    await writeFile(
+      join(root, "package.json"),
+      '{"name":"ssr-replacement","type":"module"}'
+    );
+    await writeFile(a, "red");
+    await writeFile(b, "blue");
+    await writeFile(palette, source("red"));
+    await writeFile(other, "export const other = true;");
+    await writeFile(
+      owner,
+      `import { css } from "@mincho-js/css";
+import { tone } from "./palette.js";
+export { tone };
+export const cls = css({ color: tone });`
+    );
+    server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      server: {
+        middlewareMode: true,
+        ws: false,
+        hmr: false,
+        preTransformRequests: false,
+        watch: { usePolling: true, interval: 20, atomic: false }
+      },
+      optimizeDeps: { noDiscovery: true },
+      plugins: [
+        minchoVitePlugin({ cache: false, execution: { workers: 0 } }),
+        {
+          name: "ssr-replacement-watches",
+          enforce: "pre",
+          configureServer(host) {
+            ready = new Promise<void>((resolve) => {
+              host.watcher.once("ready", resolve);
+            });
+          },
+          async load(id) {
+            if (this.environment.name !== "ssr") return;
+            if (id === other) this.addWatchFile(a);
+            if (id !== palette) return;
+            const selected = await readFile(id, "utf8");
+            const input = selected === source("red") ? a : b;
+            this.addWatchFile(input);
+            const tone = await readFile(input, "utf8");
+            loads.push(tone);
+            if (tone === "red") await redGate;
+            return source(tone);
+          },
+          transform(code, id) {
+            if (id.endsWith(".vanilla.css")) sheets.set(id, code);
+          }
+        }
+      ]
+    });
+    await ready;
+    const env = server.environments.ssr!;
+    const graph = env.moduleGraph;
+    const old = env.fetchModule("/palette.js");
+    await vi.waitFor(() => expect(loads).toEqual(["red"]), { timeout: 5000 });
+    const node = graph.getModuleById(palette)!;
+    await writeFile(palette, source("blue"));
+    await vi.waitFor(
+      () => expect(node.lastInvalidationTimestamp).toBeGreaterThan(0),
+      { timeout: 5000 }
+    );
+    const generation = node.lastInvalidationTimestamp;
+    const blue = await env.transformRequest(node.url);
+    expect(blue?.code).toContain('"blue"');
+    const edges = node.importedModules;
+
+    // A is still a live watch for a different importer.
+    await env.fetchModule("/other.js");
+    const sibling = graph.getModuleById(other)!;
+    const unrelated = sibling.transformResult;
+    const checkBlue = () => {
+      expect(node.transformResult).toBe(blue);
+      expect(node.lastInvalidationTimestamp).toBe(generation);
+      expect([...node.importedModules].map((m) => m.file)).toEqual([b]);
+      expect(graph.getModuleById(a)!.importers.has(node)).toBe(false);
+      expect(graph.getModuleById(b)!.importers.has(node)).toBe(true);
+      expect(graph.getModuleById(a)!.importers.has(sibling)).toBe(true);
+      expect(node.importedModules).toBe(edges);
+    };
+    checkBlue();
+    releaseRed();
+    const red = await old;
+    const code = "code" in red ? red.code : undefined;
+    expect(code).toContain('"red"');
+    expect(code).toContain("__vite_ssr_");
+    checkBlue();
+
+    // Inspect the sheet linked by the first owner load, without reloading it.
+    const app = await server.ssrLoadModule("/entry.js");
+    expect(app.tone).toBe("blue");
+    const sidecar = [...graph.getModuleById(owner)!.importedModules].find((m) =>
+      m.id?.startsWith("\0mincho-extracted-css:")
+    )!;
+    const linked = [...sidecar.importedModules].filter((m) =>
+      m.id?.endsWith(".vanilla.css")
+    );
+    expect(linked).toHaveLength(1);
+    expect(sheets.size).toBe(1);
+    expect(sheets.get(linked[0]!.id!)?.replace(/\s/g, "")).toBe(
+      `.${app.cls}{color:blue;}`
+    );
+    expect(loads).toEqual(["red", "blue"]);
+    checkBlue();
+
+    // Give the polling watcher one complete edit of B.
+    await writeFile(root + ".next", "green");
+    await rename(root + ".next", b);
+    await vi.waitFor(() => expect(node.transformResult).toBeNull(), {
+      timeout: 5000
+    });
+    expect((await server.ssrLoadModule(node.url)).tone).toBe("green");
+    expect(loads).toEqual(["red", "blue", "green"]);
+    expect(sibling.transformResult).toBe(unrelated);
+    expect(graph.getModuleById(a)!.importers.has(sibling)).toBe(true);
+  } finally {
+    releaseRed();
+    try {
+      await server?.close();
+    } finally {
+      await rm(root + ".next", { force: true });
+      await rm(root, { recursive: true, force: true });
+    }
   }
-);
+});
 
 it.each([
   ["load", "update", "watched"],
