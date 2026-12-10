@@ -24,6 +24,7 @@ import type { CompilationCache } from "./compilationCache.js";
 import {
   cachedCompile,
   type CompileInputObservation,
+  type PrepareDirectoryTsconfig,
   type CompileCacheBridge
 } from "./compileCache.js";
 import {
@@ -1830,34 +1831,28 @@ async function compileUncached(
   };
   type ConfigSample = {
     directory: string;
-    receipt: Awaited<
-      ReturnType<NonNullable<CompileInputObservation["prepareTsconfig"]>>
-    >;
+    receipt: Awaited<ReturnType<PrepareDirectoryTsconfig>>;
   };
   const localConfigs = new Map<string, ConfigSample | null>();
+  let implicitConfig: PrepareDirectoryTsconfig | undefined;
   const runtimePlugin: Plugin = {
     name: "mincho:css-scope-runtime",
     setup(build) {
       childBuildOptions = build.initialOptions;
-      const prepareTsconfig = observation.prepareTsconfig;
-      if (prepareTsconfig) {
+      if (observation.configureTsconfig) {
         // Sample before any nested build.resolve() can populate esbuild's
         // directory cache. Only a real load in the completed graph adopts it.
         build.onResolve(
           { filter: /.*/, namespace: "file" },
           AsyncResource.bind(async (args) => {
             if (
-              build.initialOptions.tsconfig ||
-              build.initialOptions.tsconfigRaw !== undefined ||
+              !implicitConfig ||
               !args.resolveDir ||
               !(isAbsolute(args.path) || /^\.{1,2}[/\\]/.test(args.path))
             )
               return undefined;
             const directory = dirname(resolve(args.resolveDir, args.path));
-            const receipt = await prepareTsconfig(
-              directory,
-              build.initialOptions
-            );
+            const receipt = await implicitConfig(directory);
             if (!isLookup(args)) {
               const key = edgeKey(
                 args.importer,
@@ -2040,7 +2035,13 @@ async function compileUncached(
   let terminalKnown = false;
   const terminal: Plugin = {
     name: "mincho:native-load-observer",
-    setup(build) {
+    async setup(build) {
+      // Declared plugins have finalized the options, and native config
+      // resolution starts only after setup returns.
+      if (observation.configureTsconfig)
+        implicitConfig = await observation.configureTsconfig(
+          build.initialOptions
+        );
       // Only a real, unqualified absolute inject that reached native file resolution
       // can identify this runtime ahead of the mapped import. A caller's load
       // still owns its own contents; do not adopt the later mapping's watches here.
@@ -2168,8 +2169,6 @@ async function compileUncached(
     loader
   );
   const suppliedFallbackSetup = scopedFallback.setup;
-  const entryDir = dirname(filePath);
-  const entryConfig = await observation.prepareTsconfig?.(entryDir);
   const result = await measureCompilationPhase("esbuild", () =>
     esbuild.build({
       ...compilationResolutionOptions(options),
@@ -2502,19 +2501,6 @@ async function compileUncached(
     nativeGraph,
     babelChildren
   );
-  const projectConfig =
-    childBuildOptions &&
-    !childBuildOptions.tsconfig &&
-    childBuildOptions.tsconfigRaw === undefined
-      ? observation.prepareTsconfig
-      : undefined;
-  if (projectConfig && childBuildOptions?.stdin?.resolveDir === entryDir) {
-    entryConfig?.("before-resolution");
-    if (plugins.length) {
-      const finalEntry = await projectConfig(entryDir, childBuildOptions);
-      finalEntry("watch-only");
-    }
-  }
   const packageResults = new Map<
     string,
     NonNullable<typeof proof>["records"][number]["result"]
@@ -2534,14 +2520,14 @@ async function compileUncached(
         edge.with
       );
       const loaded = dataFiles.get(edge.path);
-      if (projectConfig && loaded && isScriptLoader(loaded.supplied?.loader)) {
+      if (implicitConfig && loaded && isScriptLoader(loaded.supplied?.loader)) {
         const dir = dirname(loaded.file);
         const sample = localConfigs.get(key);
         if (sample?.directory === dir) sample.receipt("before-resolution");
         else {
           // A selected directory first learned from the metafile can rebuild
           // on a future edit, but cannot certify this resolution retroactively.
-          const late = await projectConfig(dir, childBuildOptions);
+          const late = await implicitConfig(dir);
           late("watch-only");
         }
       }
