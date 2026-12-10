@@ -146,11 +146,12 @@ async function resolveEsbuildImport(
   kind: "import" | "require" = "import"
 ): Promise<ResolveResult | null> {
   if (typeof build.resolve === "function") {
+    const { path, namespace } = parseEsbuildStaticCssEvalLoadId(importerId);
     const resolved = await build.resolve(importPath, {
-      importer: parseEsbuildStaticCssEvalLoadId(importerId).path,
-      namespace: parseEsbuildStaticCssEvalLoadId(importerId).namespace,
+      importer: path,
+      namespace,
       kind: kind === "require" ? "require-call" : "import-statement",
-      resolveDir: dirname(parseEsbuildStaticCssEvalLoadId(importerId).path)
+      resolveDir: dirname(path)
     });
 
     if (resolved.errors.length > 0 || resolved.path === "") {
