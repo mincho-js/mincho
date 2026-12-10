@@ -3460,6 +3460,18 @@ function createMinchoViteEnvironmentPlugin(
               const sourceHash = createHash("sha256")
                 .update(source)
                 .digest("hex");
+              const orderReceipt = (eagerRuntimeModuleIds: string[]) => ({
+                source,
+                sourceHash,
+                authoringId,
+                version: JSON.stringify([
+                  key,
+                  sourceHash,
+                  eagerRuntimeModuleIds
+                ]),
+                eagerRuntimeModuleIds,
+                watchFiles: collectWatches()
+              });
 
               if (
                 request?.purpose === "commonjs-runtime-order" &&
@@ -3541,19 +3553,7 @@ function createMinchoViteEnvironmentPlugin(
                   this.getModuleInfo?.(moduleId)?.code !== source
                 )
                   return { watchFiles: collectWatches(), authoringId };
-                const eagerRuntimeModuleIds = eager ? [targetId] : [];
-                return {
-                  source,
-                  sourceHash,
-                  authoringId,
-                  version: JSON.stringify([
-                    key,
-                    sourceHash,
-                    eagerRuntimeModuleIds
-                  ]),
-                  eagerRuntimeModuleIds,
-                  watchFiles: collectWatches()
-                };
+                return orderReceipt(eager ? [targetId] : []);
               }
 
               if (
@@ -3610,19 +3610,7 @@ function createMinchoViteEnvironmentPlugin(
                       !child.importedModules.has(target)))
                 )
                   return { watchFiles: collectWatches(), authoringId };
-                const eagerRuntimeModuleIds = eager ? [request.targetId] : [];
-                return {
-                  source,
-                  sourceHash,
-                  authoringId,
-                  version: JSON.stringify([
-                    key,
-                    sourceHash,
-                    eagerRuntimeModuleIds
-                  ]),
-                  eagerRuntimeModuleIds,
-                  watchFiles: collectWatches()
-                };
+                return orderReceipt(eager ? [request.targetId] : []);
               }
 
               const intrinsicReceipt = await intrinsicObserver?.validate(

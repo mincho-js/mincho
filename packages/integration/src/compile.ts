@@ -253,12 +253,6 @@ export interface ScopedDependencyResult {
   cssScopeOrigins: CssScopeOrigin[];
 }
 
-export function transformScopedDependencySource(
-  input: ScopedDependencyOptions
-): string {
-  return transformScopedDependency(input).source;
-}
-
 function scopedBabelOptions(
   {
     filePath,
@@ -389,11 +383,7 @@ function scopedBabelOptions(
   };
 }
 
-export function transformScopedDependency(input: ScopedDependencyOptions) {
-  return transformWithScopedBabel(input);
-}
-
-function transformWithScopedBabel(
+export function transformScopedDependency(
   input: ScopedDependencyOptions,
   selected?: ReturnType<typeof scopedBabelOptions>
 ) {
@@ -1220,7 +1210,7 @@ function createScopedOnLoadPlugin(
             }
 
             const transformed = selected
-              ? transformWithScopedBabel(input, selected)
+              ? transformScopedDependency(input, selected)
               : await executeScopedTransform(input, () =>
                   transformScopedDependency(input)
                 );

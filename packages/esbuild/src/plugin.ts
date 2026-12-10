@@ -3609,6 +3609,13 @@ if (import.meta.vitest) {
               fixture.entryPath,
               "./styles"
             );
+            expect(
+              await sourceProvider.resolve(
+                `esbuild:fixture:${fixture.entryPath}?rev=2`,
+                "./styles",
+                { kind: "require" }
+              )
+            ).toEqual(captured.resolution);
 
             if (!captured.resolution?.normalizedPathKey) {
               throw new Error("Expected canonical esbuild source resolution");
@@ -3633,17 +3640,17 @@ if (import.meta.vitest) {
         );
 
         const emptyResolveResult = createStaticCssEvalResolveResult("");
+        const resolveStyles = vi.fn(async (source: string) =>
+          source === "./styles"
+            ? createStaticCssEvalResolveResult(
+                `/@fs${fixture.stylesPath}?import#hmr`
+              )
+            : emptyResolveResult
+        );
         const harness = createBuildHarness({
           absWorkingDir: fixture.root,
           plugin: minchoEsbuildPlugin({ jsxCssProp: true }),
-
-          async resolve(source) {
-            return source === "./styles"
-              ? createStaticCssEvalResolveResult(
-                  `/@fs${fixture.stylesPath}?import#hmr`
-                )
-              : emptyResolveResult;
-          }
+          resolve: resolveStyles
         });
 
         const scriptLoadResult = (await harness.loadScript({
@@ -3655,6 +3662,17 @@ if (import.meta.vitest) {
         );
 
         const canonicalModuleId = `${stylesRealpath}?import#hmr`;
+        for (const [namespace, kind] of [
+          ["file", "import-statement"],
+          ["fixture", "require-call"]
+        ]) {
+          expect(resolveStyles).toHaveBeenCalledWith("./styles", {
+            importer: fixture.entryPath,
+            namespace,
+            kind,
+            resolveDir: dirname(fixture.entryPath)
+          });
+        }
         const resolution = captured.resolution;
         const loadedSource = captured.loadedSource;
 
