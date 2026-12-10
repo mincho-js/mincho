@@ -88,8 +88,10 @@ export function isNativeChildCompiler({ esbuild }: ResolverOptions): boolean {
   );
 }
 
-function dropsChildCode(options: BuildOptions): boolean {
-  return Boolean(options.drop?.length || options.dropLabels?.length);
+function requiresChildScriptTransform(options: BuildOptions): boolean {
+  return Boolean(
+    options.drop?.length || options.dropLabels?.length || options.mangleProps
+  );
 }
 
 /** Compilation and proof replay must use the same native resolver settings. */
@@ -613,6 +615,38 @@ export function localGraphResolver(options: BuildOptions) {
   };
 }
 
+const parseBanner = (js: string) =>
+  parseSync(js, { babelrc: false, configFile: false, sourceType: "module" })
+    ?.program;
+let createRequireBanner: t.Program | undefined;
+
+// Native dependencies initialize before the banner. For the known Node shim,
+// the graph walk checks whether a dependency can observe either local binding.
+function independentBannerBindings(
+  js: string
+): ReadonlySet<string> | undefined {
+  try {
+    const program = parseBanner(js);
+    if (!program) return;
+    if (
+      !program.body.length &&
+      !program.directives.length &&
+      !program.interpreter
+    )
+      return new Set();
+    createRequireBanner ??= parseBanner(
+      'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);'
+    );
+    if (
+      createRequireBanner &&
+      t.isNodesEquivalent(program, createRequireBanner)
+    )
+      return new Set(["createRequire", "require"]);
+  } catch {
+    // A banner can also be a fragment. Keep unproved setup in the child.
+  }
+}
+
 async function mappedLocalImports(
   entry: string,
   options: BuildOptions,
@@ -670,7 +704,9 @@ async function mappedLocalImports(
       files.set(file, null);
     }
   }
-  let needsChild = false;
+  const banner = options.banner?.js;
+  const bannerBindings = banner ? independentBannerBindings(banner) : undefined;
+  let needsChild = !!banner && !bannerBindings;
   // Node imposes the nearest explicit package type even when this script has
   // no require calls. Cache manifest lookup across scripts in this traversal.
   const packageTypes = new Map<
@@ -824,8 +860,27 @@ async function mappedLocalImports(
         if (
           t.isCallExpression(node) &&
           t.isIdentifier(node.callee, { name: "require" })
-        )
+        ) {
           checkRequire = true;
+          // The require check below proves that esbuild resolves these calls
+          // inside the bundle. Their callee never reads a banner binding.
+          if (
+            bannerBindings?.size &&
+            node.arguments.length === 1 &&
+            t.isStringLiteral(node.arguments[0]) &&
+            !Module.isBuiltin(node.arguments[0].value)
+          )
+            return t.traverseFast.skip;
+        }
+        // A matching identifier or direct eval may read the banner's scope.
+        if (
+          bannerBindings?.size &&
+          t.isIdentifier(node) &&
+          (bannerBindings.has(node.name) || node.name === "eval")
+        ) {
+          needsChild = true;
+          return t.traverseFast.stop;
+        }
         if (
           needsChild ||
           !(
@@ -1309,7 +1364,7 @@ export function resolvedImportPlugin(
                 build.initialOptions.platform !== "node" ||
                 Object.keys(build.initialOptions.define ?? {}).length > 0 ||
                 (mode === "script" &&
-                  (dropsChildCode(build.initialOptions) ||
+                  (requiresChildScriptTransform(build.initialOptions) ||
                     (resolve(mapping) !== path &&
                       launch.preserveSymlinks !== false) ||
                     build.initialOptions.inject?.some(
@@ -1470,9 +1525,11 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
       build.onStart(() => {
         started = true;
         esm = build.initialOptions.format === "esm";
+        // Replay builds with the standard transform options and no JS banner.
         if (
           signature(build.initialOptions) !== expectedContext ||
-          dropsChildCode(build.initialOptions)
+          requiresChildScriptTransform(build.initialOptions) ||
+          build.initialOptions.banner?.js
         )
           unknown = true;
       });
