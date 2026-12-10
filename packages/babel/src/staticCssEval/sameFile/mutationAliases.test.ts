@@ -44,6 +44,34 @@ function hasMutation(source: string): boolean {
   return result;
 }
 
+it.each([
+  'function read(value = style) { return value; } read({}).color = "blue";',
+  'function read(value = style) { return value; } read(undefined).color = "blue";',
+  'const safe = {}; function pick(a, b = a) { return b ? (a ? pick(false) : safe) : style; } pick(true,true).color = "blue";',
+  'const safe = {}; function pick(a, b = a) { return b ? (a ? pick(false) : style) : safe; } pick(true,true).color = "blue";'
+])("matches actual alias mutation through a defaulted helper: %s", (call) => {
+  const code = 'const style = {color:"red"};' + call;
+  expect(hasMutation(code)).toBe(
+    runInNewContext(code + ';style.color === "blue"')
+  );
+});
+
+it.each([
+  "read({})",
+  "read({inner:{label:0}})",
+  "const chosen={inner:{label:0}}; read(chosen)",
+  "const chosen={inner:{label:0}}; chosen.inner=undefined; read(chosen)"
+])(
+  "observes a getter only on the selected nested parameter default: %s",
+  (invoke) => {
+    const source = `const style={color:"red"}; function input(o){return {get label(){o.color="blue";return 1}}}
+    function read({inner:{label} = input(style)}) {} ${invoke};`;
+    expect(hasMutation(source)).toBe(
+      runInNewContext(source + ';style.color === "blue"')
+    );
+  }
+);
+
 const mutations = [
   `const holder = { set nested(value) {}, ...{ get nested() { return style; } } }; holder.nested.color = "blue";`,
   `const proto = { getStyle() { return style; }, get nested() { return this.getStyle(); } }; const holder = { __proto__: proto }; holder.nested.color = "blue";`,

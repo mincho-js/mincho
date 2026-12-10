@@ -149,6 +149,60 @@ async function fixture() {
   return root;
 }
 
+it("links both owners of identical extracted styles", async () => {
+  const root = await fixture();
+  const style =
+    'import {style} from "@vanilla-extract/css"; export const cls=style({color:"teal"},"swatch");';
+  for (const name of ["first.js", "second.js"])
+    await writeFile(join(root, name), style);
+  await writeFile(
+    join(root, "main.js"),
+    'import {cls as first} from "./first.js"; import {cls as second} from "./second.js"; globalThis.swatches=[first,second];'
+  );
+  const result = await build({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    plugins: [minchoVitePlugin({ cache: false, identifiers: "debug" })],
+    build: {
+      write: false,
+      minify: false,
+      cssMinify: false,
+      modulePreload: false
+    }
+  });
+  const { output } = (
+    Array.isArray(result) ? result[0] : result
+  ) as Rollup.RollupOutput;
+  const entry = output.find((item) => item.type === "chunk" && item.isEntry);
+  if (entry?.type !== "chunk") throw Error("Missing swatch entry");
+  const host: { swatches?: string[] } = {};
+  new Function("globalThis", entry.code)(host);
+  const html = output.find((asset) => asset.fileName === "index.html");
+  if (html?.type !== "asset") throw Error("Missing swatch HTML");
+  const links = String(html.source).match(/<link\s[^>]*>/g) ?? [];
+  const css = output
+    .flatMap((asset) =>
+      asset.type === "asset" &&
+      asset.fileName.endsWith(".css") &&
+      links.some(
+        (link) =>
+          link.includes('rel="stylesheet"') &&
+          link.includes('href="/' + asset.fileName + '"')
+      )
+        ? [String(asset.source)]
+        : []
+    )
+    .join("\n");
+  expect(new Set(host.swatches).size).toBe(2);
+  for (const swatch of host.swatches!) {
+    expect(swatch).toMatch(/^[\w-]+$/);
+    expect(css).toMatch(
+      new RegExp("\\." + swatch + "\\s*\\{\\s*color:\\s*teal;")
+    );
+  }
+});
+
 it.each([undefined, "debug", "short"] as const)(
   "uses build identifiers in staging with override %s",
   async (identifiers) => {

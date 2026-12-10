@@ -2688,5 +2688,25 @@
     "count": 1,
     "reason": "The test executes the transformed view with esbuild’s built-in JSX parser and automatic JSX runtime to verify the registration order.",
     "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-child-tsconfig-installed-settings",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"settings\");",
+    "count": 1,
+    "reason": "The temporary consumer installs a settings package to exercise esbuild’s directory and conditional-export tsconfig selections and invalidate the cache when the selected config changes.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-mapped-cjs-subpath-watch",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(options.cwd, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "The fixture installs palette beside its CommonJS issuer so adding and removing tone.ts changes the native selection for palette/tone and triggers a rebuild.",
+    "expires": "2026-12-31"
   }
 ]

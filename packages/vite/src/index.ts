@@ -260,6 +260,16 @@ function isOriginIndependentCss(source: string): boolean {
               scopedFunctions.add(value);
           });
         }
+        if (/^grid-(?:template|auto)-(?:columns|rows)$/.test(property)) {
+          // The declaration grammar below still validates arguments and nesting.
+          walkCss(node.value, (value) => {
+            if (
+              value.type === "Function" &&
+              /^(?:repeat|minmax|fit-content)$/i.test(value.name)
+            )
+              scopedFunctions.add(value);
+          });
+        }
         // The lexer cannot validate a variable substitution. Only grant the
         // exception at a property whose computed value cannot load a resource.
         // Do not propagate it to custom properties, shorthands or SVG paint.
@@ -1344,9 +1354,7 @@ function createMinchoViteEnvironmentPlugin(
       }
     }
 
-    const ownerGraph = request
-      ? server.environments?.[environment]?.moduleGraph
-      : undefined;
+    const ownerGraph = server.environments?.[environment]?.moduleGraph;
     if (ownerGraph) invalidateInGraph(ownerGraph);
     else if (!request || !server.environments)
       invalidateInGraph(server.moduleGraph);
@@ -3373,19 +3381,22 @@ function createMinchoViteEnvironmentPlugin(
                 for (const file of this.getWatchFiles?.() ?? [])
                   watchFiles.add(file);
 
-              const seen = new Set<EnvironmentModuleNode>();
-              const visit = (
-                node: EnvironmentModuleNode | null | undefined
-              ) => {
-                if (!node || seen.has(node)) return;
-                seen.add(node);
+              const root =
+                this.environment?.mode === "dev"
+                  ? this.environment.moduleGraph.getModuleById(moduleId)
+                  : undefined;
+              const pending = root ? [root] : [];
+              const seen = new Set(pending);
+              while (pending.length) {
+                const node = pending.pop()!;
                 if (node.file) watchFiles.add(node.file);
-                if (!orderOnly || node.id === moduleId)
-                  for (const dependency of node.importedModules)
-                    visit(dependency);
-              };
-              if (this.environment?.mode === "dev")
-                visit(this.environment.moduleGraph.getModuleById(moduleId));
+                if (orderOnly && node.id !== moduleId) continue;
+                for (const dependency of node.importedModules) {
+                  if (seen.has(dependency)) continue;
+                  seen.add(dependency);
+                  pending.push(dependency);
+                }
+              }
 
               return [...watchFiles].sort();
             };
@@ -3754,18 +3765,8 @@ function createMinchoViteEnvironmentPlugin(
                 transformResult.parserPlugins
               ))
           ) {
-            const { moduleGraph } = server;
-
-            for (const moduleId of [
-              resolvedCssPath,
-              extractedSidecarModuleId(resolvedCssPath)
-            ]) {
-              const module = moduleGraph.getModuleById(moduleId);
-
-              if (module) {
-                moduleGraph.invalidateModule(module);
-              }
-            }
+            invalidateViteModule(resolvedCssPath);
+            invalidateViteModule(extractedSidecarModuleId(resolvedCssPath));
           }
 
           cssState.registerSidecar(
@@ -4544,6 +4545,8 @@ if (import.meta.vitest) {
 
   it.each([
     ".a { color: red; padding: 4px; display: flex; }",
+    ".a { grid-template-columns: repeat(2, minmax(0, 1fr)); }",
+    ".a { grid-auto-rows: fit-content(40px); }",
     ".a { background-image: linear-gradient(red, blue); }",
     ".a { background-image: repeating-radial-gradient(red 0px, blue 5px), none; }",
     "@media (min-width: 1px) { .a { width: calc(100% - 2px); color: rgb(1 2 3); } }"
@@ -4552,6 +4555,8 @@ if (import.meta.vitest) {
   });
   it.each([
     '.a { background: url("./image.svg"); }',
+    ".a { grid-template-rows: repeat(2, var(--track)); }",
+    ".a { color: repeat(2, 1fr); }",
     String.raw`.a { background: u\72l("./image.svg"); }`,
     '@import "./theme.css";',
     '.a { background-image: image-set("./image.svg" 1x); }',
@@ -12186,7 +12191,8 @@ if (import.meta.vitest) {
 
     it("publishes origin-free native text only as an asset-free cache-only module", async () => {
       const integrationModule = await import("@mincho-js/integration");
-      let css = ".plain { color: red; padding: 4px; }";
+      let css =
+        ".plain { color: red; padding: 4px; grid-template-columns: repeat(2, 1fr); }";
       const babel = vi
         .spyOn(integrationModule, "babelTransformSource")
         .mockResolvedValue({

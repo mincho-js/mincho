@@ -1,3 +1,4 @@
+import { hasRuntimeCalls } from "./runtimeRecipes.js";
 import { prepareModuleSourceFixture } from "../testUtils/moduleSourceFixture.js";
 import { prepareSerializedRecipeProvider } from "../testUtils/serializedRecipeProvider.js";
 import { build, type Loader, transformSync } from "esbuild";
@@ -6,7 +7,15 @@ import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { css, defineRules, mincho$, rules } from "@mincho-js/css";
+import {
+  css,
+  createVar,
+  defineRules,
+  getVarName,
+  mincho$,
+  rules
+} from "@mincho-js/css";
+import { vx } from "@mincho-js/transform-runtime";
 import { cx } from "@mincho-js/css/classname";
 import { createCompiledDefineRulesCxRuntime } from "@mincho-js/css/defineRules/createDefineRulesCxRuntime";
 import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
@@ -2818,6 +2827,247 @@ describe("configured JSX callable values", () => {
     }
   );
 
+  it.each(["pick()", "pick(undefined)", "pick(...[])", "pick(4) + pick()"])(
+    "keeps selected browser defaults at runtime for %s",
+    (expression) => {
+      const recipe = rules({
+        variants: {
+          size: { 4: { padding: 4 }, 8: { padding: 8 }, 12: { padding: 12 } }
+        }
+      });
+      const { code, result } = babelTransform(
+        `
+        import {recipe} from "./theme.css.js";
+        function pick(size = window.innerWidth) {return size}
+        export const Box = () => <div css={recipe({size:${expression}})}/>;
+      `,
+        { jsxCssProp, optimize: { pureFunctions: false } }
+      );
+      const width = vi.fn(() => 8);
+      vi.stubGlobal("window", {
+        get innerWidth() {
+          return width();
+        }
+      });
+      try {
+        const sidecar = executeModule(result[1], {
+          "@mincho-js/css": { mincho$ },
+          "custom-preset": { css },
+          "./theme.css.js": { recipe }
+        });
+        expect(width).not.toHaveBeenCalled();
+        const app = executeModule(code, {
+          "@mincho-js/css/classname": { cx },
+          [result[0]]: sidecar
+        });
+        expect(
+          (app.Box as () => { props: { className: string } })().props.className
+        ).toBe(recipe({ size: expression.includes("+") ? 12 : 8 }));
+        expect(width).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+
+  describe("rendered classes and their declarations", () => {
+    const emitted = new Map<string, Record<string, unknown>>();
+    beforeEach(() => {
+      emitted.clear();
+      setAdapter({
+        appendCss(block) {
+          if (block.type === "local")
+            emitted.set(block.selector, { ...block.rule });
+        },
+        registerClassName() {},
+        registerComposition() {},
+        markCompositionUsed() {},
+        onEndFileScope() {},
+        getIdentOption: () => "short"
+      });
+    });
+    afterEach(() => removeAdapter());
+    const firstDefault = "size = readDefault()";
+    const twoDefaults = `${firstDefault}, unused = 1`;
+    it.each([
+      [firstDefault, "8", "8px", ["color", "after"]],
+      [firstDefault, "", "4px", ["color", "default", "after"]],
+      [firstDefault, "undefined", "4px", ["color", "default", "after"]],
+      [firstDefault, 'read("argument")', "8px", ["color", "argument", "after"]],
+      [twoDefaults, "8", "8px", ["color", "after"]],
+      [twoDefaults, "8, undefined", "8px", ["color", "after"]],
+      [twoDefaults, "", "4px", ["color", "default", "after"]],
+      [
+        `${firstDefault}, unused = otherDefault()`,
+        "8",
+        "8px",
+        ["color", "other", "after"]
+      ]
+    ] as const)(
+      "links mixed declaration padding through render for spacing(%s) called with (%s)",
+      (params, arg, padding, order) => {
+        const { code, result } = babelTransform(
+          `
+      const events = [];
+      function readDefault() { events.push("default"); return 4; }
+      function otherDefault() { events.push("other"); return 1; }
+      function spacing(${params}) { return size; }
+      export {events};
+      export function App(read) {
+        return <div css={{color: read("color"), padding: spacing(${arg})}} title={read("after")}/>;
+      }`,
+          { jsxCssProp: true }
+        );
+        const modules = {
+          "@mincho-js/css": { css, createVar, getVarName, mincho$ },
+          "@mincho-js/css/classname": { cx },
+          "@mincho-js/transform-runtime": { vx }
+        };
+        const sidecar = executeModule(result[1], modules);
+        expect(result[1]).not.toContain("readDefault");
+        // Observe the emitted call without changing the compiler's input.
+        const { App, events, invocations } = executeModule(
+          `${code}
+          const originalSpacing = spacing;
+          export const invocations = [];
+          spacing = (...args) => {
+            invocations.push([...events]);
+            return originalSpacing(...args);
+          };`,
+          {
+            ...modules,
+            [result[0]]: sidecar
+          }
+        ) as {
+          App(read: (name: string) => string | number): {
+            props: { className: string; style: Record<string, string> };
+          };
+          events: string[];
+          invocations: string[][];
+        };
+        expect(events).toEqual([]);
+        const { props } = App((name) => {
+          events.push(name);
+          return name === "argument" ? 8 : "red";
+        });
+        const rule = emitted.get(props.className);
+        expect(rule).toBeDefined();
+        expect(rule).toMatchObject({
+          color: expect.stringMatching(/^var\(--/),
+          padding: expect.stringMatching(/^var\(--/)
+        });
+        expect(props.style).toEqual({
+          [getVarName(String(rule!.color))]: "red",
+          [getVarName(String(rule!.padding))]: padding
+        });
+        expect(events).toEqual(order);
+        expect(invocations).toEqual([
+          order.filter((event) => event === "color" || event === "argument")
+        ]);
+      }
+    );
+
+    it.each([
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true]
+    ])(
+      "links ordered preset authoring and deferred merging (pure functions %s, member first %s)",
+      (pureFunctions, memberFirst) => {
+        const member =
+          'const group = rules.multiple({label: {base: {color: "blue"}}});';
+        const flat = 'const base = css({color: "red"});';
+        const source = `
+      import {css, rules, cx} from "custom-preset";
+      ${memberFirst ? member + flat : flat + member}
+      export function View(extra) {
+        return <div className={cx(extra, group.label(), base)} css={{padding: 8}}/>;
+      }`;
+        const { code, result } = babelTransform(source, {
+          jsxCssProp,
+          extractCalls: { "custom-preset": ["rules.multiple", "css", "cx"] },
+          optimize: { pureFunctions }
+        });
+        const merge = vi.fn(cx);
+        const modules = {
+          "custom-preset": { css, rules, cx: merge },
+          "@mincho-js/css": { mincho$ },
+          "@mincho-js/css/classname": { cx }
+        };
+        const sidecar = executeModule(result[1], modules);
+        const publications = [...emitted.values()];
+        expect(publications).toEqual([
+          ...(memberFirst ? ["blue", "red"] : ["red", "blue"]).map((color) => ({
+            color
+          })),
+          { padding: 8 }
+        ]);
+        const { View } = executeModule(code, {
+          ...modules,
+          [result[0]]: sidecar
+        }) as {
+          View(extra: string): { props: { className: string } };
+        };
+        expect(merge).not.toHaveBeenCalled();
+        const tokens = View("extra").props.className.split(/\s+/);
+        expect(tokens).toContain("extra");
+        expect(
+          tokens.map((token) => emitted.get(token)).filter(Boolean)
+        ).toEqual([{ color: "blue" }, { color: "red" }, { padding: 8 }]);
+        expect(merge).toHaveBeenCalledTimes(1);
+        expect([...emitted.values()]).toEqual(publications);
+      }
+    );
+  });
+
+  it("extracts an object rule when the supplied argument skips a browser default", () => {
+    const { result } = babelTransform(
+      `
+      function pick(size = window.innerWidth) {return size}
+      export const Box = () => <div css={{padding: pick(4)}}/>;
+    `,
+      { jsxCssProp, optimize: { pureFunctions: false } }
+    );
+    expect(
+      executeSidecar(result[1], {
+        "@mincho-js/css": { mincho$ },
+        "custom-preset": { css }
+      })
+    ).toEqual([expect.any(String)]);
+  });
+
+  it.each([
+    ["function pick(size = window.innerWidth) {return size}", "4"],
+    ["const pick = (size = window.innerWidth) => size", "4"],
+    ["function pick(size = window.innerWidth, unused = 1) {return size}", "4"],
+    [
+      "function pick(size = window.innerWidth, unused = 1) {return size}",
+      "4, undefined"
+    ]
+  ])(
+    "extracts a stylesheet factory when the supplied argument skips its default: %s with (%s)",
+    (helper, args) => {
+      const getStyles = vi.fn((padding: number) => ({ padding }));
+      const { result } = babelTransform(
+        `
+        import {getStyles} from "./theme.css.js";
+        ${helper}
+        export const Box = () => <div css={getStyles(pick(${args}))}/>;
+      `,
+        { jsxCssProp, optimize: { pureFunctions: false } }
+      );
+      expect(
+        executeSidecar(result[1], {
+          "@mincho-js/css": { mincho$ },
+          "custom-preset": { css },
+          "./theme.css.js": { getStyles }
+        })
+      ).toEqual([expect.any(String)]);
+      expect(getStyles).toHaveBeenCalledExactlyOnceWith(4);
+    }
+  );
+
   it.each([
     "function read(size = 4) { return size; }",
     "function read() { const { size = window.innerWidth } = { size: 4 }; return size; }",
@@ -4726,6 +4976,11 @@ describe("configured JSX callable values", () => {
       "shared container after Math intrinsic",
       "const holder = { readValue }; function invoke(callbacks) { return callbacks.readValue(0); }",
       "(Math.max(holder.missing ?? 0), invoke(holder))"
+    ],
+    [
+      "a supplied default returning an imported callback",
+      "function slot(v=readDefault()){return readValue} function apply(fn){return fn(0)} function pick(){const chosen=slot(1);return apply(chosen)}",
+      "pick()"
     ],
     [
       "callback returning imported function",
@@ -7835,3 +8090,18 @@ describe("known JSX pattern factory selections", () => {
     }
   );
 });
+
+it.each(["v", "v=readDefault()"])(
+  "follows the result of the same invocation passed to a callback consumer (%s)",
+  (param) => {
+    const program = parseModuleProgram(
+      "/fixture/app.ts",
+      `import {cb} from "reader";
+    function slot(${param}){return cb} function apply(fn){return fn()}
+    function pick(){const chosen=slot(1);return apply(chosen)} pick();`
+    );
+    const last = program.get("body").at(-1);
+    if (!last?.isExpressionStatement()) throw Error("Missing call");
+    expect(hasRuntimeCalls([last.get("expression")])).toBe(true);
+  }
+);

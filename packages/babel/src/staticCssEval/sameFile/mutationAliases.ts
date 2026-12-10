@@ -1,3 +1,4 @@
+import { everyPatternNodeExpression } from "../../jsxCssProp/patternExpressions.js";
 import { hasPrimitiveInvocationResult } from "../../extractionCalls/primitiveInvocation.js";
 import type { ClosedOwnAllocationShape } from "../../extractionCalls/closedAllocation.js";
 import {
@@ -154,7 +155,8 @@ type LoopDelivery = InvocationArgument & {
 type ParameterReadInspector = (
   fn: NodePath<t.Function>,
   pattern: NodePath<t.Node>,
-  origins: ObjectReference[]
+  origins: ObjectReference[],
+  source?: NodePath<t.Node>
 ) => void;
 type ReturnedEffectInspector = {
   body: (
@@ -682,7 +684,8 @@ class ObjectReferences {
         inspect(
           fn,
           pattern,
-          sources.flatMap(({ origins }) => origins)
+          sources.flatMap(({ origins }) => origins),
+          sources.length === 1 ? sources[0]!.source : undefined
         );
       for (const name of Object.keys(t.getBindingIdentifiers(pattern.node))) {
         const binding = fn.scope.getBinding(name);
@@ -710,7 +713,8 @@ class ObjectReferences {
   }
 
   private literalScalar(
-    path: NodePath<t.Node | null | undefined>
+    path: NodePath<t.Node | null | undefined>,
+    readParameter = (binding: Binding) => this.parameterScalars.get(binding)
   ): ScalarProof | undefined {
     this.visit();
     if (!path.node) return { value: undefined };
@@ -724,7 +728,7 @@ class ObjectReferences {
     if (path.isIdentifier()) {
       const binding = path.scope.getBinding(path.node.name);
       return binding
-        ? this.parameterScalars.get(binding)
+        ? readParameter(binding)
         : path.node.name === "undefined"
           ? { value: undefined }
           : undefined;
@@ -750,7 +754,11 @@ class ObjectReferences {
         : { value: undefined };
       if (!scalar) return;
       if (scalar.value === undefined && parameter.isAssignmentPattern())
-        scalar = this.literalScalar(parameter.get("right"));
+        scalar = this.literalScalar(parameter.get("right"), (binding) =>
+          binding.scope === fn.scope
+            ? frame.get(binding)
+            : this.parameterScalars.get(binding)
+        );
       if (!scalar) return;
       frame.set(binding, scalar);
     }
@@ -4903,29 +4911,56 @@ function analyzeAliasedMutationUnchecked(
 
   function inspectInvocationParameterRead(
     fn: NodePath<t.Function>,
-    pattern: NodePath<t.Node>,
-    origins: ObjectReference[]
+    root: NodePath<t.Node>,
+    delivered: ObjectReference[],
+    source?: NodePath<t.Node>
   ) {
-    if (!origins.length) return;
-    const inspectNested = (
-      child: NodePath<t.Node>,
-      values: ObjectReference[]
-    ) => inspectInvocationParameterRead(fn, child, values);
-    if (pattern.isObjectPattern())
-      observeObjectPatternReads(
-        fn,
-        pattern,
-        origins,
-        inspectNested,
-        undefined,
-        false
-      );
-    else if (pattern.isArrayPattern()) {
-      const unresolved = (values: ObjectReference[]) =>
-        observeUnresolved(fn, values, sourceRuleTargets);
-      observeIterationDelivery(fn, pattern, origins, unresolved);
-      observeArrayPatternReads(fn, pattern, origins, inspectNested, unresolved);
-    }
+    let skipped: Set<t.AssignmentPattern> | undefined;
+    const inspect = (pattern: NodePath<t.Node>, origins: ObjectReference[]) => {
+      if (pattern.isAssignmentPattern()) {
+        if (!skipped) {
+          skipped = new Set();
+          const binding = source?.isIdentifier()
+            ? source.scope.getBinding(source.node.name)
+            : undefined;
+          const selected =
+            source?.isIdentifier() && binding?.referencePaths.length === 1
+              ? evaluation.initializedConst(source)
+              : source;
+          if (selected?.isExpression()) {
+            // Only closed literal selections can skip a default across scopes.
+            everyPatternNodeExpression(
+              root.node,
+              () => true,
+              selected.node,
+              false,
+              "",
+              (p) => skipped!.add(p),
+              { nativeArrayIteration: false, standardPrototypeAbsence: false }
+            );
+          }
+        }
+        const selected = skipped.has(pattern.node)
+          ? origins
+          : [...origins, ...references.resolve(pattern.get("right"))];
+        inspect(pattern.get("left"), selected);
+      } else if (origins.length && pattern.isObjectPattern()) {
+        observeObjectPatternReads(
+          fn,
+          pattern,
+          origins,
+          inspect,
+          undefined,
+          false
+        );
+      } else if (origins.length && pattern.isArrayPattern()) {
+        const unresolved = (values: ObjectReference[]) =>
+          observeUnresolved(fn, values, sourceRuleTargets);
+        observeIterationDelivery(fn, pattern, origins, unresolved);
+        observeArrayPatternReads(fn, pattern, origins, inspect, unresolved);
+      }
+    };
+    inspect(root, delivered);
   }
 
   function checkReturnedEffectBody(

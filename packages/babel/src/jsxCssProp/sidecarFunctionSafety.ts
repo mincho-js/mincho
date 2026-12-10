@@ -10,10 +10,33 @@ export type SidecarSafeExpression = (
   state: SidecarSafetyState
 ) => boolean;
 
+/** Positional defaults skipped for this invocation. A spread ends the known prefix. */
+export function suppliedParameterDefaults(
+  fn: t.Function,
+  args: t.CallExpression["arguments"]
+) {
+  const skipped = new Set<t.AssignmentPattern>();
+  for (const [index, argument] of args.entries()) {
+    if (t.isSpreadElement(argument)) break;
+    const parameter = fn.params[index];
+    if (
+      t.isAssignmentPattern(parameter) &&
+      (t.isLiteral(argument) ||
+        t.isObjectExpression(argument) ||
+        t.isArrayExpression(argument) ||
+        t.isFunctionExpression(argument) ||
+        t.isArrowFunctionExpression(argument))
+    )
+      skipped.add(parameter);
+  }
+  return skipped;
+}
+
 export function isSidecarSafeFunctionLike(
   node: t.Function | t.ArrowFunctionExpression,
   state: SidecarSafetyState,
-  isSidecarSafeExpression: SidecarSafeExpression
+  isSidecarSafeExpression: SidecarSafeExpression,
+  skipped?: ReadonlySet<t.AssignmentPattern>
 ): boolean {
   const localNames = new Set(state.localNames);
   collectPatternNames(node.params, localNames);
@@ -22,7 +45,13 @@ export function isSidecarSafeFunctionLike(
   const parameterState = { ...state, localNames };
   if (
     !node.params.every((parameter) =>
-      isSidecarSafeParameter(parameter, parameterState, isSidecarSafeExpression)
+      isSidecarSafeParameter(
+        t.isAssignmentPattern(parameter) && skipped?.has(parameter)
+          ? parameter.left
+          : parameter,
+        parameterState,
+        isSidecarSafeExpression
+      )
     )
   )
     return false;

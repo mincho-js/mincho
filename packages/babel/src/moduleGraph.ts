@@ -38,6 +38,7 @@ import { hasStaticCssEvalBindingMutation } from "./staticCssEval/sameFile/mutati
 import { isSupportedStaticCssPrimitiveLiteral } from "./staticCssEval/sameFile/primitives.js";
 import { everyPatternExpression } from "./jsxCssProp/patternExpressions.js";
 import {
+  initializationDominatesRead,
   planEvaluation,
   runtimeParameterOffset,
   proveEvaluationOrder
@@ -584,6 +585,16 @@ export function createModuleGraph(
     path: NodePath<t.Node>,
     seen: Set<string>
   ): Flow<Target | null> {
+    // An eager read captures its value here, even when a later initializer
+    // makes the same binding a statically resolvable export.
+    if (path.isReferencedIdentifier() && !path.getFunctionParent()) {
+      const declaration = path.scope.getBinding(path.node.name)?.path;
+      if (
+        declaration?.isVariableDeclarator() &&
+        !initializationDominatesRead(declaration, path)
+      )
+        return null;
+    }
     const reference = getModuleReference(path);
 
     // Host-normalized CJS reexports read an actual default namespace slot.

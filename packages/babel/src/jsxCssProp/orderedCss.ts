@@ -211,6 +211,10 @@ export function createOrderedCssLowering(
     if (rule) throw new Error("unproved CSS rule");
 
     const fragment = collectDynamicCssVariableValueFragment({
+      renderCalls:
+        element.dynamicCssVariableRule?.kind === "direct"
+          ? element.dynamicCssVariableRule.renderCalls
+          : undefined,
       expression,
       scope: path.scope
     });

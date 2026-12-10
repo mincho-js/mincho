@@ -140,6 +140,8 @@ export type DynamicCssVariableFragment =
   DynamicCssVariableStaticFragment | DynamicCssVariableBranchFragment;
 
 export type DynamicCssVariableDirectRule = {
+  /** Exact mixed-declaration calls whose scalar result is owned by render. */
+  readonly renderCalls?: ReadonlyMap<t.CallExpression, t.Expression>;
   readonly kind: "direct";
   readonly fragment: DynamicCssVariableStaticFragment;
 };

@@ -48,14 +48,15 @@ describe("minchoBabelPlugin", () => {
   });
 
   it.each([
-    ["padding: spacing(8), color: tone", 8],
-    ["color: tone, padding: spacing(8)", 8],
-    ["padding: spacing(), color: tone", 4]
+    ["padding: spacing(8), color: tone", 8, "px = 4"],
+    ["color: tone, padding: spacing(8)", 8, "px = 4"],
+    ["padding: spacing(), color: tone", 4, "px = 4"],
+    ["padding: spacing(8, undefined), color: tone", 8, "px = 4, unused = 1"]
   ])(
     "keeps a local spacing call alongside a render-time color (%s)",
-    (declarations, padding) => {
+    (declarations, padding, params) => {
       const source = `
-        function spacing(px = 4) { return px; }
+        function spacing(${params}) { return px; }
         const App = ({ tone }: { tone: string }) => <div css={{ ${declarations} }} />;
       `;
       const { code, result } = babelTransform(source, {
@@ -74,6 +75,21 @@ describe("minchoBabelPlugin", () => {
       });
     }
   );
+
+  it("reads a shadowed undefined argument in a mixed declaration at render", () => {
+    const source = `
+      function spacing(px = 4, unused = 1) { return px; }
+      function App(read, undefined) {
+        return <div css={{color: read(), padding: spacing(undefined, 1)}} />;
+      }
+    `;
+    expect(
+      runJsxCssPropRuntime(
+        source,
+        'return Object.values(App(() => "red", 12).style);'
+      )
+    ).toContain("12px");
+  });
 
   it.each([
     ["8", "8px", ["color", "after"]],
@@ -127,17 +143,37 @@ describe("minchoBabelPlugin", () => {
   });
 
   it.each([
-    ["a rule object", "{ padding: px }"],
+    ["a rule object", "px = 4", "{ padding: px }", "8"],
     [
       "a nested invocation with an erased this parameter",
-      "(function (this: void, size = 4) { return size; })(px)"
+      "px = 4",
+      "(function (this: void, size = 4) { return size; })(px)",
+      "8"
+    ],
+    [
+      "a rule object after a skipped default",
+      "px = window.size, unused = 1",
+      "{ padding: px }",
+      "8"
+    ],
+    [
+      "the object from a reached default",
+      "first = window.size, px = {}",
+      "px",
+      "8, undefined"
+    ],
+    [
+      "a value supplied through spread",
+      "px = window.size, unused = 1",
+      "px",
+      "...[8]"
     ]
   ])(
     "keeps a mixed declaration helper returning %s on its rejection path",
-    (_label, value) => {
+    (_label, params, value, args) => {
       const failure = captureJsxCssPropFailure(
-        `function rule(px = 4) { return ${value}; }
-       function App(tone) { return <div css={{ padding: rule(8), color: tone }} />; }`,
+        `function rule(${params}) { return ${value}; }
+       function App(tone) { return <div css={{ padding: rule(${args}), color: tone }} />; }`,
         { jsxCssProp: true }
       );
       expect(failure.error.message).toContain(
@@ -3231,3 +3267,44 @@ it.each(["{}", "{name:undefined}", "{__proto__:null}"])(
     else expect(run().result[1]).toContain("getStyles");
   }
 );
+
+it("retains a supplied important return value and applies priority at the declaration", () => {
+  const source = `
+    export const events=[];
+    function readDefault(){ events.push("default"); return "purple"; }
+    function color(value = readDefault()){return value;}
+    export function App(props){ return <div css={{padding:props.gap,color:color("red !important")}}/>; }
+  `;
+  const { code, result } = babelTransform(source, { jsxCssProp: true });
+  expect(result[1]).toMatch(/color:[^\n]*!important/);
+  expect(code.match(/\bcolor\("red !important"\)/g)).toHaveLength(1);
+  let next = 0;
+  let rule: Record<string, string> = {};
+  const css = {
+    createVar: () => `var(--v${++next})`,
+    getVarName: (variable: string) => variable.slice(4, -1),
+    css: (value: Record<string, string>) => {
+      rule = value;
+      return "priority-rule";
+    }
+  };
+  const sheet = executeModule(result[1], { "@mincho-js/css": css });
+  const app = executeModule(
+    transformJsx(code, { loader: "jsx", jsx: "automatic" }).code,
+    {
+      [result[0]]: sheet,
+      "@mincho-js/transform-runtime": { vx },
+      "react/jsx-runtime": { jsx: (_tag: string, props: object) => props }
+    }
+  );
+  const view = (
+    app.App as (props: { gap: number }) => {
+      className: string;
+      style: Record<string, string>;
+    }
+  )({ gap: 4 });
+  expect(view.className).toBe("priority-rule");
+  expect(view.style).toEqual({ "--v1": "4px", "--v2": "red" });
+  expect(rule).toEqual({ padding: "var(--v1)", color: "var(--v2) !important" });
+  expect(app.events).toEqual([]);
+});

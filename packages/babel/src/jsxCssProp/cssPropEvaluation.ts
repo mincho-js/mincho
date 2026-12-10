@@ -2,6 +2,8 @@ import type { NodePath } from "@babel/core";
 import { types as t } from "@babel/core";
 import type { Scope } from "@babel/traverse";
 import { isNestedCssObjectKey } from "../cssProperty.js";
+import { describeArgumentPrimitiveInvocation } from "../extractionCalls/primitiveInvocation.js";
+import { suppliedParameterDefaults } from "./sidecarFunctionSafety.js";
 import { runtimeParameterOffset } from "../extractionCalls/evaluation.js";
 import { createModuleGraph } from "../moduleGraph.js";
 import { collectRuntimeSourceEvidence } from "../optimizations/runtimeSourceReference.js";
@@ -43,6 +45,8 @@ import {
   unsupportedFunctionCssValueErrorMessage
 } from "./constants.js";
 import {
+  classifyDynamicCssVariableCall,
+  collectDirectDynamicCssVariableRule,
   createDynamicCssVariableDeclarationBranchExpression,
   getDirectReferenceRootIdentifier,
   getDynamicCssVariableRule,
@@ -312,10 +316,7 @@ export function getMixedCssPropRule(
       !name ||
       isNestedCssObjectKey(name) ||
       !value.isCallExpression() ||
-      !t.isIdentifier(value.node.callee) ||
-      !value.node.arguments.every(
-        (arg) => t.isExpression(arg) && isStaticCssPrimitiveExpression(arg)
-      )
+      !t.isIdentifier(value.node.callee)
     )
       return [];
     const binding = value.scope.getBinding(value.node.callee.name);
@@ -326,7 +327,7 @@ export function getMixedCssPropRule(
       runtimeParameterOffset(binding.path.node.params) !== 0
     )
       return [];
-    return [{ index, value, binding }];
+    return [{ index, value, binding, fn: binding.path }];
   });
   if (!candidates.length) return null;
   const evidence = collectRuntimeSourceEvidence(program);
@@ -334,38 +335,87 @@ export function getMixedCssPropRule(
 
   const expression = t.cloneNode(path.node);
   const budget = createStaticExpressionBudget();
+  const renderCalls = new Map<t.CallExpression, t.Expression>();
   let folded = false;
-  for (const { index, value, binding } of candidates) {
+  for (const { index, value, binding, fn } of candidates) {
     if (evidence.mayHaveUnmodeledShadow(value.scope, binding.identifier.name))
       continue;
-    // A declaration leaf can use its parameters and closed local data.
-    // Captures and module requests retain their original extraction boundary.
-    const graph = createModuleGraph({
-      nativeArrayIteration: false,
-      onResolveBinding(_module, resolved) {
-        if (resolved !== binding) throw new StaticExpressionDeopt();
+    const property = expression.properties[index];
+    if (!t.isObjectProperty(property) || !t.isCallExpression(property.value))
+      continue;
+    const call = property.value;
+    if (
+      value.node.arguments.every(
+        (arg) =>
+          t.isExpression(arg) &&
+          (isStaticCssPrimitiveExpression(arg) ||
+            (t.isIdentifier(arg) &&
+              !value.scope.getBinding(arg.name) &&
+              !evidence.mayHaveUnmodeledShadow(value.scope, arg.name)))
+      )
+    ) {
+      // The interpreter also knows the value of unbound undefined. Other
+      // unbound reads deopt, and lexical inputs stay at the authored site.
+      const graph = createModuleGraph({
+        nativeArrayIteration: false,
+        onResolveBinding(_module, resolved) {
+          if (resolved !== binding) throw new StaticExpressionDeopt();
+        }
+      });
+      const owner = { id: ownerFile, program };
+      graph.modules.set(ownerFile, owner);
+      try {
+        const previousCalls = budget.calls;
+        const evaluation = evaluateStaticExpression(
+          graph,
+          owner,
+          value,
+          budget
+        );
+        let result = evaluation.next();
+        while (!result.done) result = evaluation.next(null);
+        if (
+          budget.calls === previousCalls + 1 &&
+          isStaticCssPrimitiveExpression(result.value)
+        ) {
+          property.value = result.value;
+          folded = true;
+        }
+        continue;
+      } catch (error) {
+        if (!(error instanceof StaticExpressionDeopt)) throw error;
+        // A deopt leaves the authored invocation available for render.
       }
-    });
-    const owner = { id: ownerFile, program };
-    graph.modules.set(ownerFile, owner);
-    try {
-      const previousCalls = budget.calls;
-      const evaluation = evaluateStaticExpression(graph, owner, value, budget);
-      let result = evaluation.next();
-      while (!result.done) result = evaluation.next(null);
-      const property = expression.properties[index];
-      if (
-        // Only the direct helper's signature and binding were checked here.
-        budget.calls === previousCalls + 1 &&
-        isStaticCssPrimitiveExpression(result.value) &&
-        t.isObjectProperty(property)
-      ) {
-        property.value = result.value;
-        folded = true;
-      }
-    } catch {
-      // An interpreter deopt leaves the authored call intact.
     }
+
+    // Replay eligibility alone says nothing about the returned CSS value.
+    // Keep the exact call only if it returns a supplied CSS primitive.
+    const skipped = suppliedParameterDefaults(fn.node, value.node.arguments);
+    if (!skipped.size) continue;
+    const result = describeArgumentPrimitiveInvocation(fn, {
+      skippedDefaults: skipped,
+      source: evidence
+    });
+    const actual = result && value.node.arguments[result.index];
+    if (
+      t.isExpression(actual) &&
+      isStaticCssPrimitiveExpression(actual) &&
+      classifyDynamicCssVariableCall({
+        expression: value.node,
+        scope: value.scope
+      }) === "sidecar"
+    )
+      renderCalls.set(call, actual);
+  }
+  if (renderCalls.size) {
+    const rule = collectDirectDynamicCssVariableRule({
+      expression,
+      scope: path.scope,
+      renderCalls
+    });
+    // An independently dynamic declaration keeps this rule at render time.
+    if (rule && rule.fragment.leaves.length > renderCalls.size)
+      return { expression, rule };
   }
   if (!folded) return null;
   const rule = getDynamicCssVariableRule({ expression, scope: path.scope });

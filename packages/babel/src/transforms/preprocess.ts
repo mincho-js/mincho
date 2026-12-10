@@ -1,3 +1,4 @@
+import { relative, sep } from "node:path";
 import { NodePath, types as t } from "@babel/core";
 import hash from "@emotion/hash";
 import type { ProgramScope } from "../types.js";
@@ -9,10 +10,16 @@ import type { PreparedExtractCalls } from "../extractionCalls/types.js";
  */
 export default function preprocess(
   path: NodePath<t.Node>,
-  extractCalls?: PreparedExtractCalls
+  extractCalls?: PreparedExtractCalls,
+  file?: { filename?: string | null; root?: string | null }
 ) {
-  // Generate a hash from the content for the CSS file name
-  const source = path.toString();
+  // Identical source in separate modules still owns distinct public classes.
+  const owner = file?.filename
+    ? relative(file.root ?? process.cwd(), file.filename)
+        .split(sep)
+        .join("/")
+    : "";
+  const source = owner ? `${owner}\0${path.toString()}` : path.toString();
   const cssFileHash = hash(
     extractCalls?.fingerprint
       ? `${source}\0${extractCalls.fingerprint}`

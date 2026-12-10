@@ -695,7 +695,9 @@ describe("sidecar compilation cache", () => {
         await expect(options.cache.end()).rejects.toThrow(options.originalPath);
         return;
       }
-      await options.cache.end();
+      if (restoreBeforePublication)
+        await expect(options.cache.end()).rejects.toThrow(/inputs changed/);
+      else await options.cache.end();
       // Return to blue before the next lookup to distinguish non-publication
       // from publishing a blue entry and invalidating it later at red.
       if (restoreBeforePublication) await retarget("blue");
@@ -3322,6 +3324,113 @@ it.each([
       ])
         expect(inline.watchFiles).not.toContain(config);
     }
+  }
+);
+
+it.each(["parent", "package-directory", "conditional-export"] as const)(
+  "tracks the actual %s tsconfig selected by the child",
+  async (layout) => {
+    const load = createRequire(join(process.cwd(), "package.json"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "selected-config-"))
+    );
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    useCacheFixtureCwd(root);
+    const app = join(root, "library", "app");
+    const pkg = join(root, "node_modules", "settings");
+    await mkdir(app, { recursive: true });
+    await mkdir(join(pkg, "configs"), { recursive: true });
+    await writeFile(join(root, "package.json"), '{"name":"project"}');
+    await writeFile(join(root, "babel.config.json"), "{}");
+    const config = (factory: string) =>
+      JSON.stringify({ compilerOptions: { jsxFactory: factory } });
+    const selected =
+      layout === "implicit-symlink"
+        ? join(root, "library", "base.json")
+        : layout === "wildcard-export"
+          ? join(pkg, "configs", "theme.json")
+          : layout === "parent"
+            ? join(dirname(app), "tsconfig.json")
+            : layout === "package-directory"
+              ? join(pkg, "configs", "tsconfig.json")
+              : join(pkg, "preferred.json");
+    if (layout === "implicit-symlink") {
+      const target = join(root, "library", "project.json");
+      await writeFile(target, '{"extends":"./base.json"}');
+      await writeFile(join(app, "base.json"), config("blue"));
+      await symlink(target, join(app, "tsconfig.json"));
+    } else {
+      await writeFile(
+        join(app, "tsconfig.json"),
+        JSON.stringify({
+          extends:
+            layout === "wildcard-export"
+              ? "settings/theme"
+              : layout === "parent"
+                ? ".."
+                : "settings"
+        })
+      );
+    }
+    await writeFile(
+      join(pkg, "package.json"),
+      JSON.stringify(
+        layout === "wildcard-export"
+          ? {
+              name: "settings",
+              exports: { "./*": "./configs/*.json" },
+              tsconfig: "fallback.json"
+            }
+          : layout === "conditional-export"
+            ? {
+                name: "settings",
+                exports: {
+                  require: "./preferred.json",
+                  default: "./other.json"
+                },
+                tsconfig: "fallback.json"
+              }
+            : { name: "settings", tsconfig: "configs" }
+      )
+    );
+    await writeFile(
+      layout === "conditional-export" || layout === "wildcard-export"
+        ? join(pkg, "fallback.json")
+        : selected,
+      config("red")
+    );
+    await writeFile(
+      join(app, "paint.tsx"),
+      'function red(){return "red"} function blue(){return "blue"} export const color=<paint/>;'
+    );
+    const filePath = join(root, "entry.ts");
+    const contents = 'export {color} from "./library/app/paint";';
+    await writeFile(filePath, contents);
+    const options = {
+      cwd: root,
+      filePath,
+      originalPath: filePath,
+      contents,
+      resolverCache: new Map<string, string>()
+    };
+    const cache = new CompilationCache();
+    cache.configure({ type: "memory" }, root, "selected-config");
+    cache.begin();
+    const before = await compile({ ...options, cache });
+    const evaluate = (source: string) => {
+      const module = { exports: {} as { color: string } };
+      new Function("module", "exports", "require", source)(
+        module,
+        module.exports,
+        load
+      );
+      return module.exports.color;
+    };
+    expect(evaluate(before.source)).toBe("red");
+    await writeFile(selected, config("blue"));
+    expect(evaluate((await compile(options)).source)).toBe("blue");
+    expect.soft(before.watchFiles).toContain(selected);
+    await expect(cache.end()).rejects.toThrow();
   }
 );
 
