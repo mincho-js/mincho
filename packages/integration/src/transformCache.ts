@@ -54,8 +54,8 @@ function runtimeDigest(
     value && {
       ...value,
       validatedPatternIntrinsicEffects: validated,
-      // Observe actual emitted bytes even if a host reuses its declared version.
-      sourceHash:
+      // Compare emitted bytes independently of the declared sourceHash and version.
+      source:
         typeof value.source === "string"
           ? cacheDigest(value.source)
           : undefined,

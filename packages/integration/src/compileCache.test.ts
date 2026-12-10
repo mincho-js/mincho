@@ -695,7 +695,9 @@ describe("sidecar compilation cache", () => {
         await expect(options.cache.end()).rejects.toThrow(options.originalPath);
         return;
       }
-      await options.cache.end();
+      if (restoreBeforePublication)
+        await expect(options.cache.end()).rejects.toThrow(/inputs changed/);
+      else await options.cache.end();
       // Return to blue before the next lookup to distinguish non-publication
       // from publishing a blue entry and invalidating it later at red.
       if (restoreBeforePublication) await retarget("blue");
@@ -3327,6 +3329,119 @@ it.each([
   }
 );
 
+it.each([
+  "parent",
+  "package-directory",
+  "conditional-export",
+  "wildcard-export",
+  "implicit-symlink"
+] as const)(
+  "tracks the actual %s tsconfig selected by the child",
+  async (layout) => {
+    const load = createRequire(join(process.cwd(), "package.json"));
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "selected-config-"))
+    );
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    useCacheFixtureCwd(root);
+    const app = join(root, "library", "app");
+    const pkg = join(root, "node_modules", "settings");
+    await mkdir(app, { recursive: true });
+    await mkdir(join(pkg, "configs"), { recursive: true });
+    await writeFile(join(root, "package.json"), '{"name":"project"}');
+    await writeFile(join(root, "babel.config.json"), "{}");
+    const config = (factory: string) =>
+      JSON.stringify({ compilerOptions: { jsxFactory: factory } });
+    const selected =
+      layout === "implicit-symlink"
+        ? join(root, "library", "base.json")
+        : layout === "wildcard-export"
+          ? join(pkg, "configs", "theme.json")
+          : layout === "parent"
+            ? join(dirname(app), "tsconfig.json")
+            : layout === "package-directory"
+              ? join(pkg, "configs", "tsconfig.json")
+              : join(pkg, "preferred.json");
+    if (layout === "implicit-symlink") {
+      const target = join(root, "library", "project.json");
+      await writeFile(target, '{"extends":"./base.json"}');
+      await writeFile(join(app, "base.json"), config("blue"));
+      await symlink(target, join(app, "tsconfig.json"));
+    } else {
+      await writeFile(
+        join(app, "tsconfig.json"),
+        JSON.stringify({
+          extends:
+            layout === "wildcard-export"
+              ? "settings/theme"
+              : layout === "parent"
+                ? ".."
+                : "settings"
+        })
+      );
+    }
+    await writeFile(
+      join(pkg, "package.json"),
+      JSON.stringify(
+        layout === "wildcard-export"
+          ? {
+              name: "settings",
+              exports: { "./*": "./configs/*.json" },
+              tsconfig: "fallback.json"
+            }
+          : layout === "conditional-export"
+            ? {
+                name: "settings",
+                exports: {
+                  require: "./preferred.json",
+                  default: "./other.json"
+                },
+                tsconfig: "fallback.json"
+              }
+            : { name: "settings", tsconfig: "configs" }
+      )
+    );
+    await writeFile(
+      layout === "conditional-export" || layout === "wildcard-export"
+        ? join(pkg, "fallback.json")
+        : selected,
+      config("red")
+    );
+    await writeFile(
+      join(app, "paint.tsx"),
+      'function red(){return "red"} function blue(){return "blue"} export const color=<paint/>;'
+    );
+    const filePath = join(root, "entry.ts");
+    const contents = 'export {color} from "./library/app/paint";';
+    await writeFile(filePath, contents);
+    const options = {
+      cwd: root,
+      filePath,
+      originalPath: filePath,
+      contents,
+      resolverCache: new Map<string, string>()
+    };
+    const cache = new CompilationCache();
+    cache.configure({ type: "memory" }, root, "selected-config");
+    cache.begin();
+    const before = await compile({ ...options, cache });
+    const evaluate = (source: string) => {
+      const module = { exports: {} as { color: string } };
+      new Function("module", "exports", "require", source)(
+        module,
+        module.exports,
+        load
+      );
+      return module.exports.color;
+    };
+    expect(evaluate(before.source)).toBe("red");
+    await writeFile(selected, config("blue"));
+    expect(evaluate((await compile(options)).source)).toBe("blue");
+    expect.soft(before.watchFiles).toContain(selected);
+    await expect(cache.end()).rejects.toThrow();
+  }
+);
+
 it.each(["local", "package"] as const)(
   "publishes the selected dependency tsconfig and %s parent through an external Babel bypass",
   checkDependencyConfig
@@ -3431,25 +3546,71 @@ async function checkDependencyConfig(layout: "local" | "package") {
       : [selected, base];
   expect(standalone.watchFiles).toEqual(expect.arrayContaining(configInputs));
   if (layout === "package") {
-    const exported = join(pkg, "public.base.json");
     const previousManifest = await readFile(manifest);
-    await writeFile(
-      manifest,
-      JSON.stringify({
-        name: packageName,
-        exports: "./public.base.json",
-        tsconfig: "factory"
-      })
-    );
-    cache.begin();
-    const fallback = await run(cache);
-    expect(execute(fallback.source)).toBe("steelblue");
-    expect(fallback.watchFiles).toContain(exported);
-    await writeFile(exported, '{"compilerOptions":{"jsxFactory":"paint"}}');
-    await expect(cache.end()).rejects.toThrow(exported);
-    expect(execute((await run()).source)).toBe(await stock());
-    expect(await stock()).toBe("lightsteelblue");
-    await unlink(exported);
+    const plain = "./public.base.json";
+    const encoded = "./public%20base.json";
+    await mkdir(join(pkg, "dir"));
+    for (const [target, filename, wins] of [
+      [plain, "public.base.json", true],
+      [[null, plain], "public.base.json", true],
+      [["./absent.json", plain], "public.base.json", false],
+      [encoded, "public base.json", true],
+      ["./public%2520base.json", "public%20base.json", true],
+      [encoded, "public%20base.json", false],
+      [{ node: null, default: plain }, "public.base.json", false],
+      [{ node: [null], default: plain }, "public.base.json", false],
+      [{ node: [{ browser: null }], default: plain }, "public.base.json", true],
+      [{ node: { require: null }, default: plain }, "public.base.json", false],
+      ["./dir%2Fbase.json", join("dir", "base.json"), false],
+      ["./bad%ZZ.json", "bad%ZZ.json", false]
+    ] as const) {
+      const appeared = join(pkg, filename);
+      await writeFile(
+        manifest,
+        JSON.stringify({
+          name: packageName,
+          exports: target,
+          tsconfig: "factory"
+        })
+      );
+      cache.begin();
+      const fallback = await run(cache);
+      expect(execute(fallback.source)).toBe("steelblue");
+      expect(fallback.watchFiles).toEqual(expect.arrayContaining(configInputs));
+      expect(
+        fallback.watchFiles.includes(appeared),
+        JSON.stringify(target)
+      ).toBe(wins);
+      // Even an unreadable file at an unselected spelling must not abort
+      // publication. Create it with its final permissions in one operation.
+      await writeFile(appeared, '{"compilerOptions":{"jsxFactory":"paint"}}', {
+        mode: wins ? 0o600 : 0
+      });
+      if (wins) await expect(cache.end()).rejects.toThrow(appeared);
+      else await cache.end();
+      const next = await run(cache);
+      const expected = await stock();
+      expect(expected).toBe(wins ? "lightsteelblue" : "steelblue");
+      expect(execute(next.source)).toBe(expected);
+      expect(next.watchFiles).toContain(wins ? appeared : base);
+      if (wins) expect(next.watchFiles).not.toContain(base);
+      await unlink(appeared);
+    }
+    // A selected export must still surface the native read diagnostic.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const blocked = join(pkg, "blocked.json");
+      await writeFile(blocked, "{}", { mode: 0 });
+      await writeFile(
+        manifest,
+        JSON.stringify({
+          name: packageName,
+          exports: "./blocked.json",
+          tsconfig: "factory"
+        })
+      );
+      await expect(stock()).rejects.toThrow("blocked.json");
+      await expect(run()).rejects.toThrow("blocked.json");
+    }
     await writeFile(manifest, previousManifest);
   }
   cache.begin();

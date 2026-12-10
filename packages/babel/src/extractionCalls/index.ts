@@ -8,6 +8,7 @@ import {
 import {
   requireExtractionPublication,
   requireCapturedAuthoringOwner,
+  requireCapturedPatternOwner,
   isCommittedCapturedAuthoringOwner,
   isIgnoredExtractionCall
 } from "../transforms/extractionPublication.js";
@@ -514,22 +515,37 @@ function orderedProviderStatement(
 function hasClosedProviderBody(
   program: NodePath<t.Program>,
   source: string,
-  initializer?: NodePath<t.CallExpression>
+  initializer?: NodePath<t.CallExpression>,
+  memberCalls?: Set<NodePath<t.CallExpression>>
 ): boolean {
   const requirements: EvaluationRequirements = {
     binding: initializedProviderRead,
     replay(path) {
       if (!path.isCallExpression()) return "unknown";
       if (initializer) return path === initializer ? "proven" : "unknown";
-      const reference = getModuleReference(path.get("callee"));
-      // Flat provider calls have their own invocation and order obligations.
-      // Other calls can observe shared state even through a different import.
-      return reference?.kind === "import" &&
-        reference.source === source &&
-        reference.members.length === 1 &&
-        path.get("arguments").every(closedExpression)
-        ? "proven"
-        : "unknown";
+      const callee = path.get("callee");
+      const reference = getModuleReference(callee);
+      if (
+        reference?.kind !== "import" ||
+        reference.source !== source ||
+        !path.get("arguments").every(closedExpression)
+      )
+        return "unknown";
+      if (reference.members.length === 1) return "proven";
+      // A nested endpoint must join the same ordered publication group.
+      // Merely reading a member of this provider gives no such authority.
+      if (
+        !memberCalls ||
+        reference.members.includes(null) ||
+        !(
+          path.parentPath.isExpressionStatement() ||
+          (path.parentPath.isVariableDeclarator() && path.key === "init")
+        ) ||
+        !matchingExtractionExports(callee).length
+      )
+        return "unknown";
+      memberCalls.add(path);
+      return "proven";
     }
   };
   function closedExpression(path: NodePath<t.Node>): boolean {
@@ -615,6 +631,26 @@ function hasClosedProviderImports(
   });
 }
 
+function moduleConstStatement(call: NodePath<t.CallExpression>) {
+  const declarator = call.parentPath;
+  if (
+    !declarator.isVariableDeclarator() ||
+    call.key !== "init" ||
+    !t.isIdentifier(declarator.node.id)
+  )
+    return;
+  const declaration = declarator.parentPath;
+  if (
+    !declaration.isVariableDeclaration({ kind: "const" }) ||
+    declaration.node.declarations.length !== 1
+  )
+    return;
+  const statement = declaration.parentPath.isExportNamedDeclaration()
+    ? declaration.parentPath
+    : declaration;
+  return statement.parentPath.isProgram() ? statement : undefined;
+}
+
 /** A private, synchronous function with a single direct module initializer
  * call executes its eager body once. The ordinary expression-order proof
  * still checks every step between a provider use and that body. */
@@ -630,25 +666,11 @@ function directModuleInitializer(
     fn.node.params.length
   )
     return;
-  const program = fn.parentPath;
   const call = eagerModuleInvocation(fn);
-  if (!call || call.node.arguments.length) return;
-  const declarator = call.parentPath;
   if (
-    !declarator.isVariableDeclarator() ||
-    call.key !== "init" ||
-    !declarator.get("id").isIdentifier()
-  )
-    return;
-  const decl = declarator.parentPath;
-  if (
-    !decl.isVariableDeclaration({ kind: "const" }) ||
-    decl.node.declarations.length !== 1 ||
-    !(
-      decl.parentPath === program ||
-      (decl.parentPath.isExportNamedDeclaration() &&
-        decl.parentPath.parentPath === program)
-    )
+    !call ||
+    call.node.arguments.length ||
+    moduleConstStatement(call)?.parentPath !== fn.parentPath
   )
     return;
   return { fn, call };
@@ -833,12 +855,14 @@ function proveExtractionReference(
   const program = callee.scope.getProgramParent().path;
   const staticScope = program.isProgram() && !hasDynamicScope(program);
   const providerInvocations: NodePath<t.Node>[] = [];
+  const requiredProviderMembers = new Set<NodePath<t.CallExpression>>();
   if (
     intent === "invocation" &&
     (selectedLocal
       ? localInvocationsShareState(selectedLocal)
       : members.length === 1)
   ) {
+    let usedClosedBody = false;
     let closedBody: boolean | undefined;
     let closedImports: boolean | undefined;
     program.traverse({
@@ -870,10 +894,17 @@ function proveExtractionReference(
           source &&
           target?.kind === "import" &&
           isDeferredProviderInvocation(call) &&
-          (closedBody ??= hasClosedProviderBody(program, source))
+          (closedBody ??= hasClosedProviderBody(
+            program,
+            source,
+            undefined,
+            requiredProviderMembers
+          ))
         ) {
-          if ((closedImports ??= hasClosedProviderImports(program, source)))
+          if ((closedImports ??= hasClosedProviderImports(program, source))) {
+            usedClosedBody = true;
             return;
+          }
           // During static dependency evaluation this direct const argument
           // is still uninitialized. It orders the deferred invocation, while
           // closedBody proves the effects crossed by moving the selected call.
@@ -903,12 +934,17 @@ function proveExtractionReference(
                   : declaration;
               return statement.parentPath === program;
             })
-          )
+          ) {
+            usedClosedBody = true;
             return;
+          }
         }
         providerInvocations.push(sibling);
       }
     });
+    if (!usedClosedBody) requiredProviderMembers.clear();
+    for (const member of requiredProviderMembers)
+      providerInvocations.push(member.get("callee"));
   }
   // Provenance only. Module exports may alias through reexports, mixed ESM/CJS
   // access, or repeated loads, so use one conservative identity, not fresh calls.
@@ -2310,6 +2346,96 @@ function proveExtractionReference(
             proveTerminalPublication(owner)
           );
         };
+        // A later publication can own an earlier loader. Prove its exact
+        // capture and scheduler position. The load itself can have effects.
+        const publishesPrefixLoader = (
+          init: NodePath<t.Expression>,
+          binding: Binding | undefined
+        ): boolean => {
+          if (
+            !loaderStable ||
+            !init.isCallExpression() ||
+            !validatedModuleCalls.has(init.node) ||
+            !t.isStringLiteral(init.node.arguments[0]) ||
+            !binding?.constant ||
+            !binding.path.isVariableDeclarator() ||
+            binding.path !== init.parentPath ||
+            isIgnoredExtractionCall(init) ||
+            binding.referencePaths.length !== 1
+          )
+            return false;
+          const declaration = binding.path.parentPath;
+          const destructured = t.isObjectPattern(binding.path.node.id);
+          const first = moduleConstStatement(call);
+          if (
+            !declaration.isVariableDeclaration({ kind: "const" }) ||
+            declaration.node.declarations.length !== 1 ||
+            !declaration.parentPath.isProgram() ||
+            !first ||
+            declaration.node.end == null ||
+            call.node.start == null ||
+            declaration.node.end > call.node.start
+          )
+            return false;
+          const use = binding.referencePaths[0]!;
+          let callee = use;
+          if (destructured) {
+            // Moving this read must keep the module dependencies preceding it
+            // and the two adjacent publications in their original order.
+            const imported = moduleReference(candidate);
+            if (
+              !candidate.isIdentifier() ||
+              imported?.kind !== "import" ||
+              imported.members.length !== 1 ||
+              !hasClosedProviderImports(
+                declaration.parentPath,
+                imported.source
+              ) ||
+              declaration.getNextSibling().node !== first.node ||
+              !call.node.arguments.every(closedData)
+            )
+              return false;
+          } else {
+            const member = use.parentPath;
+            if (
+              !member?.isMemberExpression({ computed: false }) ||
+              use.key !== "object" ||
+              call.node.arguments.length !== 0
+            )
+              return false;
+            callee = member;
+          }
+          const consumer = callee.parentPath;
+          if (
+            !consumer?.isCallExpression() ||
+            callee.key !== "callee" ||
+            (destructured
+              ? !consumer.node.arguments.every(closedData)
+              : consumer.node.arguments.length !== 0)
+          )
+            return false;
+          const publication = moduleConstStatement(consumer);
+          if (
+            !publication ||
+            publication.node !== first.getNextSibling().node ||
+            !matchingExtractionExports(callee).length
+          )
+            return false;
+          const capture = planExtractionBindings(consumer, undefined, analysis);
+          // Recursive invocation checks add dependencies to the group. Commit
+          // both publications and remove the original loader only on success.
+          if (
+            !capture.bindings.includes(binding) ||
+            !proveTerminalPublication(call) ||
+            !proveTerminalPublication(consumer)
+          )
+            return false;
+          capturedOwnerCandidates.set(init.node, {
+            declaration: binding.path,
+            consumers: [consumer]
+          });
+          return true;
+        };
         const declarator = (path: NodePath<t.VariableDeclarator>): boolean => {
           const init = path.get("init");
           if (!init.isExpression()) return !init.node;
@@ -2336,7 +2462,9 @@ function proveExtractionReference(
                 capturedBindings.has(binding) &&
                 imported &&
                 isWriteFreeImportAlias(imported)
-              ) || ordered(init)
+              ) ||
+              ordered(init) ||
+              publishesPrefixLoader(init, binding)
             );
           }
           const pattern = () =>
@@ -2350,6 +2478,8 @@ function proveExtractionReference(
           // Only the scheduler's terminal, plain destructured publication may
           // project an opaque result. A standalone read has no such owner.
           const outputs = publicationBindings(path);
+          if (outputs?.length === 1 && publishesPrefixLoader(init, outputs[0]))
+            return true;
           if (!outputs || hasBuildConsumer(outputs)) return false;
           return (
             terminalOutput(init) ||
@@ -2501,10 +2631,15 @@ function proveExtractionReference(
   }
 
   if (intent === "invocation") {
+    for (const member of requiredProviderMembers)
+      requireExtractionPublication(member);
     for (const publication of publicationCandidates.values())
       requireExtractionPublication(publication);
-    for (const owner of capturedOwnerCandidates.values())
-      requireCapturedAuthoringOwner(owner.declaration);
+    for (const owner of capturedOwnerCandidates.values()) {
+      if (t.isObjectPattern(owner.declaration.node.id))
+        requireCapturedPatternOwner(owner.declaration);
+      else requireCapturedAuthoringOwner(owner.declaration);
+    }
   }
   return true;
 }

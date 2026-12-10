@@ -2,7 +2,7 @@
 
 exports[`minchoBabelPlugin > keeps inline object class dictionary syntax in css rule mode 1`] = `
 [
-  "extracted_1wvwi3h.css.ts",
+  "extracted_nilbk8.css.ts",
   "import { css as _css } from "@mincho-js/css";
 const isActive = true;
 export var _$mincho$$App = _css({
@@ -13,7 +13,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > keeps inline object class dictionary syntax in css rule mode 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_1wvwi3h.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_nilbk8.css.ts";
 const isActive = true;
 function App() {
   return <div className={_$mincho$$App2} />;
@@ -22,7 +22,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers custom component class-value jsx css prop through cx 1`] = `
 [
-  "extracted_1ypr351.css.ts",
+  "extracted_e51622.css.ts",
   "",
 ]
 `;
@@ -40,7 +40,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers custom component inline object jsx css prop through css rule mode 1`] = `
 [
-  "extracted_y60r8r.css.ts",
+  "extracted_118r56j.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css({
   color: "red"
@@ -50,7 +50,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > lowers custom component inline object jsx css prop through css rule mode 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_y60r8r.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_118r56j.css.ts";
 function Button(props) {
   return <button {...props} />;
 }
@@ -61,7 +61,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers custom element class-value jsx css prop through className 1`] = `
 [
-  "extracted_k5klam.css.ts",
+  "extracted_ondv63.css.ts",
   "",
 ]
 `;
@@ -76,7 +76,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers identifier css result through cx without double wrapping 1`] = `
 [
-  "extracted_mcgo2u.css.ts",
+  "extracted_2y6ue1.css.ts",
   "import { css } from "@mincho-js/css";
 export var _$mincho$$styleA = css({
   color: "red"
@@ -86,7 +86,7 @@ var _$mincho$$styleA2 = _$mincho$$styleA;",
 `;
 
 exports[`minchoBabelPlugin > lowers identifier css result through cx without double wrapping 2`] = `
-"import { _$mincho$$styleA as _$mincho$$styleA2 } from "extracted_mcgo2u.css.ts";
+"import { _$mincho$$styleA as _$mincho$$styleA2 } from "extracted_2y6ue1.css.ts";
 import { cx as _cx } from "@mincho-js/css/classname";
 const styleA = _$mincho$$styleA2;
 function App() {
@@ -96,7 +96,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers member-expression class-value jsx css prop through cx 1`] = `
 [
-  "extracted_2bu5eg.css.ts",
+  "extracted_1dsx0m2.css.ts",
   "",
 ]
 `;

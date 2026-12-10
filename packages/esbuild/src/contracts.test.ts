@@ -1,5 +1,7 @@
 import { promises as fs } from "node:fs";
 import { parse } from "@babel/parser";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import {
   build,
@@ -460,6 +462,64 @@ describe("esbuild build contracts", () => {
       expect(outputText(result, ".css")).toContain("color: red");
     }
   );
+
+  it("rebuilds CSS when a missing package tsconfig export appears", async () => {
+    // Keep the npm config issuer outside the host's strict PnP workspace.
+    const dir = await fs.mkdtemp(join(tmpdir(), "style-config-"));
+    roots.push(dir);
+    const selected = join(dir, "tsconfig.json");
+    const packageName = "settings";
+    const searchDir = createRequire(selected).resolve.paths(packageName)![0];
+    expect(dirname(searchDir)).toBe(dir);
+    const pkg = join(searchDir, packageName);
+    await fs.mkdir(pkg, { recursive: true });
+    await fs.writeFile(selected, JSON.stringify({ extends: packageName }));
+    await fs.writeFile(
+      join(pkg, "package.json"),
+      JSON.stringify({
+        name: packageName,
+        exports: [null, "./preferred%20config.json"],
+        tsconfig: "fallback.json"
+      })
+    );
+    const factory = (jsxFactory: string) =>
+      JSON.stringify({ compilerOptions: { jsxFactory } });
+    await fs.writeFile(join(pkg, "fallback.json"), factory("red"));
+    await fs.writeFile(join(dir, "next.json"), factory("blue"));
+    const view = join(dir, "view.tsx");
+    await fs.writeFile(
+      view,
+      'function red(){return "red"} function blue(){return "blue"} export const color=<paint/>;'
+    );
+    const root = await fixture({
+      "babel.config.json": "{}",
+      "tsconfig.json": "{}",
+      "entry.tsx": `import { css } from "@mincho-js/css";
+        import { color } from ${JSON.stringify(view)};
+        export const className = css({ color });`
+    });
+    const observed = observeBuilds();
+    const ctx = await context(
+      buildOptions(root, {
+        plugins: [...minchoEsbuildPlugins(), observed.plugin]
+      })
+    );
+    try {
+      const first = observed.next();
+      await ctx.watch();
+      expect(outputText(await first, ".css")).toContain("color: red");
+      const next = observed.next();
+      await fs.rename(
+        join(dir, "next.json"),
+        join(pkg, "preferred config.json")
+      );
+      const result = await next;
+      expect(result.errors).toEqual([]);
+      expect(outputText(result, ".css")).toContain("color: blue");
+    } finally {
+      await ctx.dispose();
+    }
+  }, 20000);
 
   it("automatically rebuilds ordinary css() when a compile-only dependency changes", async () => {
     const root = await fixture({
