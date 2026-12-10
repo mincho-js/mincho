@@ -214,8 +214,8 @@ export function canCaptureExtractionCallable(
   if (isBuiltInExtractionCall(callee, false)) return true;
   if (isLocalExtractionBinding(callee)) return false;
 
-  return matchingExtractionExports(callee).some(({ source, name }) =>
-    referencesExtractionExport(callee, source, name, false, "callable")
+  return matchingExtractionExports(callee).some((registration) =>
+    proveExtractionReference(callee, false, "callable", registration)
   );
 }
 
@@ -236,8 +236,8 @@ export function isExtractionCall(
   if (isLocalExtractionBinding(callee))
     return proveExtractionReference(callee, strict, "invocation");
 
-  return matchingExtractionExports(callee).some(({ source, name }) =>
-    referencesExtractionExport(callee, source, name, strict, "invocation")
+  return matchingExtractionExports(callee).some((registration) =>
+    proveExtractionReference(callee, strict, "invocation", registration)
   );
 }
 
@@ -706,16 +706,6 @@ function isDeferredProviderInvocation(call: NodePath<t.Node>): boolean {
 }
 
 type ExtractionProofIntent = "callable" | "invocation";
-
-function referencesExtractionExport(
-  callee: NodePath<t.Node>,
-  source: string,
-  name: string,
-  strict: boolean,
-  intent: ExtractionProofIntent
-): boolean {
-  return proveExtractionReference(callee, strict, intent, { source, name });
-}
 
 type ExtractionProofReference =
   | ModuleReference
