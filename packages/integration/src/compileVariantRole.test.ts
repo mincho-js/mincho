@@ -37,7 +37,11 @@ async function installedCss(sharedConstructor?: string) {
   );
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const installed = dirname(dirname(dirname(sdk.resolve("@mincho-js/css"))));
-  await cp(join(installed, "dist"), join(root, "dist"), { recursive: true });
+  await cp(join(installed, "dist"), join(root, "dist"), {
+    recursive: true,
+    // These tests load the package at runtime and never type-check the fixture.
+    filter: (src) => !/\.d\.[cm]?ts(?:\.map)?$/.test(src)
+  });
   await cp(join(installed, "package.json"), join(root, "package.json"));
   const cssRequire = createRequire(sdk.resolve("@mincho-js/css"));
   // An ordinary Node installation with the same peers as the built release.
