@@ -4,6 +4,13 @@ Theme UI component variants compiled with Mincho's native React adapter. The
 package provides the original `base`, `system`, and `dark` themes, typed
 `css`/`rules`/`cx`/`styled` authoring, and component factories.
 
+Install both presets in the React application. The component example imports the
+system stylesheet directly from `@mincho-js/preset-theme-ui`.
+
+```sh
+npm install @mincho-js/preset-theme-ui-react @mincho-js/preset-theme-ui @mincho-js/react @vanilla-extract/css
+```
+
 ```tsx
 import "@mincho-js/preset-theme-ui/styles.css";
 import { system, systemClass } from "@mincho-js/preset-theme-ui-react";
