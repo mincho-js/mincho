@@ -173,6 +173,7 @@ type SelectedDescriptor = {
   uncertain: boolean;
 };
 type NamedGetEffects = {
+  afterOwnDelete?: true;
   /** An unresolved own descriptor leaves a prototype getter only possible. */
   inspect?: ReturnedEffectInspector;
   unresolved: UnresolvedEffect;
@@ -2515,6 +2516,9 @@ class ObjectReferences {
         }
 
         if (object.isObjectExpression()) {
+          // A successful delete immediately followed by the same Get can
+          // select only the prototype of this receiver. Preserve its this.
+          const prototypeOnly = !receiver && get?.afterOwnDelete === true;
           let unknownDescriptor = false;
           let deleted = false;
           const resolvePrototype = (value: NodePath<t.Node>) => {
@@ -2530,7 +2534,7 @@ class ObjectReferences {
                 )
               : origins;
           };
-          if (name !== undefined && name !== null) {
+          if (!prototypeOnly && name !== undefined && name !== null) {
             if (effects) this.visit(object.node.properties.length);
             const selected = selectObjectLiteralMember(
               object.node,
@@ -2627,7 +2631,11 @@ class ObjectReferences {
             object.get("properties").flatMap((property) => {
               this.visit();
 
-              if (set && !isObjectPrototypeSetter(property.node)) return [];
+              if (
+                (set || prototypeOnly) &&
+                !isObjectPrototypeSetter(property.node)
+              )
+                return [];
               if (property.isSpreadElement())
                 return this.selectProperties(
                   this.resolve(property.get("argument"), next),
@@ -3174,7 +3182,14 @@ function analyzeAliasedMutationUnchecked(
       !value.isBigIntLiteral()
     )
       return false;
-    const statement = assignment.parentPath;
+    return immediatelyFollowsDelete(member, name, assignment.parentPath);
+  }
+
+  function immediatelyFollowsDelete(
+    member: NodePath<t.MemberExpression>,
+    name: string,
+    statement: NodePath<t.Node>
+  ) {
     if (!statement.isExpressionStatement() || !statement.inList) return false;
     const previous = statement.getPrevSibling();
     if (!previous.isExpressionStatement()) return false;
@@ -4365,6 +4380,36 @@ function analyzeAliasedMutationUnchecked(
     if (sourceRuleTargets.size === 0) return;
     const path = operand.parentPath;
     if (!path) return;
+    // A discarded member expression still invokes the selected getter.
+    if (
+      path.isExpressionStatement() &&
+      operand.isMemberExpression() &&
+      (activeOrigin || !hasDormantLocalOwner(operand)) &&
+      !isProvablyUnexecuted(operand)
+    ) {
+      const name = selectedMemberName(operand);
+      const object = operand.get("object");
+      const afterOwnDelete =
+        program.node.sourceType === "module" &&
+        name !== null &&
+        memberName(operand.node) === name &&
+        immediatelyFollowsDelete(operand, name, path) &&
+        !(storeEvidence ??= collectRuntimeSourceEvidence(program))
+          .hasGlobalEval;
+      if (name !== null)
+        references.select(
+          observedOperandOrigins(object, activeOrigin),
+          name,
+          undefined,
+          false,
+          {
+            ...(afterOwnDelete && { afterOwnDelete: true as const }),
+            inspect: returnedEffects,
+            unresolved: (values) =>
+              observeUnresolved(operand, values, sourceRuleTargets)
+          }
+        );
+    }
     const operations = operationsAfterValue(path);
     if (!operations) return;
     const { key: step, delivery: iteration, copy, conversions } = operations;

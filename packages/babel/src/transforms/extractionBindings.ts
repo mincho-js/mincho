@@ -201,6 +201,18 @@ function precedingEsmRuleWrites(
   read: NodePath<t.Identifier | t.JSXIdentifier>,
   published: WeakSet<t.Node>
 ): DataWrite[] | null {
+  // A read may name an immutable alias of the original literal.
+  while (binding.path.isVariableDeclarator()) {
+    const init = binding.path.get("init");
+    if (!init.isIdentifier() || localAlias(init) !== binding) break;
+    const prior = init.scope.getBinding(init.node.name);
+    if (
+      !prior?.path.isVariableDeclarator() ||
+      !initializationDominatesRead(prior.path, init)
+    )
+      return null;
+    binding = prior;
+  }
   const declaration = binding.path;
   if (
     !binding.constant ||
@@ -216,51 +228,70 @@ function precedingEsmRuleWrites(
   const writes: DataWrite[] = [];
   const otherUses: NodePath[] = [];
   let fields: ReturnType<typeof literalDataFields>;
-  for (const reference of binding.referencePaths) {
-    if (reference.node === read.node || published.has(reference.node)) continue;
-    const slot = reference.parentPath;
-    const store = slot?.parentPath;
-    const owner = store?.parentPath;
-    if (
-      !slot?.isMemberExpression() ||
-      slot.node.object !== reference.node ||
-      !store?.isAssignmentExpression() ||
-      store.node.left !== slot.node ||
-      !(
-        (owner?.isExpressionStatement() && owner.parentPath === program) ||
-        (owner?.isVariableDeclarator() && owner.parentPath === root)
+  const aliases = new Set([binding]);
+  for (const receiver of aliases) {
+    for (const reference of receiver.referencePaths) {
+      const alias = localAlias(reference);
+      if (
+        alias?.referenced &&
+        receiver.path.isVariableDeclarator() &&
+        reference.isIdentifier() &&
+        initializationDominatesRead(receiver.path, reference)
+      ) {
+        aliases.add(alias);
+        continue;
+      }
+      if (reference.node === read.node || published.has(reference.node))
+        continue;
+      const slot = reference.parentPath;
+      const store = slot?.parentPath;
+      const owner = store?.parentPath;
+      if (
+        !slot?.isMemberExpression() ||
+        slot.node.object !== reference.node ||
+        !store?.isAssignmentExpression() ||
+        store.node.left !== slot.node ||
+        !(
+          (owner?.isExpressionStatement() && owner.parentPath === program) ||
+          (owner?.isVariableDeclarator() &&
+            owner.parentPath.isVariableDeclaration({ kind: "const" }) &&
+            owner.parentPath.parentPath === program)
+        )
+      ) {
+        otherUses.push(reference);
+        continue;
+      }
+      // Both positions refer to module evaluation. Function bodies and deferred
+      // instance initializers cannot establish this ordering by source offset.
+      if (
+        !reference.isIdentifier() ||
+        !initializationDominatesRead(declaration, reference) ||
+        !initializationDominatesRead(declaration, read) ||
+        store.node.end == null ||
+        read.node.start == null
       )
-    ) {
-      otherUses.push(reference);
-      continue;
+        return null;
+      if (store.node.end > read.node.start) continue;
+      fields ??= literalDataFields(declaration.node.init);
+      const key = staticPropertyName(slot.node.property, slot.node.computed);
+      if (
+        !fields ||
+        key === null ||
+        !fields.has(key) ||
+        store.node.operator !== "=" ||
+        !isPrimitiveLiteral(store.node.right)
+      )
+        return null;
+      if (owner.isVariableDeclarator()) {
+        const id = owner.get("id");
+        const sibling = id.isIdentifier() && id.scope.getBinding(id.node.name);
+        if (!sibling || sibling.path !== owner) return null;
+        writes.push(sibling);
+      } else {
+        if (receiver !== binding) writes.push(receiver);
+        writes.push(owner);
+      }
     }
-    // Both positions refer to module evaluation. Function bodies and deferred
-    // instance initializers cannot establish this ordering by source offset.
-    if (
-      !reference.isIdentifier() ||
-      !initializationDominatesRead(declaration, reference) ||
-      !initializationDominatesRead(declaration, read) ||
-      store.node.end == null ||
-      read.node.start == null
-    )
-      return null;
-    if (store.node.end > read.node.start) continue;
-    fields ??= literalDataFields(declaration.node.init);
-    const key = staticPropertyName(slot.node.property, slot.node.computed);
-    if (
-      !fields ||
-      key === null ||
-      !fields.has(key) ||
-      store.node.operator !== "=" ||
-      !isPrimitiveLiteral(store.node.right)
-    )
-      return null;
-    if (owner.isVariableDeclarator()) {
-      const id = owner.get("id");
-      const sibling = id.isIdentifier() && id.scope.getBinding(id.node.name);
-      if (!sibling || sibling.path !== owner) return null;
-      writes.push(sibling);
-    } else writes.push(owner);
   }
   if (!writes.length) return [];
   if (hasDynamicScope(program)) return null;

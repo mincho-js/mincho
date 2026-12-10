@@ -59,6 +59,7 @@ import { addFileScope } from "@vanilla-extract/integration";
 import defaultEsbuild, {
   type BuildOptions,
   type Loader,
+  type OnLoadResult,
   type OnResolveArgs,
   type Plugin,
   type PluginBuild
@@ -1243,6 +1244,7 @@ function scopeLoadedDependencies(
   cssScopeOrigins: CssScopeOrigin[],
   observation: CompileInputObservation,
   rememberFileSpelling: RememberFileSpelling,
+  observeLoadWatches: (result: OnLoadResult) => void,
   parserPlugins?: CompileOptions["parserPlugins"],
   readPackageFile?: CompileOptions["readPackageFile"],
   observeAuthorSource: (source: string) => void = () => {},
@@ -1283,6 +1285,7 @@ function scopeLoadedDependencies(
                   ? sources.before(args.path)
                   : undefined;
               const result = await callback(args);
+              if (result) observeLoadWatches(result);
               if (result?.contents === undefined || result.errors?.length) {
                 return result;
               }
@@ -2216,6 +2219,11 @@ async function compileUncached(
             cssScopeOrigins,
             observation,
             rememberSpelling,
+            (result) => {
+              for (const file of result.watchFiles ?? [])
+                externalWatches.add(file);
+              for (const dir of result.watchDirs ?? []) watchDirs.add(dir);
+            },
             parserPlugins,
             readPackageFile,
             observeAuthorSource,

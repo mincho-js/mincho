@@ -757,7 +757,11 @@ async function compileWithInputs(
       };
     }
     async function configureTsconfig(child: BuildOptions) {
-      if (child.tsconfigRaw !== undefined) return;
+      if (
+        child.tsconfigRaw !== undefined ||
+        (!externalBabel && !child.tsconfig)
+      )
+        return;
       const { absWorkingDir, platform, conditions, preserveSymlinks } = child;
       const context = { absWorkingDir, platform, conditions, preserveSymlinks };
       if (child.tsconfig) {
@@ -917,7 +921,8 @@ async function compileWithInputs(
       },
       {
         readOwnedFile,
-        ...(externalBabel &&
+        ...((externalBabel ||
+          plugins.some((plugin) => plugin !== cacheBridge?.plugin)) &&
           isNativeChildCompiler(options) && { configureTsconfig }),
         prepareConfig,
         async readReceiptEvidence(file) {

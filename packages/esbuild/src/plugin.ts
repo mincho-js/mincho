@@ -806,6 +806,25 @@ function createMinchoEsbuildPlugin(
           : sidecarOwners.get(path)?.parserPlugins;
         const assetWatchFiles = new Set<string>();
         const assetBridge = assets.createCompileBridge(assetWatchFiles);
+        const plugins = [assetBridge.plugin];
+        const { mangleProps, mangleQuoted, reserveProps, mangleCache } =
+          build.initialOptions;
+        if (mangleProps) {
+          // Property selection can change a style value. Apply the same rules
+          // on both sides of the child bundle. The extra plugin bypasses
+          // cached child output, including results from another mangle cache.
+          plugins.push({
+            name: "mincho-child-property-mangling",
+            setup(child) {
+              Object.assign(child.initialOptions, {
+                mangleProps,
+                mangleQuoted,
+                reserveProps,
+                mangleCache
+              });
+            }
+          });
+        }
         const {
           source,
           watchFiles = [],
@@ -820,7 +839,7 @@ function createMinchoEsbuildPlugin(
           cwd: build.initialOptions.absWorkingDir,
           loader: assets.getCompileLoaders(),
           alias: origin ? setupAliases?.alias : build.initialOptions.alias,
-          plugins: [assetBridge.plugin],
+          plugins,
           cacheBridge: origin
             ? {
                 ...assetBridge.cacheBridge,

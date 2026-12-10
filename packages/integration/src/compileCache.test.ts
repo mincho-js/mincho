@@ -1,3 +1,4 @@
+import { tsxView } from "./test/tsxView.js";
 import { useCacheFixtureCwd } from "./test/cacheFixtureCwd.js";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { countNativeBuilds, originalBuild } from "./test/nativeBuild.js";
@@ -3176,11 +3177,10 @@ it.each([
       choose(join(work, "base.json"), "h"),
       symlink(alternate, link)
     ]);
-    const supply = (): esbuild.OnLoadResult => ({
-      contents:
-        'function h(){return "blue"} function paint(){return "red"} export const color=<swatch/>;',
-      loader: "tsx"
-    });
+    const supply = () =>
+      tsxView(
+        'function h(){return "blue"} function paint(){return "red"} export const color=<swatch/>;'
+      );
     const caller: esbuild.Plugin = {
       name: "caller-view",
       setup(b) {

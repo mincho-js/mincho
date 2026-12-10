@@ -2411,7 +2411,7 @@
   },
   {
     "id": "explicit-tsconfig-caller-tsx-loader",
-    "file": "packages/integration/src/compileCache.test.ts",
+    "file": "packages/integration/src/test/tsxView.ts",
     "type": "warning",
     "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
     "source": "loader: \"tsx\"",
@@ -2661,7 +2661,7 @@
   },
   {
     "id": "babel-native-provider-order-package-fixture",
-    "file": "packages/babel/src/extractionCalls.test.ts",
+    "file": "packages/babel/src/extraction.property.test.ts",
     "type": "warning",
     "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
     "source": "resolution === \"relative\" ? root : join(root, \"node_modules\", preset);",
@@ -2677,6 +2677,16 @@
     "source": "loader: \"tsx\",",
     "count": 1,
     "reason": "The ESM renderer fixture uses esbuild's built-in TSX loader, not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-binding-order-jsx-loader",
+    "file": "packages/babel/src/extractionCalls/providerOrderBindings.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "transformSync(code, { loader: \"jsx\", jsx: \"automatic\" }).code,",
+    "count": 1,
+    "reason": "The test executes the transformed view with esbuild’s built-in JSX parser and automatic JSX runtime to verify the registration order.",
     "expires": "2026-12-31"
   }
 ]
