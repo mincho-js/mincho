@@ -16,7 +16,11 @@ import * as vanillaFileScope from "@vanilla-extract/css/fileScope";
 import { addFileScope } from "@vanilla-extract/integration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { compile } from "./compile.js";
-import { resolvedImportPlugin } from "./compileResolution.js";
+import {
+  compilationResolutionOptions,
+  createCompileResolutionObserver,
+  resolvedImportPlugin
+} from "./compileResolution.js";
 import { typescriptPresetPath } from "./babelPreset.js";
 import { CompilationCache } from "./compilationCache.js";
 
@@ -217,12 +221,14 @@ describe("caller loaders in child compilation", () => {
        import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
        const closed = scoped();
        setFileScope("shared.css.ts", "esm-fixture");
-       try { process.stdout.write(JSON.stringify([closed, scoped()])); }
-       finally { endFileScope(); }`
+       export let open;
+       try { open = scoped(); } finally { endFileScope(); }
+       export { closed };`
       );
-      expect(
-        execFileSync(process.execPath, [runner], { encoding: "utf8" })
-      ).toBe("[[false,false],[true,true]]");
+      expect(createRequire(filePath)(runner)).toMatchObject({
+        closed: [false, false],
+        open: [true, true]
+      });
     }
   );
 
@@ -524,18 +530,22 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
-  async function publicScopeFixture(disk: string, installed = false) {
+  async function publicScopeFixture(
+    disk: string,
+    installed = false,
+    file = "scope.mjs"
+  ) {
     const { root } = await fixture();
     const spec = "@vanilla-extract/css/fileScope";
     const filePath = join(root, "entry.js");
     const dir = await scopePackageDirectory(root, installed);
-    const target = join(dir, "scope.mjs");
+    const target = join(dir, file);
     await fs.writeFile(
       join(dir, "package.json"),
       JSON.stringify({
         name: "@vanilla-extract/css",
         exports: {
-          "./fileScope": { import: "./scope.mjs", require: "./scope.cjs" }
+          "./fileScope": { import: "./" + file, require: "./scope.cjs" }
         }
       })
     );
@@ -938,6 +948,119 @@ describe("caller loaders in child compilation", () => {
       }
     }
   );
+
+  it.each([
+    {
+      name: "mangled CommonJS property",
+      file: "palette.cjs",
+      disk: 'exports.tone_ = "blue";',
+      read: "scope.tone_",
+      transform: { mangleProps: /_$/ },
+      ordinary: "blue",
+      configured: "blue"
+    },
+    {
+      name: "mangled ESM object property",
+      file: "palette.mjs",
+      disk: 'export const palette = { tone_: "blue" };',
+      read: "scope.palette.tone_",
+      transform: { mangleProps: /_$/ },
+      ordinary: "blue",
+      configured: "blue"
+    },
+    {
+      name: "child banner binding",
+      file: "paint.mjs",
+      disk: 'export function paint(useTheme) { return useTheme ? THEME : "default-blue"; }',
+      read: 'scope.paint(typeof THEME !== "undefined")',
+      transform: { banner: { js: 'const THEME = "banner-blue";' } },
+      ordinary: "default-blue",
+      configured: "banner-blue"
+    },
+    {
+      name: "child banner initialization effect",
+      file: "tone.mjs",
+      disk: `export const color = globalThis.__minchoTestMappedBannerTone ?? "default-blue";
+        delete globalThis.__minchoTestMappedBannerTone;`,
+      read: "scope.color",
+      transform: {
+        banner: {
+          js: 'globalThis.__minchoTestMappedBannerTone = "banner-blue";'
+        }
+      },
+      ordinary: "default-blue",
+      configured: "banner-blue"
+    }
+  ])("shares a $name across the mapped script boundary", async (row) => {
+    const contents = `import * as scope from "@vanilla-extract/css/fileScope";
+      export const color = ${row.read};
+      export const css = ".swatch { color: " + color + "; }";`;
+    for (const enabled of [false, true]) {
+      // Give each configuration a fresh native module initialization.
+      const { options, target } = await publicScopeFixture(
+        row.disk,
+        false,
+        row.file
+      );
+      const transform = enabled ? row.transform : {};
+      const color = enabled ? row.configured : row.ordinary;
+      const check = async (source: string, label: string) => {
+        const output = join(options.cwd, label + ".mjs");
+        await fs.writeFile(
+          output,
+          'import {createRequire} from "node:module"; const require = createRequire(import.meta.url);\n' +
+            source
+        );
+        expect(createRequire(options.filePath)(output), label).toMatchObject({
+          color,
+          css: `.swatch { color: ${color}; }`
+        });
+      };
+      const stock = await esbuild.build({
+        stdin: { contents, resolveDir: options.cwd },
+        platform: "node",
+        format: "esm",
+        bundle: true,
+        write: false,
+        ...transform
+      });
+      await check(stock.outputFiles[0].text, "stock-" + enabled);
+      const selected = await compile({
+        ...options,
+        contents,
+        plugins: [
+          {
+            name: "child-options",
+            setup(build) {
+              Object.assign(build.initialOptions, transform);
+            }
+          }
+        ]
+      });
+      expect(selected.watchFiles).toContain(target);
+      await check(selected.source, "mincho-" + enabled);
+      expect(selected.source.includes(pathToFileURL(target).href)).toBe(
+        !enabled
+      );
+
+      const observer = createCompileResolutionObserver(options);
+      const sdk = await esbuild.build({
+        ...compilationResolutionOptions(options),
+        stdin: {
+          contents,
+          resolveDir: options.cwd,
+          sourcefile: options.filePath
+        },
+        bundle: true,
+        metafile: true,
+        write: false,
+        ...transform,
+        plugins: [observer.plugin, ...resolvedImportPlugin(options)]
+      });
+      await check(sdk.outputFiles![0]!.text, "sdk-" + enabled);
+      expect(!!observer.finish(sdk.metafile)).toBe(!enabled);
+    }
+  });
 
   it("leaves nested package externals with the physical ESM output issuer", async () => {
     const api = "@vanilla-extract/css/fileScope";
