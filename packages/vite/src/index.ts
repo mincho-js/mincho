@@ -82,7 +82,8 @@ import { createLibraryCssLinker } from "./libraryCssLinker.js";
 import { createPackageGraphAnalysis } from "./packageGraphAnalysis.js";
 import {
   createViteClientIntrinsicObserver,
-  createViteStaticCssEvalSourceProvider
+  createViteStaticCssEvalSourceProvider,
+  viteOptimizerRequest
 } from "./staticCssEvalSourceProvider.js";
 import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
 import { commonJsRuntimePrefix, commonJsRuntimeRequest } from "./commonJs.js";
@@ -480,6 +481,57 @@ function getEagerModuleRequests(source: string): string[] {
       ? [statement.source.value]
       : []
   );
+}
+
+// Vite's importedModules includes plugin watches. Import analysis records
+// the emitted URLs separately before adding those watches to the graph.
+function collectRuntimeGraphWatches(
+  root: EnvironmentModuleNode,
+  watchFiles: Set<string>,
+  orderOnly: boolean,
+  optimizer: DevEnvironment["depsOptimizer"],
+  getWatchFiles: () => string[]
+) {
+  const versions = new Map<string, string>();
+  let explicit: Set<string> | undefined;
+  if (root.file) watchFiles.add(root.file);
+  const pending = [root];
+  const seen = new Set(pending);
+  while (pending.length) {
+    const node = pending.pop()!;
+    for (const child of node.importedModules) {
+      if (child.file) {
+        let file = child.file;
+        if (
+          optimizer &&
+          child.id &&
+          "staticImportedUrls" in node &&
+          node.staticImportedUrls instanceof Set &&
+          node.staticImportedUrls.has(child.url)
+        ) {
+          const source = viteOptimizerRequest(optimizer, child.id)?.source;
+          if (source && child.id.startsWith(file + "?")) {
+            // Vite can coalesce an explicit plugin watch and an emitted edge.
+            // Intersect host watches with this node, never widen to all owners.
+            explicit ??= new Set(getWatchFiles());
+            if (
+              !explicit.has(file) &&
+              !explicit.has(child.id) &&
+              !explicit.has(child.url)
+            ) {
+              file = source;
+              versions.set(child.id, file);
+            }
+          }
+        }
+        watchFiles.add(file);
+      }
+      if (orderOnly || seen.has(child)) continue;
+      seen.add(child);
+      pending.push(child);
+    }
+  }
+  return [...versions].sort(([a], [b]) => a.localeCompare(b));
 }
 
 export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
@@ -3331,6 +3383,14 @@ function createMinchoViteEnvironmentPlugin(
             // recursive owner loading into an explicit unavailable receipt.
             if (request?.purpose === "intrinsic-owner") return undefined;
             const hostPath = moduleId.split(/[?#]/, 1)[0]!;
+            const optimizer =
+              this.environment?.mode === "dev" &&
+              this.environment.config?.consumer === "client"
+                ? this.environment.depsOptimizer
+                : undefined;
+            const optimized = viteOptimizerRequest(optimizer, moduleId);
+            if (optimized && !optimized.published)
+              return { watchFiles: [hostPath], authoringId: hostPath };
             const sidecarPath = ownedExtractedSidecarPath(hostPath);
             // Eligibility is independent of which owner transformed first.
             // Only the final host bytes below establish a runtime surface.
@@ -3384,6 +3444,7 @@ function createMinchoViteEnvironmentPlugin(
               this.environment?.mode === "dev" &&
               this.environment.config.consumer === "server";
             let published: (() => boolean) | undefined;
+            let optimizedVersions: [string, string][] = [];
             const collectWatches = () => {
               // Rollup exposes build-wide watches. In dev, keep the graph's
               // scoped watches, widening only an unverified SSR receipt to
@@ -3397,18 +3458,20 @@ function createMinchoViteEnvironmentPlugin(
                 this.environment?.mode === "dev"
                   ? this.environment.moduleGraph.getModuleById(moduleId)
                   : undefined;
-              const pending = root ? [root] : [];
-              const seen = new Set(pending);
-              while (pending.length) {
-                const node = pending.pop()!;
-                if (node.file) watchFiles.add(node.file);
-                if (orderOnly && node.id !== moduleId) continue;
-                for (const dependency of node.importedModules) {
-                  if (seen.has(dependency)) continue;
-                  seen.add(dependency);
-                  pending.push(dependency);
-                }
-              }
+              if (root)
+                optimizedVersions = collectRuntimeGraphWatches(
+                  root,
+                  watchFiles,
+                  orderOnly,
+                  // These receipts read the root's host bytes. A static
+                  // optimizer child is watched as output if read separately.
+                  request === undefined ||
+                    request.purpose === "registered-binding-slots" ||
+                    request.purpose === "intrinsic-runtime"
+                    ? optimizer
+                    : undefined,
+                  () => this.getWatchFiles()
+                );
 
               return [...watchFiles].sort();
             };
@@ -3477,7 +3540,12 @@ function createMinchoViteEnvironmentPlugin(
               // output. Only the host result proves the consumer surface.
               const source = loaded?.code;
 
-              if (!current() || typeof source !== "string")
+              if (
+                !current() ||
+                typeof source !== "string" ||
+                (optimized &&
+                  !viteOptimizerRequest(optimizer, moduleId)?.published)
+              )
                 return { watchFiles: collectWatches(), authoringId };
 
               const sourceHash = createHash("sha256")
@@ -3648,15 +3716,21 @@ function createMinchoViteEnvironmentPlugin(
                     : undefined;
                 }
               );
-              if (ssrRead && (!current() || !published?.()))
+              if (
+                (ssrRead && (!current() || !published?.())) ||
+                (optimized &&
+                  !viteOptimizerRequest(optimizer, moduleId)?.published)
+              )
                 return { watchFiles: collectWatches(), authoringId };
+              const files = collectWatches();
               const version = JSON.stringify([
                 key,
                 rootRealpath,
                 config.command,
                 config.mode,
                 sourceHash,
-                intrinsicReceipt?.key
+                intrinsicReceipt?.key,
+                ...optimizedVersions
               ]);
               return {
                 source,
@@ -3676,7 +3750,7 @@ function createMinchoViteEnvironmentPlugin(
                         intrinsicReceipt.validate(view.source)
                     }
                   : {}),
-                watchFiles: collectWatches()
+                watchFiles: files
               };
             } catch {
               // No negative result is retained across host requests. The host

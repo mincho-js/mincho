@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { types as t, type PluginObj } from "@babel/core";
+import { InternalRuntimeOptimizations } from "@mincho-js/integration";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
@@ -2814,6 +2815,185 @@ describe("mincho with the Vite runtime", () => {
       client.transformRequest("/src/absent.vanilla.css?url&inline")
     ).rejects.toThrow(/Denied ID|ENOENT|Failed to load url/);
   });
+
+  it.each([
+    [
+      "publication across optimizer generations",
+      ["control", "publish", "pending"]
+    ],
+    ["changed factory source", ["source"]],
+    ["explicit watch of optimizer output", ["watch"]],
+    ["consumed optimizer output", ["consume"]]
+  ] as const)(
+    "validates the first owner transform with %s",
+    async (_case, variations) => {
+      const seed = join(
+        process.cwd(),
+        "../integration/src/__fixtures__/commonjs-conditions"
+      );
+      const root = await createFixture(
+        Object.fromEntries(
+          await Promise.all(
+            ["entry.js", "import.cjs", "require.cjs", "package.json"].map(
+              async (file) =>
+                [file, await readFile(join(seed, file), "utf8")] as const
+            )
+          )
+        )
+      );
+      const owner = join(root, "entry.js");
+      const pkg = "@vanilla-extract/css";
+      const factory = join(root, "import.cjs");
+      const factorySource = await readFile(factory, "utf8");
+      let control:
+        | { code: string | undefined; css: string; sidecar: string | undefined }
+        | undefined;
+      for (const variation of variations) {
+        const server = await createServer({
+          root,
+          configFile: false,
+          logLevel: "silent",
+          cacheDir: join(root, ".transport"),
+          server: {
+            middlewareMode: true,
+            watch: null,
+            preTransformRequests: false
+          },
+          optimizeDeps: { noDiscovery: true, include: [pkg] },
+          plugins: [
+            {
+              name: "optimizer-input-control",
+              transform(code, id) {
+                if (variation === "watch" && id === join(root, "import.cjs"))
+                  this.addWatchFile(file);
+                if (variation === "consume" && id.split("?")[0] === file)
+                  return code + "\nexport const minchoHostTransform = true;";
+              }
+            },
+            minchoVitePlugin({
+              cache: { type: "memory" },
+              execution: { workers: 0 },
+              extractCalls: {
+                "./import.cjs": ["make"],
+                "./require.cjs": ["make"]
+              }
+            })
+          ]
+        });
+        const client = server.environments.client!;
+        const optimizer = client.depsOptimizer!;
+        const metadata = optimizer.metadata;
+        await metadata.depInfoList.find((info) => info.id === pkg)!.processing;
+        const committed = metadata.optimized[pkg]!;
+        const file = committed.file;
+        const optimizedId = optimizer.getOptimizedDepId(committed);
+        const bytes = await readFile(file);
+        if (variation === "pending") {
+          delete metadata.optimized[pkg];
+          metadata.discovered[pkg] = committed;
+          committed.processing = new Promise<void>(() => {});
+          await writeFile(file, "// previous optimizer generation");
+        }
+        const requests = vi.spyOn(client, "transformRequest");
+        let publications = 0;
+        // This phase runs after extraction has consumed its receipts, but before
+        // the outer transform validates inputs and returns the sidecar import.
+        const original = InternalRuntimeOptimizations.prototype.transform;
+        const barrier = vi
+          .spyOn(InternalRuntimeOptimizations.prototype, "transform")
+          .mockImplementation(async function (
+            this: InternalRuntimeOptimizations,
+            ...args
+          ) {
+            const result = await original.apply(this, args);
+            if (args[0].filename === owner) {
+              publications++;
+              if (variation === "consume") {
+                expect(
+                  requests.mock.calls.some(([id]) => id === optimizedId)
+                ).toBe(true);
+                const read = args[0].babel!.consumerRuntimeSource!;
+                const result = await read(optimizedId);
+                expect(result?.source).toContain(
+                  "export const minchoHostTransform"
+                );
+                expect(result?.watchFiles).toContain(file);
+                const provider = args[0].babel!.staticCssEvalSourceProvider!;
+                const resolution = await provider.resolve(owner, optimizedId);
+                expect(resolution?.normalizedPathKey).toBe(optimizedId);
+                const hash = committed.browserHash;
+                try {
+                  committed.browserHash = "next-generation";
+                  expect(await provider.load(optimizedId)).toBeNull();
+                  expect((await read(optimizedId))?.source).toBeUndefined();
+                } finally {
+                  committed.browserHash = hash;
+                }
+              } else if (variation === "publish") {
+                const read = args[0].babel!.consumerRuntimeSource!;
+                const result = await read(join(root, "import.cjs"));
+                expect(result?.watchFiles).toContain(committed.src);
+                expect(result?.watchFiles).not.toContain(file);
+                expect(result?.source).toContain(
+                  optimizedId.slice(root.length)
+                );
+              }
+              if (variation === "source")
+                await writeFile(factory, factorySource.replace("red", "green"));
+              else if (variation !== "control")
+                await writeFile(
+                  file,
+                  variation === "consume" ? "// changed output" : bytes
+                );
+            }
+            return result;
+          });
+        try {
+          if (variation !== "consume" && variation !== "pending")
+            await rm(file);
+          const output = readCssPropOutput(client, "/entry.js");
+          if (variation === "source") {
+            await expect(output).rejects.toThrow(
+              "Mincho inputs changed during compilation: " + factory
+            );
+          } else if (variation === "watch" || variation === "consume") {
+            await expect(output).rejects.toThrow(
+              "Mincho inputs changed during compilation: " + file
+            );
+          } else {
+            const result = await output;
+            expect(result.css).toContain("color: red;");
+            expect(result.css).toContain("color: blue;");
+            const sidecar = [
+              ...client.moduleGraph.getModuleById(owner)!.importedModules
+            ].find((child) => child.id?.startsWith("\0mincho-extracted-css:"))!;
+            const emitted = {
+              ...result,
+              sidecar: sidecar.transformResult?.code
+            };
+            expect(emitted.sidecar).toBeTruthy();
+            if (variation === "control") control = emitted;
+            else expect(emitted).toEqual(control);
+          }
+          expect(publications).toBe(1);
+          expect(requests.mock.calls.some(([id]) => id === optimizedId)).toBe(
+            variation === "consume"
+          );
+        } finally {
+          if (variation === "pending") {
+            delete metadata.discovered[pkg];
+            committed.processing = undefined;
+            metadata.optimized[pkg] = committed;
+          }
+          barrier.mockRestore();
+          requests.mockRestore();
+          if (variation === "source") await writeFile(factory, factorySource);
+          await writeFile(file, bytes);
+          await server.close();
+        }
+      }
+    }
+  );
 
   it.each([
     ["original", "import.cjs", "require.cjs", "red", "blue"],
