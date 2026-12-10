@@ -2710,6 +2710,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "vite-commonjs-client-optimizer-cache",
+    "file": "packages/vite/src/commonJsClient.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "cacheDir: join(root, \"node_modules/.vite\"),",
+    "count": 1,
+    "reason": "The test gives Vite a writable cache directory under its temporary root and checks the optimized dependency URL served from that directory.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "babel-priority-return-jsx-loader",
     "file": "packages/babel/src/jsxCssPropDynamic.test.ts",
     "type": "warning",
