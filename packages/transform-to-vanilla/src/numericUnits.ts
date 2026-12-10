@@ -1,5 +1,5 @@
-// Keep numeric leaves consistent with vanilla-extract's static CSS serializer.
-// This compiler-only set must never be shipped with the generated runtime helper.
+// These properties accept bare numbers when passed through dynamic CSS variables.
+// Compilers use this lookup to emit unit hints for runtime helpers.
 const unitlessProperties = new Set([
   "animationIterationCount",
   "borderImage",
@@ -14,6 +14,7 @@ const unitlessProperties = new Set([
   "flex",
   "flexGrow",
   "flexShrink",
+  "fontSizeAdjust",
   "fontWeight",
   "gridArea",
   "gridColumn",

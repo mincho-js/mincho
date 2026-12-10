@@ -371,6 +371,7 @@ describe("React defineRules adapter", () => {
         "width",
         "opacity",
         "aspectRatio",
+        { adjust: { targets: ["fontSizeAdjust"] } },
         { space: { targets: ["paddingLeft", "paddingRight"] } }
       ]
     });
@@ -378,19 +379,19 @@ describe("React defineRules adapter", () => {
       Compiled,
       "__recipe__"
     )!.value;
-    expect(serializer.args[3]).toEqual({ width: "px", space: "px" });
-
     const Box = materialize(Compiled);
     const markup = renderToStaticMarkup(
-      <Box width={12} opacity={0.5} aspectRatio={1.5} space={4} />
+      <Box width={12} opacity={0.25} aspectRatio={1.5} adjust={0.5} space={4} />
     );
 
     expect(markup).toMatch(/--[^:;]+:12px/);
-    expect(markup).toMatch(/--[^:;]+:0.5/);
+    expect(markup).toMatch(/--[^:;]+:0\.25[;"]/);
+    expect(markup).toMatch(/--[^:;]+:0\.5[;"]/);
     expect(markup).toMatch(/--[^:;]+:4px/);
     expect(markup).toMatch(/--[^:;]+:1\.5[;"]/);
     expect(markup).not.toContain("width=");
     expect(markup).not.toContain("space=");
+    expect(serializer.args[3]).toEqual({ width: "px", space: "px" });
 
     const strings = renderToStaticMarkup(
       <Box width="12rem" space="calc(2em + 1px)" opacity={0} />
@@ -508,6 +509,7 @@ describe("React defineRules adapter", () => {
           opacity: { targets: ["opacity"], base: 0.5 },
           lineHeight: { targets: ["lineHeight"], base: 1.5 },
           fontWeight: { targets: ["fontWeight"], base: 600 },
+          adjust: { targets: ["fontSizeAdjust"], base: 0.5 },
           ratio: { targets: ["aspectRatio"], base: 1.5 },
           top: { targets: ["top"], base: 0 },
           zero: { targets: ["height", "flexGrow"], base: 0 },
@@ -535,6 +537,7 @@ describe("React defineRules adapter", () => {
             opacity: expect.stringMatching(/, 0\.5\)$/),
             lineHeight: expect.stringMatching(/, 1\.5\)$/),
             fontWeight: expect.stringMatching(/, 600\)$/),
+            fontSizeAdjust: expect.stringMatching(/, 0\.5\)$/),
             top: expect.stringMatching(/, 0px\)$/),
             height: expect.stringMatching(/, 0\)$/),
             flexGrow: expect.stringMatching(/, 0\)$/),
