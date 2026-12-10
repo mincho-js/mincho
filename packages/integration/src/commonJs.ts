@@ -522,12 +522,16 @@ export async function transformCommonJsToEsm(options: {
     }
 
     // Configured parser plugins describe the owner. An explicitly typed
-    // on-disk dependency chooses TypeScript independently of owner Flow.
+    // dependency selects its own TS/TSX grammar independently of the owner.
     const syntaxPath = resolved?.realpath ?? resolved?.resolvedFile ?? id;
     const dependencyParserPlugins = /\.(?:[cm]?ts|tsx)$/i.test(syntaxPath)
       ? options.parserPlugins?.filter((plugin) => {
           const name = typeof plugin === "string" ? plugin : plugin[0];
-          return name !== "flow" && name !== "flowComments";
+          return (
+            name !== "flow" &&
+            name !== "flowComments" &&
+            (name !== "jsx" || /\.tsx$/i.test(syntaxPath))
+          );
         })
       : options.parserPlugins;
     const module = {

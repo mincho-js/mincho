@@ -414,6 +414,7 @@ export function everyPatternNodeExpression(
   effects: {
     version: number;
     bindingMayInvokeSetter?: boolean;
+    definedRead?: (node: t.Identifier) => boolean;
     lexicalRead?: (node: t.Identifier) => boolean;
     primitiveKey?: (node: t.Identifier) => boolean;
     firstSpreads?: Map<t.ArrayExpression, number>;
@@ -462,14 +463,15 @@ export function everyPatternNodeExpression(
     );
 
   if (t.isAssignmentPattern(pattern)) {
-    // Only fresh literal selections prove that a default cannot execute.
-    // Referenced objects may have changed since their declaration.
+    // A proven binding can skip this default. Keep the identifier for
+    // nested reads since the referenced object's contents may have changed.
     const defined =
       t.isLiteral(value) ||
       t.isObjectExpression(value) ||
       t.isArrayExpression(value) ||
       t.isFunctionExpression(value) ||
-      t.isArrowFunctionExpression(value);
+      t.isArrowFunctionExpression(value) ||
+      (t.isIdentifier(value) && effects.definedRead?.(value));
     if (defined) skippedDefault?.(pattern);
     const defaulted =
       t.isUnaryExpression(value, { operator: "void" }) ||

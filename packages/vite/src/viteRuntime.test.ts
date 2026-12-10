@@ -14,6 +14,8 @@ import { dirname, join } from "node:path";
 import {
   build,
   createServer,
+  fetchModule,
+  moduleRunnerTransform,
   normalizePath,
   transformWithEsbuild,
   type DevEnvironment,
@@ -23,6 +25,7 @@ import {
   type Rollup,
   type ViteDevServer
 } from "vite";
+import { ModuleRunner } from "vite/module-runner";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { vanillaExtractPlugin } from "@vanilla-extract/vite-plugin";
 import { minchoVitePlugin } from "./index.js";
@@ -178,6 +181,55 @@ async function readCssPropOutput(
       .map((source) => (typeof source === "string" ? source : source?.code))
       .join("\n")
   };
+}
+
+// Execute the client-transformed JS graph. The test reads the stylesheet from
+// the same environment separately, so its browser DOM update is unnecessary.
+async function loadClientFactoryExports(environment: DevEnvironment) {
+  const runner = new ModuleRunner({
+    hmr: false,
+    sourcemapInterceptor: false,
+    transport: {
+      async invoke(message) {
+        if (message.type !== "custom" || message.event !== "vite:invoke")
+          throw new Error("Unexpected module runner request");
+        if (message.data.name === "getBuiltins") return { result: [] };
+        if (message.data.name !== "fetchModule")
+          throw new Error(
+            `Unexpected module runner method ${message.data.name}`
+          );
+        const [url, importer] = message.data.data;
+        const result = await fetchModule(environment, url, importer, {
+          inlineSourceMap: false
+        });
+        if ("code" in result) {
+          // The fixture disables Vite's dependency prebundler. Convert any
+          // dependency CommonJS to ESM for the runner using the actual bytes.
+          const esm = result.id.includes("/node_modules/")
+            ? (
+                await transformWithEsbuild(result.code, "dependency.js", {
+                  format: "esm"
+                })
+              ).code
+            : result.code;
+          const code =
+            result.id.startsWith("\0mincho-virtual-css:") ||
+            result.id.endsWith(".vanilla.css")
+              ? ""
+              : (await moduleRunnerTransform(esm, null, result.url, esm))!.code;
+          return { result: { ...result, code } };
+        }
+        return { result };
+      }
+    }
+  });
+  try {
+    return await runner.import<{ imported: string; required: string }>(
+      "/entry.js"
+    );
+  } finally {
+    await runner.close();
+  }
 }
 
 const cjsInitializationSource =
@@ -941,6 +993,57 @@ describe("mincho with the Vite runtime", () => {
       expect(body).not.toContain("@lateicons");
     }
   );
+
+  it("invalidates a parser-only sidecar edit in its custom environment", async () => {
+    const root = await createFixture({
+      "src/entry.ts":
+        'import {css} from "@mincho-js/css"; export const cls = css({color:"red"});'
+    });
+    const integration = await import("@mincho-js/integration");
+    const original = integration.babelTransformSource;
+    let changed = false;
+    const transform = vi
+      .spyOn(integration, "babelTransformSource")
+      .mockImplementation(async (options) => {
+        const result = await original(options);
+        return changed && options.filename === join(root, "src/entry.ts")
+          ? { ...result, parserPlugins: ["jsx"] }
+          : result;
+      });
+    onTestFinished(() => transform.mockRestore());
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      server: {
+        middlewareMode: true,
+        watch: null,
+        hmr: false,
+        preTransformRequests: false
+      },
+      environments: {
+        preview: {
+          consumer: "client",
+          optimizeDeps: { noDiscovery: true, include: [] }
+        }
+      },
+      plugins: [minchoVitePlugin({ cache: false, execution: { workers: 0 } })]
+    });
+    servers.push(server);
+    const env = server.environments.preview;
+    const url = "/src/entry.ts";
+    await env.transformRequest(url);
+    const owner = (await env.moduleGraph.getModuleByUrl(url))!;
+    const sidecar = [...owner.importedModules].find((mod) =>
+      mod.id?.startsWith("\0mincho-extracted-css:")
+    )!;
+    await env.transformRequest(sidecar.url);
+    expect(sidecar.transformResult).toBeTruthy();
+    changed = true;
+    env.moduleGraph.invalidateModule(owner);
+    await env.transformRequest(url);
+    expect(sidecar.transformResult).toBeNull();
+  });
 
   it.each(["client", "ssr"] as const)(
     "validates the actual PostCSS result of origin-free dev CSS (%s)",
@@ -2712,41 +2815,90 @@ describe("mincho with the Vite runtime", () => {
     ).rejects.toThrow(/Denied ID|ENOENT|Failed to load url/);
   });
 
-  it("keeps import and require package conditions distinct", async () => {
-    const directory = join(
-      process.cwd(),
-      "../integration/src/__fixtures__/commonjs-conditions"
-    );
+  it.each([
+    ["original", "import.cjs", "require.cjs", "red", "blue"],
+    ["swapped", "require.cjs", "import.cjs", "blue", "red"],
+    ["shared", "import.cjs", "import.cjs", "red", "red"]
+  ] as const)(
+    "keeps import and require package conditions distinct (%s)",
+    async (mapping, importFile, requireFile, importColor, requireColor) => {
+      const directory = join(
+        process.cwd(),
+        "../integration/src/__fixtures__/commonjs-conditions"
+      );
 
-    const files = Object.fromEntries(
-      await Promise.all(
-        ["package.json", "entry.js", "import.cjs", "require.cjs"].map(
-          async (name) => [name, await readFile(join(directory, name), "utf8")]
+      const files = Object.fromEntries(
+        await Promise.all(
+          ["package.json", "entry.js", "import.cjs", "require.cjs"].map(
+            async (name) => [
+              name,
+              await readFile(join(directory, name), "utf8")
+            ]
+          )
         )
-      )
-    );
+      );
 
-    const root = await createFixture(files);
-    const server = await createFixtureServer(root, [
-      minchoVitePlugin({
-        extractCalls: { "./import.cjs": ["make"], "./require.cjs": ["make"] }
-      })
-    ]);
+      if (mapping !== "original") {
+        const manifest = JSON.parse(files["package.json"]!);
+        manifest.imports["#factory"] = {
+          import: `./${importFile}`,
+          require: `./${requireFile}`
+        };
+        files["package.json"] = JSON.stringify(manifest);
+      }
+      const root = await createFixture(files);
+      const selected = new Map<string, string | undefined>();
+      const server = await createFixtureServer(root, [
+        {
+          name: "record-factory-condition",
+          enforce: "pre",
+          async resolveId(id, importer, options) {
+            if (id !== "#factory" || importer !== join(root, "entry.js"))
+              return;
+            const resolved = await this.resolve(id, importer, options);
+            const kind = options.custom?.["node-resolve"]?.isRequire
+              ? "require"
+              : "import";
+            selected.set(`${this.environment.name}/${kind}`, resolved?.id);
+            return resolved;
+          }
+        },
+        minchoVitePlugin({
+          extractCalls: { "./import.cjs": ["make"], "./require.cjs": ["make"] }
+        })
+      ]);
 
-    for (const environment of [
-      server.environments.client!,
-      server.environments.ssr!
-    ]) {
-      const output = await readCssPropOutput(environment, "/entry.js");
+      for (const environment of [
+        server.environments.client!,
+        server.environments.ssr!
+      ]) {
+        const output = await readCssPropOutput(environment, "/entry.js");
+        expect(selected.get(`${environment.name}/import`)).toBe(
+          join(root, importFile)
+        );
+        expect(selected.get(`${environment.name}/require`)).toBe(
+          join(root, requireFile)
+        );
 
-      expect(output.css).toContain("color: red");
-      expect(output.css).toContain("color: blue");
+        const { imported, required } =
+          environment === server.environments.client
+            ? await loadClientFactoryExports(environment)
+            : await server.ssrLoadModule("/entry.js");
+        if (importFile !== requireFile) expect(imported).not.toBe(required);
+        const colors = [
+          ...output.css.matchAll(
+            /\.([^\s{]+)\s*\{\s*color:\s*(red|blue);\s*\}/g
+          )
+        ].map(([, token, color]) => [token, color]);
+        expect(colors.sort()).toEqual(
+          [
+            [imported, importColor],
+            [required, requireColor]
+          ].sort()
+        );
+      }
     }
-
-    const runtime = await server.ssrLoadModule("/entry.js");
-
-    expect(runtime.imported).not.toBe(runtime.required);
-  });
+  );
 
   it.each(
     [false, true].flatMap((vanilla) =>

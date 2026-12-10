@@ -90,7 +90,26 @@ export function isNativeChildCompiler({ esbuild }: ResolverOptions): boolean {
 
 function requiresChildScriptTransform(options: BuildOptions): boolean {
   return Boolean(
-    options.drop?.length || options.dropLabels?.length || options.mangleProps
+    options.drop?.length ||
+    options.dropLabels?.length ||
+    options.mangleProps ||
+    options.pure?.length
+  );
+}
+
+// An external data module only works if the output keeps its import attribute.
+// Leave target-dependent lowering to esbuild unless the caller forces support.
+function preservesImportAttributes(
+  options: BuildOptions,
+  kind: OnResolveArgs["kind"]
+) {
+  const latest = [options.target ?? []]
+    .flat()
+    .every((target) => target === "esnext");
+  return (
+    (options.supported?.["import-attributes"] ?? latest) &&
+    (kind !== "dynamic-import" ||
+      (options.supported?.["dynamic-import"] ?? latest))
   );
 }
 
@@ -647,12 +666,38 @@ function independentBannerBindings(
   }
 }
 
+// CommonJS exports its namespace as a unit. Check local tree shaking with
+// the active compiler on the very bytes we watch, without executing a module
+// or invoking another build's resolve/load hooks.
+async function sameCommonJsCallOutput(build: PluginBuild, source: string) {
+  const options = build.initialOptions;
+  const print = (ignoreAnnotations: boolean) =>
+    build.esbuild.transform(source, {
+      platform: "node",
+      format: "cjs",
+      target: options.target,
+      supported: options.supported,
+      tsconfigRaw: options.tsconfigRaw,
+      treeShaking: options.treeShaking ?? true,
+      minify: options.minify,
+      minifySyntax: options.minifySyntax,
+      minifyIdentifiers: options.minifyIdentifiers,
+      // Omit printed PURE markers when comparing the executable code.
+      minifyWhitespace: true,
+      keepNames: options.keepNames,
+      ignoreAnnotations
+    });
+  const [honored, ignored] = await Promise.all([print(false), print(true)]);
+  return honored.code === ignored.code;
+}
+
 async function mappedLocalImports(
   entry: string,
   options: BuildOptions,
   resolveLocal: ReturnType<typeof localGraphResolver>["select"],
   readBytes: boolean,
   launch: ReturnType<typeof nodeLaunch>,
+  keepsCommonJsCalls: (source: string) => Promise<boolean>,
   hostHook?: (kind: "resolve" | "load", path: string) => boolean
 ) {
   const preserveNativeLinks = launch.preserveSymlinks !== false;
@@ -761,10 +806,23 @@ async function mappedLocalImports(
     const bytes = await manifestBytes(manifest);
     if (!bytes) return;
     const target = createRequire(issuer).resolve(spec);
-    if (commonjs) return target;
     const exports = JSON.parse(
       bytes.toString("utf8").replace(/^\uFEFF/, "")
     ).exports;
+    const subpath = spec.slice(name.length + 1);
+    if (commonjs) {
+      // Without an exports map Node probes the bare subpath just like a
+      // relative require. A preferred extension can appear beside the winner.
+      if (exports == null && subpath) {
+        const candidate = resolve(dirname(manifest), subpath);
+        watchDirs.add(dirname(candidate));
+        if (target.startsWith(candidate + sep)) {
+          watchDirs.add(candidate);
+          await manifestBytes(join(candidate, "package.json"));
+        }
+      }
+      return target;
+    }
     const key = "." + spec.slice(name.length);
     const entry =
       typeof exports === "string" && key === "." ? exports : exports?.[key];
@@ -803,7 +861,8 @@ async function mappedLocalImports(
       const bytes = await boundedBytes(path);
       if (!parse) continue;
       scriptFiles.push(target);
-      const ast = parseSync(bytes.toString("utf8"), {
+      const source = bytes.toString("utf8");
+      const ast = parseSync(source, {
         babelrc: false,
         configFile: false,
         sourceType: "unambiguous",
@@ -818,8 +877,23 @@ async function mappedLocalImports(
         break;
       }
       const explicitFormat = await scriptFormat(path);
+      const comments = options.ignoreAnnotations ? undefined : ast.comments;
       if (
-        explicitFormat === "commonjs" &&
+        comments?.some((c) => /[@#]__NO_SIDE_EFFECTS__/.test(c.value)) ||
+        (comments?.some((c) => /[@#]__PURE__/.test(c.value)) &&
+          (ast.program.sourceType !== "script" ||
+            explicitFormat === "module" ||
+            (explicitFormat === "unspecified" &&
+              launch.defaultModule !== false) ||
+            !(await keepsCommonJsCalls(source))))
+      ) {
+        needsChild = true;
+        break;
+      }
+      if (
+        // Untyped .js can be interpreted as CJS when syntax detection is
+        // disabled. Only an explicit ESM format guarantees this source loads.
+        explicitFormat !== "module" &&
         ast.program.sourceType === "module"
       ) {
         needsChild = true;
@@ -1054,6 +1128,19 @@ async function mappedLocalImports(
             break;
           }
           const physical = await realpath(selected.path);
+          if (
+            !process.features.require_module &&
+            extname(physical) !== ".json"
+          ) {
+            const format = await scriptFormat(physical);
+            if (
+              format === "module" ||
+              (format === "unspecified" && launch.defaultModule !== false)
+            ) {
+              needsChild = true;
+              break;
+            }
+          }
           if (!relative) {
             const local = await bareTarget(spec, path, true);
             if (!local || local !== selected.path) {
@@ -1217,7 +1304,8 @@ export function resolvedImportPlugin(
   async function localInputs(
     path: string,
     buildOptions: BuildOptions,
-    launch: ReturnType<typeof nodeLaunch>
+    launch: ReturnType<typeof nodeLaunch>,
+    keepsCommonJsCalls: (source: string) => Promise<boolean>
   ) {
     const resolver = localGraphResolver(buildOptions);
     const graph = await mappedLocalImports(
@@ -1226,6 +1314,7 @@ export function resolvedImportPlugin(
       resolver.select,
       readers.callerReadsBytes,
       launch,
+      keepsCommonJsCalls,
       hostHook
     ).finally(() => resolver.dispose());
     return {
@@ -1370,7 +1459,12 @@ export function resolvedImportPlugin(
                     build.initialOptions.inject?.some(
                       (file) => !isOfficialInject?.(file)
                     ))) ||
-                (attributed && !launch.known) ||
+                (attributed &&
+                  (!launch.known ||
+                    !preservesImportAttributes(
+                      build.initialOptions,
+                      args.kind
+                    ))) ||
                 mode === "child" ||
                 (mode === "text" && !(await supportsNativeText()))
               : attributed);
@@ -1426,7 +1520,16 @@ export function resolvedImportPlugin(
             local = await (localImports ??= localInputs(
               path,
               build.initialOptions,
-              launch
+              launch,
+              async (source) => {
+                if (!runtime) return false;
+                const { imported, required } = await getNativeTargets();
+                return (
+                  imported === path &&
+                  required === path &&
+                  sameCommonJsCallOutput(build, source)
+                );
+              }
             ));
             child = local.needsChild;
             if (child) runtime = path === (await getNativeTargets()).required;
@@ -1535,6 +1638,16 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
       });
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData === resolving || unknown) return;
+        if (
+          args.path === "@vanilla-extract/css/fileScope" &&
+          options.resolvedImports?.[args.path] &&
+          (build.initialOptions.ignoreAnnotations ||
+            (Object.keys(args.with).length > 0 &&
+              !preservesImportAttributes(build.initialOptions, args.kind)))
+        ) {
+          unknown = true;
+          return;
+        }
         if (args.pluginData != null || !["file", ""].includes(args.namespace)) {
           unknown = true;
           return;
