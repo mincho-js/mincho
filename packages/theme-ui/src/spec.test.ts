@@ -74,6 +74,35 @@ describe("Theme Spec bindings", () => {
     void invalid;
   });
 
+  it("binds scalar-or-group tokens and skips absent nested values", () => {
+    const [, vars] = theme(tokens);
+    type Color = typeof vars.colors.primary;
+    const bind = (brand: Color | { main: Color }) => {
+      const colors: { brand: typeof brand; missing?: Color } = {
+        brand,
+        missing: undefined
+      };
+      return themeSpec({ colors }).properties.color;
+    };
+    expect(bind(vars.colors.primary).brand).toBe(vars.colors.primary);
+    expect(bind({ main: vars.colors.primary })["brand.main"]).toBe(
+      vars.colors.primary
+    );
+  });
+
+  it("exposes optional breakpoint tuple positions only when present", () => {
+    const bind = (points: readonly [string, string?]) =>
+      themeSpec({}, points).conditions;
+    expect(bind(["40em"]).md).toBeUndefined();
+    const conditions = bind(["40em", "52em"]);
+    expect(conditions.md).toEqual({ "@media": "screen and (min-width: 52em)" });
+    expectTypeOf(conditions.sm).toEqualTypeOf<{ "@media": string }>();
+    expectTypeOf(conditions.md).toEqualTypeOf<
+      { "@media": string } | undefined
+    >();
+    expectTypeOf<Extract<"lg", keyof typeof conditions>>().toBeNever();
+  });
+
   it("retains array aliases and bounds fixed tuple indices", () => {
     const [, vars] = theme(tokens);
     const space = Object.assign([vars.space[0], vars.space[1]], {
@@ -240,26 +269,29 @@ describe("Theme Spec bindings", () => {
     });
   });
 
-  it("uses named responsive conditions and preserves complete media queries", () => {
-    const [, vars] = theme(tokens);
-    const definition = defineRules(
-      themeSpec(vars, {
-        wide: "@media (min-width: 56em) and (orientation: landscape)"
-      })
-    );
-    expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
-      "@media": {
-        "(min-width: 56em) and (orientation: landscape)": {
-          paddingLeft: vars.space[2],
-          paddingRight: vars.space[2]
+  it.each(["@media ", "@media", "@MEDIA"])(
+    "uses named responsive conditions and preserves complete media queries (%s)",
+    (prefix) => {
+      const [, vars] = theme(tokens);
+      const definition = defineRules(
+        themeSpec(vars, {
+          wide: `${prefix}(min-width: 56em) and (orientation: landscape)`
+        })
+      );
+      expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
+        "@media": {
+          "(min-width: 56em) and (orientation: landscape)": {
+            paddingLeft: vars.space[2],
+            paddingRight: vars.space[2]
+          }
         }
-      }
-    });
+      });
 
-    expect(() => themeSpec(vars, { blank: " " })).toThrow(
-      "Empty Theme UI breakpoint"
-    );
-  });
+      expect(() => themeSpec(vars, { blank: " " })).toThrow(
+        "Empty Theme UI breakpoint"
+      );
+    }
+  );
 
   it("distinguishes length breakpoints from unprefixed media conditions", () => {
     const [, vars] = theme(tokens);

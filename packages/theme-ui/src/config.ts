@@ -18,38 +18,55 @@ type Variable = ResolveTheme<{ value: string }>["value"];
 
 export interface VariableScale {
   readonly [key: string | number]:
-    Variable | VariableScale | readonly Variable[];
+    Variable | VariableScale | readonly Variable[] | undefined;
 }
 
 export type ThemeUIScales = Partial<
   Record<ScaleName, VariableScale | readonly Variable[]>
 >;
 
-export type Breakpoints = Readonly<Record<string, string>> | readonly string[];
+type BreakpointArray = readonly (string | undefined)[];
+export type Breakpoints = Readonly<Record<string, string>> | BreakpointArray;
 
-type ArrayConditionNames<
-  B extends readonly string[],
-  Index extends unknown[] = []
-> = B extends readonly [string, ...infer Rest extends string[]]
-  ? | (Index["length"] extends 0
-        ? "sm"
-        : Index["length"] extends 1
-          ? "md"
-          : Index["length"] extends 2
-            ? "lg"
-            : `bp${[...Index, unknown]["length"] & number}`)
-    | ArrayConditionNames<Rest, [...Index, unknown]>
-  : never;
+type BreakpointName<
+  I extends number,
+  Prior extends unknown[] = []
+> = I extends 0
+  ? "sm"
+  : I extends 1
+    ? "md"
+    : I extends 2
+      ? "lg"
+      : number extends I
+        ? `bp${number}`
+        : Prior["length"] extends I
+          ? `bp${[...Prior, unknown]["length"] & number}`
+          : BreakpointName<I, [...Prior, unknown]>;
 
-type ConditionNames<B extends Breakpoints> = B extends readonly string[]
-  ? number extends B["length"]
-    ? "sm" | "md" | "lg" | `bp${number}`
-    : ArrayConditionNames<B>
-  : keyof B;
+type TupleConditions<B extends BreakpointArray> = {
+  [
+    K in keyof B as K extends `${infer I extends number}`
+      ? BreakpointName<I>
+      : never
+  ]: undefined extends B[K]
+    ? { "@media": string } | undefined
+    : { "@media": string };
+};
 
 type NumericIndex<Key> = Key extends `${infer Index extends number}`
   ? Index
   : never;
+
+type TokenEntry<
+  K extends string | number,
+  V,
+  Depth extends unknown[]
+> = V extends Variable
+  ? K
+  : V extends object
+    ? | `${K}.${TokenKeys<V, [...Depth, unknown]>}`
+      | (V extends { __default: Variable } ? K : never)
+    : never;
 
 type TokenKeys<T, Depth extends unknown[] = []> = Depth["length"] extends 8
   ? never
@@ -58,12 +75,11 @@ type TokenKeys<T, Depth extends unknown[] = []> = Depth["length"] extends 8
           ? number
           : NumericIndex<Extract<keyof T, `${number}`>>)
       | TokenKeys<Omit<T, keyof Variable[] | `${number}`>, [...Depth, unknown]>
-    : {
-        [K in keyof T & (string | number)]: T[K] extends Variable
-          ? K
-          : | `${K}.${TokenKeys<T[K], [...Depth, unknown]>}`
-            | (T[K] extends { __default: Variable } ? K : never);
-      }[keyof T & (string | number)];
+    : string extends keyof T
+      ? string
+      : {
+          [K in keyof T & (string | number)]: TokenEntry<K, T[K], Depth>;
+        }[keyof T & (string | number)];
 
 type GlobalKeyword =
   "inherit" | "initial" | "unset" | "revert" | "revert-layer";
@@ -107,16 +123,15 @@ export type ThemeUIProperties<V extends ThemeUIScales> = {
     : true;
 };
 
-export type ThemeUIConditions<B extends Breakpoints> =
-  B extends readonly string[]
-    ? number extends B["length"]
-      ? Partial<Record<ConditionNames<B>, { "@media": string }>>
-      : Record<ConditionNames<B>, { "@media": string }>
-    : {
-        [K in keyof B]: string extends K
-          ? { "@media": string } | undefined
-          : { "@media": string };
-      };
+export type ThemeUIConditions<B extends Breakpoints> = B extends BreakpointArray
+  ? number extends B["length"]
+    ? Partial<Record<"sm" | "md" | "lg" | `bp${number}`, { "@media": string }>>
+    : TupleConditions<B>
+  : {
+      [K in keyof B]: string extends K
+        ? { "@media": string } | undefined
+        : { "@media": string };
+    };
 
 const globals = Object.fromEntries(
   ["inherit", "initial", "unset", "revert", "revert-layer"].map((key) => [
@@ -134,6 +149,7 @@ function flattenScale(
   for (const [key, entry] of Object.entries(value)) {
     const path = prefix ? `${prefix}.${key}` : key;
 
+    if (entry === undefined) continue;
     if (typeof entry === "string") result[path] = entry;
     else {
       if ("__default" in entry && typeof entry.__default === "string")
