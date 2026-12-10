@@ -22,7 +22,8 @@ import {
   isWriteFreeImportAlias,
   staticMemberName
 } from "../commonjs/bindings.js";
-import { isProvablyUnexecuted } from "./evaluation.js";
+import { isIgnoredExtractionCall } from "../transforms/extractionPublication.js";
+import { isEagerProgramExecution, isProvablyUnexecuted } from "./evaluation.js";
 import { commonJsExports } from "../commonjs/modules.js";
 import { isObjectPrototypeSetter } from "../staticCssEval/propertySelection.js";
 import { getStaticCssEvalLiteralRequireImportPath } from "../staticCssEval/cjsBindings.js";
@@ -1794,14 +1795,16 @@ export function* analyzeExtractCalls(
         );
     }
 
-    function isRegisteredCallee(callee: NodePath): boolean {
+    function registeredCallee(callee: NodePath) {
       const target = getModuleReference(callee);
-      if (!target || target.unsafe || target.members.includes(null))
-        return false;
+      if (!target || target.unsafe || target.members.includes(null)) return;
       const registrations = target.kind === "import" ? imports : requires;
-      return !!registrations[target.source]?.some((name) =>
-        matchesExtractionExport(target, target.source, name)
-      );
+      if (
+        registrations[target.source]?.some((name) =>
+          matchesExtractionExport(target, target.source, name)
+        )
+      )
+        return target;
     }
 
     // A data provider need not register any calls. Request its binding slot only
@@ -1816,7 +1819,7 @@ export function* analyzeExtractCalls(
         if (parent.isFunction() || parent.isTSType()) break;
         if (child.listKey !== "arguments" || !parent.isCallExpression())
           continue;
-        if (isRegisteredCallee(parent.get("callee")))
+        if (registeredCallee(parent.get("callee")))
           return !isProvablyUnexecuted(reference);
       }
       return false;
@@ -1836,7 +1839,7 @@ export function* analyzeExtractCalls(
       if (!init.isCallExpression()) return false;
       const factory = init.get("callee");
       return (
-        isRegisteredCallee(factory) ||
+        !!registeredCallee(factory) ||
         isBuiltInExtractionCall(factory) ||
         (factory.isIdentifier() &&
           localBindings.has(factory.node.name) &&
@@ -1906,37 +1909,26 @@ export function* analyzeExtractCalls(
       );
     }
 
-    const liveImports = new Map<string, Set<string>>();
-    if (needsConsumerOrigins)
-      for (const declaration of liveImportDeclarations) {
-        const source = declaration.node.source.value;
-        const id = resolvedSources.import[source]!;
-        for (const specifier of declaration.node.specifiers) {
-          if (!t.isImportSpecifier(specifier)) continue;
-          const binding = declaration.scope.getBinding(specifier.local.name);
-          if (!binding || !isWriteFreeImportAlias(binding)) continue;
-          const name = exportedName(specifier.imported);
-          const renderCx =
-            hasCssAttribute &&
-            name === "cx" &&
-            imports[source]?.includes(name) &&
-            !declaration.node.attributes?.length &&
-            !declaration.node.assertions?.length &&
-            binding.referencePaths.some(needsRenderCxSlot);
-          const liveRead =
-            !binding.constant &&
-            (imports[source]?.length ||
-              binding.referencePaths.some(readsRegisteredArgument));
-          if (!renderCx && !liveRead) continue;
-          const names = liveImports.get(id) ?? new Set<string>();
-          names.add(name);
-          liveImports.set(id, names);
-        }
-      }
-
+    let lastEagerProviderCall = -1;
     const consumedPaths = new Map<string, string[][]>();
     if (hasTargets)
       owner.program.traverse({
+        CallExpression(path) {
+          const start = path.node.start;
+          if (
+            start == null ||
+            start <= lastEagerProviderCall ||
+            !isEagerProgramExecution(path) ||
+            isIgnoredExtractionCall(path)
+          )
+            return;
+          const target = registeredCallee(path.get("callee"));
+          if (
+            target?.kind === "import" &&
+            resolvedSources.import[target.source]
+          )
+            lastEagerProviderCall = start;
+        },
         "ReferencedIdentifier|MemberExpression"(path: NodePath<t.Node>) {
           const reference = getModuleReference(path);
           if (!reference) return;
@@ -1952,6 +1944,67 @@ export function* analyzeExtractCalls(
           consumedPaths.set(id, paths);
         }
       });
+
+    // A local import alias can be constant even when its target is live. Ask
+    // for the selected ESM slot when a provider's prefix reads the binding
+    // directly into data. The invocation proof still checks the whole prefix.
+    function readsPrefixData(reference: NodePath): boolean {
+      if (
+        reference.node.end == null ||
+        reference.node.end > lastEagerProviderCall
+      )
+        return false;
+      let value = outerExpressionPath(reference);
+      while (value.parentPath) {
+        const parent = value.parentPath;
+        if (parent.isVariableDeclarator())
+          return value.key === "init" && isEagerProgramExecution(value);
+        if (
+          parent.isObjectProperty() &&
+          value.key === "value" &&
+          parent.parentPath.isObjectExpression()
+        )
+          value = outerExpressionPath(parent.parentPath);
+        else if (parent.isArrayExpression())
+          value = outerExpressionPath(parent);
+        else return false;
+      }
+      return false;
+    }
+
+    const liveImports = new Map<string, Set<string>>();
+    if (needsConsumerOrigins)
+      for (const declaration of liveImportDeclarations) {
+        const source = declaration.node.source.value;
+        const id = resolvedSources.import[source]!;
+        const plainImport =
+          !declaration.node.attributes?.length &&
+          !declaration.node.assertions?.length;
+        for (const specifier of declaration.node.specifiers) {
+          if (!t.isImportSpecifier(specifier)) continue;
+          const binding = declaration.scope.getBinding(specifier.local.name);
+          if (!binding || !isWriteFreeImportAlias(binding)) continue;
+          const name = exportedName(specifier.imported);
+          const renderCx =
+            hasCssAttribute &&
+            name === "cx" &&
+            imports[source]?.includes(name) &&
+            plainImport &&
+            binding.referencePaths.some(needsRenderCxSlot);
+          const liveRead =
+            !binding.constant &&
+            (imports[source]?.length ||
+              binding.referencePaths.some(readsRegisteredArgument));
+          const prefixRead =
+            lastEagerProviderCall >= 0 &&
+            plainImport &&
+            binding.referencePaths.some(readsPrefixData);
+          if (!renderCx && !liveRead && !prefixRead) continue;
+          const names = liveImports.get(id) ?? new Set<string>();
+          names.add(name);
+          liveImports.set(id, names);
+        }
+      }
 
     const exportOrigins: Record<
       string,

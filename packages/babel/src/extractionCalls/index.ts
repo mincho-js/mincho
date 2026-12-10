@@ -52,6 +52,8 @@ import type { Binding } from "@babel/traverse";
 import {
   buildEvaluationOwner,
   branchEvaluationFacts,
+  isEagerProgramExecution,
+  proveEvaluationOrder,
   type EvaluationProof,
   type EvaluationRequirements
 } from "./evaluation.js";
@@ -365,10 +367,11 @@ function isUnconditionalModuleCall(
   callee: NodePath<t.Node>,
   peer: NodePath<t.Node>,
   analysis: ReplayAnalysis,
-  replay: (value: NodePath<t.Node>) => EvaluationProof,
-  sharedValue: (value: NodePath<t.Node>) => EvaluationProof,
-  reference: NonNullable<EvaluationRequirements["reference"]>,
-  initializer?: NodePath<t.FunctionDeclaration>
+  requirements: EvaluationRequirements,
+  options?: {
+    initializer?: NodePath<t.Function>;
+    before?: (path: NodePath<t.Node>) => boolean;
+  }
 ): boolean {
   const invocation = callee.parentPath;
   if (
@@ -380,46 +383,36 @@ function isUnconditionalModuleCall(
     // Its component's runtime placement is not the operation's build phase;
     // captured bindings must still pass the actual sidecar capture plan.
     return hasExtractableBindings(invocation, analysis);
-  const enclosing = callee.parentPath?.findParent(
-    (parent) =>
-      parent.isFunction() ||
-      (parent.isCallExpression() && replay(parent) !== "unknown")
-  );
+  const { initializer, before } = options ?? {};
+  const enclosing = before
+    ? undefined
+    : callee.parentPath?.findParent(
+        (parent) =>
+          parent.isFunction() ||
+          (parent.isCallExpression() &&
+            requirements.replay(parent) !== "unknown")
+      );
   let insideReplayedCall = enclosing?.isCallExpression() === true;
-  const bindingValues = new Set<t.Node>();
-  const requirements: EvaluationRequirements = {
-    replay,
-    sharedValue,
-    reference,
-    primitiveBinding(identifier) {
-      return analysis.branches.proveBinding(
-        identifier,
-        requirements,
-        bindingValues,
-        true
-      );
-    },
-    binding(identifier: NodePath<t.Identifier>): EvaluationProof {
-      return analysis.branches.proveBinding(
-        identifier,
-        requirements,
-        bindingValues
-      );
-    }
-  };
 
   for (let child = callee.parentPath; child; child = child.parentPath) {
     const parent = child.parentPath;
     if (!parent) return false;
-    if (parent.isProgram() || (parent === initializer && child.key === "body"))
-      return true;
+    if (parent.isProgram())
+      return !before || child.getAllPrevSiblings().every(before);
+    if (parent === initializer && child.key === "body") return true;
     if (child === enclosing) insideReplayedCall = false;
 
     // Module declarations are scheduled by extractionBindings. Inside a
     // local initializer an earlier declarator must finish before this call.
     if (
+      ((!initializer || before) && parent.isVariableDeclaration()) ||
+      (before && parent.isBlockStatement() && child.listKey === "body")
+    ) {
+      if (before && !child.getAllPrevSiblings().every(before)) return false;
+      continue;
+    }
+    if (
       parent.isExpressionStatement() ||
-      (!initializer && parent.isVariableDeclaration()) ||
       parent.isExportNamedDeclaration() ||
       parent.isExportDefaultDeclaration() ||
       (parent.isVariableDeclarator() && child.key === "init")
@@ -463,97 +456,113 @@ function isUnconditionalModuleCall(
   return false;
 }
 
-/**
- * Export-only callbacks are deferred only across a closed initialization:
- * moving a call to a sidecar must not cross another dependency or observation
- * that can reenter the owner. The provider itself initializes before either
- * the original call or the sidecar call, including a provider-to-owner cycle.
- */
-function hasClosedProviderInitialization(
+function initializedProviderRead(
+  path: NodePath<t.Identifier>
+): EvaluationProof {
+  const binding = path.scope.getBinding(path.node.name);
+  if (!binding)
+    return ["undefined", "NaN", "Infinity"].includes(path.node.name)
+      ? "proven"
+      : "unknown";
+  return binding.kind === "var" ||
+    binding.path.isFunctionDeclaration() ||
+    binding.path.isImportNamespaceSpecifier() ||
+    isStableNamedImport(binding) ||
+    (binding.path.isVariableDeclarator() &&
+      initializedBefore(binding.path, path))
+    ? "proven"
+    : "unknown";
+}
+
+/** Static module dependencies execute before the owner body. Each proof
+ * checks the executable initializers and expressions at its own boundary. */
+function orderedProviderStatement(
+  path: NodePath<t.Node>,
+  declarator: (path: NodePath<t.VariableDeclarator>) => boolean,
+  evaluate: (value: NodePath<t.Node>) => boolean
+): boolean {
+  if (
+    !isRuntimeSourceReference(path) ||
+    path.isImportDeclaration() ||
+    path.isExportAllDeclaration() ||
+    path.isFunctionDeclaration()
+  )
+    return true;
+  if (path.isExportNamedDeclaration() || path.isExportDefaultDeclaration()) {
+    const value = path.get("declaration") as NodePath<t.Node | null>;
+    return (
+      !value.node ||
+      orderedProviderStatement(value as NodePath<t.Node>, declarator, evaluate)
+    );
+  }
+  if (path.isVariableDeclaration())
+    return (
+      ["const", "let", "var"].includes(path.node.kind) &&
+      path.get("declarations").every(declarator)
+    );
+  if (path.isVariableDeclarator()) return declarator(path);
+  return evaluate(path.isExpressionStatement() ? path.get("expression") : path);
+}
+
+function hasClosedProviderBody(
   program: NodePath<t.Program>,
   source: string,
-  initializer?: NodePath<t.CallExpression>,
-  afterInitialization?: NodePath<t.Statement>
+  initializer?: NodePath<t.CallExpression>
 ): boolean {
-  const expression = (path: NodePath<t.Node | null | undefined>): boolean => {
-    if (path.isIdentifier())
-      return (
-        path.scope.getBinding(path.node.name) !== undefined ||
-        ["undefined", "NaN", "Infinity"].includes(path.node.name)
-      );
-    if (
-      path.isStringLiteral() ||
-      path.isNumericLiteral() ||
-      path.isBooleanLiteral() ||
-      path.isNullLiteral() ||
-      path.isFunctionExpression() ||
-      path.isArrowFunctionExpression()
-    )
-      return true;
-    if (path.isObjectExpression())
-      return path
-        .get("properties")
-        .every((property) =>
-          property.isObjectProperty() && !property.node.computed
-            ? expression(property.get("value"))
-            : false
-        );
-    if (path.isArrayExpression())
-      return path
-        .get("elements")
-        .every((element) => (!element.node ? true : expression(element)));
-    if (path.isCallExpression()) {
-      if (initializer) return path === initializer;
+  const requirements: EvaluationRequirements = {
+    binding: initializedProviderRead,
+    replay(path) {
+      if (!path.isCallExpression()) return "unknown";
+      if (initializer) return path === initializer ? "proven" : "unknown";
       const reference = getModuleReference(path.get("callee"));
-      return (
-        reference?.kind === "import" &&
+      // Flat provider calls have their own invocation and order obligations.
+      // Other calls can observe shared state even through a different import.
+      return reference?.kind === "import" &&
         reference.source === source &&
-        path.get("arguments").every(expression)
-      );
+        reference.members.length === 1 &&
+        path.get("arguments").every(closedExpression)
+        ? "proven"
+        : "unknown";
     }
-    return false;
   };
-  const declaration = (path: NodePath<t.Node | null | undefined>): boolean => {
-    if (path.isFunctionDeclaration()) return true;
-    if (path.isVariableDeclaration())
-      return path.get("declarations").every((item) => {
-        const id = item.get("id");
-        if (!id.isIdentifier()) return false;
-        // A local function body can read a later module binding. Its single
-        // invocation, rather than the declaration's position, orders that read.
-        if (
-          initializer &&
-          !item.scope
-            .getBinding(id.node.name)
-            ?.referencePaths.every(
-              (read) =>
-                !read.isReferencedIdentifier() ||
-                read.parentPath.isExportSpecifier() ||
-                initializedBefore(
-                  item,
-                  read.getFunctionParent() ? initializer : read
-                )
+  function closedExpression(path: NodePath<t.Node>): boolean {
+    return proveEvaluationOrder(path, requirements) === "proven";
+  }
+  const declarator = (item: NodePath<t.VariableDeclarator>): boolean => {
+    const id = item.get("id");
+    if (!id.isIdentifier()) return false;
+    // A local function body can read a later module binding. Its single
+    // invocation, rather than the declaration's position, orders that read.
+    if (
+      initializer &&
+      !item.scope
+        .getBinding(id.node.name)
+        ?.referencePaths.every(
+          (read) =>
+            !read.isReferencedIdentifier() ||
+            read.parentPath.isExportSpecifier() ||
+            initializedBefore(
+              item,
+              read.getFunctionParent() ? initializer : read
             )
         )
-          return false;
-        const init = item.get("init");
-        return !init.node || expression(init);
-      });
-    return false;
-  };
-  const body = program.get("body");
-  const barrier = afterInitialization ? body.indexOf(afterInitialization) : -1;
-  if (afterInitialization && barrier < 0) return false;
-  return body.slice(barrier + 1).every((statement) => {
-    // Static imports and source reexports execute before a module const
-    // initializes, regardless of their textual position.
-    if (
-      afterInitialization &&
-      (statement.isImportDeclaration() ||
-        statement.isExportAllDeclaration() ||
-        (statement.isExportNamedDeclaration() && statement.node.source))
     )
-      return true;
+      return false;
+    const init = item.get("init");
+    return !init.node || (init.isExpression() && closedExpression(init));
+  };
+  return program
+    .get("body")
+    .every((statement) =>
+      orderedProviderStatement(statement, declarator, closedExpression)
+    );
+}
+
+function hasClosedProviderImports(
+  program: NodePath<t.Program>,
+  source: string
+): boolean {
+  return program.get("body").every((statement) => {
     if (statement.isImportDeclaration()) {
       if (statement.node.source.value === source) return true;
       // Previously proven calls have already moved to this same sidecar.
@@ -574,16 +583,12 @@ function hasClosedProviderInitialization(
         statement.node.specifiers[0].local.name === generatedCx.name
       );
     }
-    if (statement.isExportAllDeclaration())
-      return statement.node.source.value === source;
-    if (statement.isExportNamedDeclaration()) {
-      if (statement.node.source) return statement.node.source.value === source;
-      const value = statement.get("declaration");
-      return !value.node || declaration(value);
-    }
-    if (statement.isExportDefaultDeclaration())
-      return declaration(statement.get("declaration"));
-    return declaration(statement);
+    if (
+      statement.isExportAllDeclaration() ||
+      (statement.isExportNamedDeclaration() && statement.node.source)
+    )
+      return statement.node.source?.value === source;
+    return true;
   });
 }
 
@@ -591,35 +596,20 @@ function hasClosedProviderInitialization(
  * call executes its eager body once. The ordinary expression-order proof
  * still checks every step between a provider use and that body. */
 function directModuleInitializer(
-  fn: NodePath<t.Function>,
-  source: string
-): NodePath<t.FunctionDeclaration> | undefined {
+  fn: NodePath<t.Function>
+):
+  | { fn: NodePath<t.FunctionDeclaration>; call: NodePath<t.CallExpression> }
+  | undefined {
   if (
     !fn.isFunctionDeclaration() ||
     !fn.parentPath.isProgram() ||
     !fn.node.id ||
-    fn.node.async ||
-    fn.node.generator ||
     fn.node.params.length
   )
     return;
   const program = fn.parentPath;
-  const binding = program.scope.getOwnBinding(fn.node.id.name);
-  if (
-    !binding?.constant ||
-    binding.path !== fn ||
-    binding.referencePaths.length !== 1
-  )
-    return;
-  const [use] = binding.referencePaths;
-  const call = use?.parentPath;
-  if (
-    !call?.isCallExpression() ||
-    call.node.callee !== use.node ||
-    call.node.optional ||
-    call.node.arguments.length
-  )
-    return;
+  const call = eagerModuleInvocation(fn);
+  if (!call || call.node.arguments.length) return;
   const declarator = call.parentPath;
   if (
     !declarator.isVariableDeclarator() ||
@@ -638,9 +628,48 @@ function directModuleInitializer(
     )
   )
     return;
-  return hasClosedProviderInitialization(program, source, call)
+  return { fn, call };
+}
+
+/** Only a direct, single module call can supply the activation's order.
+ * A deferred function has no such site; an observed but unproven call stays in place. */
+function eagerModuleInvocation(
+  fn: NodePath<t.Function>
+): NodePath<t.CallExpression> | false | undefined {
+  const declaration = fn.isFunctionDeclaration()
     ? fn
-    : undefined;
+    : fn.key === "init" && fn.parentPath?.isVariableDeclarator()
+      ? fn.parentPath
+      : undefined;
+  const id = declaration?.node.id;
+  const binding =
+    declaration && t.isIdentifier(id)
+      ? declaration.parentPath.scope.getBinding(id.name)
+      : undefined;
+  for (const use of binding?.referencePaths ?? [fn]) {
+    const call = use.parentPath;
+    if (
+      !(call?.isCallExpression() || call?.isOptionalCallExpression()) ||
+      call.node.callee !== use.node ||
+      !isEagerProgramExecution(call)
+    )
+      continue;
+    if (
+      !call.isCallExpression() ||
+      call.node.optional ||
+      fn.node.async ||
+      fn.node.generator ||
+      !fn.node.params.every((param) => t.isIdentifier(param)) ||
+      (binding &&
+        (binding.path !== declaration ||
+          !binding.constant ||
+          binding.referencePaths.length !== 1)) ||
+      (declaration?.isVariableDeclarator() &&
+        !initializedBefore(declaration, call))
+    )
+      return false;
+    return call;
+  }
 }
 
 /** A local callable can own build work only if it has a reachable use.
@@ -787,11 +816,8 @@ function proveExtractionReference(
       ? localInvocationsShareState(selectedLocal)
       : members.length === 1)
   ) {
-    const closedInitialization =
-      staticScope &&
-      target?.kind === "import" &&
-      source !== undefined &&
-      hasClosedProviderInitialization(program, source);
+    let closedBody: boolean | undefined;
+    let closedImports: boolean | undefined;
     program.traverse({
       "CallExpression|OptionalCallExpression"(call) {
         if (analysis.branches.isUnexecuted(call)) return;
@@ -820,12 +846,14 @@ function proveExtractionReference(
           staticScope &&
           source &&
           target?.kind === "import" &&
-          isDeferredProviderInvocation(call)
+          isDeferredProviderInvocation(call) &&
+          (closedBody ??= hasClosedProviderBody(program, source))
         ) {
-          if (closedInitialization) return;
-          // Evaluation of a direct const argument must finish before the
-          // invocation. Reentry during imports or earlier initializers can
-          // never invoke this sibling with an uninitialized argument.
+          if ((closedImports ??= hasClosedProviderImports(program, source)))
+            return;
+          // During static dependency evaluation this direct const argument
+          // is still uninitialized. It orders the deferred invocation, while
+          // closedBody proves the effects crossed by moving the selected call.
           if (
             call.isCallExpression() &&
             call.get("arguments").some((argument) => {
@@ -850,15 +878,7 @@ function proveExtractionReference(
                 declaration.parentPath.isExportNamedDeclaration()
                   ? declaration.parentPath
                   : declaration;
-              return (
-                statement.parentPath === program &&
-                hasClosedProviderInitialization(
-                  program,
-                  source,
-                  undefined,
-                  statement
-                )
-              );
+              return statement.parentPath === program;
             })
           )
             return;
@@ -1058,6 +1078,28 @@ function proveExtractionReference(
     }
     return publicationReferences.has(path.node) ? "proven" : "unknown";
   };
+  const bindingValues = new Set<t.Node>();
+  const orderRequirements: EvaluationRequirements = {
+    replay: isReplayedValue,
+    sharedValue: isSharedValue,
+    reference: referenceFormation,
+    primitiveBinding(identifier) {
+      return analysis.branches.proveBinding(
+        identifier,
+        orderRequirements,
+        bindingValues,
+        true
+      );
+    },
+    binding(identifier: NodePath<t.Identifier>): EvaluationProof {
+      return analysis.branches.proveBinding(
+        identifier,
+        orderRequirements,
+        bindingValues
+      );
+    }
+  };
+
   const argumentConsumers = new Set<t.Node>();
   let moduleSuspensions: Array<number | null | undefined> | undefined;
 
@@ -1179,11 +1221,14 @@ function proveExtractionReference(
     )
       return;
     if (initializer === undefined) {
-      initializer = providerInvocations.every(
-        (use) => use.getFunctionParent() === fn
-      )
-        ? (directModuleInitializer(fn, source) ?? null)
-        : null;
+      const activation = directModuleInitializer(fn);
+      initializer =
+        activation &&
+        providerInvocations.every((use) => use.getFunctionParent() === fn) &&
+        hasClosedProviderImports(program, source) &&
+        hasClosedProviderBody(program, source, activation.call)
+          ? activation.fn
+          : null;
     }
     return initializer ?? undefined;
   };
@@ -1367,19 +1412,15 @@ function proveExtractionReference(
               callee,
               sibling,
               analysis,
-              isReplayedValue,
-              isSharedValue,
-              referenceFormation,
-              body
+              orderRequirements,
+              { initializer: body }
             ) ||
             !isUnconditionalModuleCall(
               sibling,
               callee,
               analysis,
-              isReplayedValue,
-              isSharedValue,
-              referenceFormation,
-              body
+              orderRequirements,
+              { initializer: body }
             ) ||
             crossesModuleSuspension(sibling)
           )
@@ -1587,6 +1628,7 @@ function proveExtractionReference(
       );
       // This token exists only for this replay proof. Opaque producers in the
       // same group can share any result; none receives a fresh identity.
+      const inertCapturedCalls = new Set<t.CallExpression>();
       const replayGroupIdentity = {};
       // A runtime observation boundary conditional on enforced publication,
       // not physical freshness. Artifacts may share hidden runtime state. This
@@ -2021,21 +2063,24 @@ function proveExtractionReference(
                               declaration.node.id.name
                             )
                           : undefined;
+                      const capturedInert =
+                        metadata?.inertInvocations?.[
+                          JSON.stringify(members)
+                        ] === "call" &&
+                        producerBinding !== undefined &&
+                        capturedBindings.has(producerBinding);
                       if (
                         shape &&
                         buildOnlyUse(value) &&
-                        ((metadata?.inertInvocations?.[
-                          JSON.stringify(members)
-                        ] === "call" &&
-                          producerBinding !== undefined &&
-                          capturedBindings.has(producerBinding)) ||
-                          isReplayedValue(value) !== "unknown")
-                      )
+                        (capturedInert || isReplayedValue(value) !== "unknown")
+                      ) {
+                        if (capturedInert) inertCapturedCalls.add(value.node);
                         return {
                           kind: "closed-own-allocation",
                           identity: value.node,
                           shape
                         };
+                      }
                     }
                     const proof = proveAuthoringCallSite(value, (use, role) =>
                       isRegisteredCall(use, role, capturedFunctions, ownedCalls)
@@ -2099,6 +2144,142 @@ function proveExtractionReference(
       for (const [producer, name] of consumedImportCalls)
         if (!capturedOwnerCandidates.has(producer))
           return { ...reference, unsafe: `Reassigned binding ${name}` };
+      // A flat imported producer can observe state shared with any module.
+      // Its move crosses the owner's evaluation prefix even without a peer.
+      const fn = call.getFunctionParent();
+      const flatProvider =
+        reference.kind === "import" &&
+        reference.members.length === 1 &&
+        call.node.extra?.minchoEvaluationOwner !== "build";
+      const activation =
+        flatProvider && fn ? eagerModuleInvocation(fn) : undefined;
+      if (flatProvider && (!fn || activation !== undefined)) {
+        if (activation === false)
+          return { ...reference, unsafe: "Unproven module activation" };
+        const terminalOutput = (value: NodePath<t.Node>): boolean => {
+          if (isSharedValue(value) === "proven") return true;
+          if (value.isIdentifier()) {
+            const binding = value.scope.getBinding(value.node.name);
+            if (
+              !binding?.constant ||
+              !binding.path.isVariableDeclarator() ||
+              !initializedBefore(binding.path, value)
+            )
+              return false;
+            const init = binding.path.get("init");
+            if (!init.isExpression()) return false;
+            value = init;
+          }
+          return (
+            isSharedValue(value) === "proven" ||
+            (value.isCallExpression() && proveTerminalPublication(value))
+          );
+        };
+        const requirements: EvaluationRequirements = {
+          replay(value) {
+            if (
+              value.isCallExpression() &&
+              (inertCapturedCalls.has(value.node) ||
+                capturedOwnerCandidates.has(value.node) ||
+                isCommittedCapturedAuthoringOwner(value))
+            )
+              return "proven";
+            return isReplayedValue(value);
+          },
+          binding: initializedProviderRead,
+          reference: referenceFormation
+        };
+        const ordered = (value: NodePath<t.Node>): boolean =>
+          proveEvaluationOrder(value, requirements) !== "unknown";
+        const declarator = (path: NodePath<t.VariableDeclarator>): boolean => {
+          const init = path.get("init");
+          if (!init.isExpression()) return !init.node;
+          const id = path.get("id");
+          if (id.isIdentifier()) {
+            const binding = path.scope.getBinding(id.node.name);
+            const imported =
+              init.isIdentifier() && init.scope.getBinding(init.node.name);
+            return (
+              !!(
+                binding &&
+                capturedBindings.has(binding) &&
+                imported &&
+                isWriteFreeImportAlias(imported)
+              ) || ordered(init)
+            );
+          }
+          const pattern = () =>
+            analysis.everyPattern(
+              id,
+              (expression) =>
+                !expression.node || ordered(expression as NodePath<t.Node>),
+              init.node
+            );
+          if (ordered(init) && pattern()) return true;
+          // Only the scheduler's terminal, plain destructured publication may
+          // project an opaque result. A standalone read has no such owner.
+          const outputs = publicationBindings(path);
+          if (!outputs || hasBuildConsumer(outputs)) return false;
+          return (
+            terminalOutput(init) ||
+            (init.isObjectExpression() &&
+              pattern() &&
+              init.get("properties").every((property) => {
+                if (!property.isObjectProperty() || property.node.computed)
+                  return false;
+                const value = property.get("value");
+                return (
+                  ordered(value) ||
+                  (value.isMemberExpression({ computed: false }) &&
+                    terminalOutput(value.get("object")))
+                );
+              }))
+          );
+        };
+        const before = (path: NodePath<t.Node>): boolean => {
+          if (path.isIfStatement()) {
+            // The branch plan evaluates the test first. A selected expression
+            // statement then has the same order obligations as a top-level one.
+            const [, branch] = analysis.branches.plan(path).operands;
+            if (
+              branch?.execution === "eager" &&
+              branch.path.isExpressionStatement()
+            )
+              return (
+                ordered(path.get("test")) &&
+                ordered(branch.path.get("expression"))
+              );
+          }
+          return (
+            (path.isExpressionStatement() &&
+              bindingPlan.writeStatements.has(path)) ||
+            orderedProviderStatement(path, declarator, ordered)
+          );
+        };
+        if (
+          !isUnconditionalModuleCall(
+            candidate,
+            candidate,
+            analysis,
+            requirements,
+            { before, initializer: fn ?? undefined }
+          ) ||
+          (activation &&
+            (!ordered(activation.get("callee")) ||
+              !activation.get("arguments").every(ordered) ||
+              !isUnconditionalModuleCall(
+                activation.get("callee"),
+                candidate,
+                analysis,
+                requirements,
+                { before }
+              )))
+        )
+          return {
+            ...reference,
+            unsafe: "Unproven provider evaluation prefix"
+          };
+      }
     } finally {
       argumentConsumers.delete(candidate.node);
     }

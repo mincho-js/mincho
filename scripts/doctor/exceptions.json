@@ -2660,6 +2660,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "babel-native-provider-order-package-fixture",
+    "file": "packages/babel/src/extractionCalls.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "resolution === \"relative\" ? root : join(root, \"node_modules\", preset);",
+    "count": 1,
+    "reason": "The isolated fixture builds a native Node package layout to compare packaged and relative ESM initialization order; it verifies both imports with require.resolve.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "babel-native-live-cx-tsx-fixture",
     "file": "packages/babel/src/jsxCssProp/runtimeLiveCx.test.ts",
     "type": "warning",

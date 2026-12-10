@@ -8,10 +8,16 @@ import {
   writeFileSync
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { transformSync } from "@babel/core";
 import { mincho$ } from "@mincho-js/css";
+import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
+import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
+import { transformCss } from "@vanilla-extract/css/transformCss";
 import { transformSync as transformModule } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { analyzeExtractCalls } from "./extractionCalls/analysis.js";
@@ -3756,6 +3762,155 @@ describe("published preset results", () => {
     expect((app.render as () => unknown)()).toEqual([1, 2, "blue"]);
     expect(events).toEqual(["red", "red", "blue"]);
   });
+
+  it.each([
+    ["relative", true, true, "statement"],
+    ["package", false, true, "statement"],
+    ["package", true, true, "statement"],
+    ["relative", true, false, "statement"],
+    ["package", false, false, "statement"],
+    ["package", true, false, "statement"],
+    ["package", false, false, "declarator"],
+    ["package", true, false, "declarator"],
+    ["package", false, false, "argument"],
+    ["package", true, false, "argument"],
+    ["package", false, false, "module initializer"],
+    ["package", true, false, "module initializer"],
+    ["package", false, false, "IIFE"],
+    ["package", true, false, "IIFE"],
+    ["package", false, false, "helper argument"],
+    ["package", true, false, "helper argument"],
+    ["package", true, false, "published getter"],
+    ["package", true, false, "after"]
+  ] as const)(
+    "preserves the rendered provider color across owner initialization (%s, touch=%s, merge=%s, %s)",
+    (resolution, touch, merge, position) => {
+      const preset =
+        resolution === "relative" ? "./preset.mjs" : "order-preset";
+      const effects =
+        resolution === "relative" ? "./effects.mjs" : "order-preset/effects";
+      const names = merge ? ["css", "cx"] : ["css"];
+      if (position === "published getter") names.push("getPalette");
+      const cssCall = 'css({ display: "block" })';
+      const precedingValue = touch ? "touch()" : "0";
+      const owner = {
+        statement: `${touch ? "touch();" : ""} export const label = ${cssCall};`,
+        declarator: `export const first = ${precedingValue}, label = ${cssCall};`,
+        argument: `export const label = ((first, value) => value)(${precedingValue}, ${cssCall});`,
+        "module initializer": `function makeLabel() { return ${cssCall}; }
+          ${touch ? "touch();" : ""} export const label = makeLabel();`,
+        IIFE: `${touch ? "touch();" : ""} export const label = (() => ${cssCall})();`,
+        "helper argument": `function makeLabel(first) { return ${cssCall}; }
+          export const label = makeLabel(${precedingValue});`,
+        "published getter": `const colors = getPalette(); colors.current; export const label = ${cssCall};`,
+        after: `export const label = ${cssCall}; touch();`
+      }[position];
+      const source = `import { ${names.join(", ")} } from "${preset}";
+        import { touch } from "${effects}";
+        ${owner}
+        export function view(other) { return ${merge ? "cx(label, other)" : 'label + " " + other'}; }`;
+      // The temporary consumer uses the workspace's actual CSS implementation.
+      const cssModule = pathToFileURL(
+        createRequire(import.meta.url).resolve("@mincho-js/css")
+      ).href;
+      const files = {
+        "cell.mjs": `export const palette = { color: "red" };
+          export const events = [];`,
+        "effects.mjs": `import { palette, events } from "./cell.mjs";
+          export function touch() { events.push("touch"); palette.color = "blue"; }`,
+        "preset.mjs": `import { palette } from "./cell.mjs";
+          import mincho from ${JSON.stringify(cssModule)};
+          export function css(rule) { return mincho.css({ ...rule, color: palette.color }); }
+          export function cx(label, other) { return mincho.cx(label, other); }`
+      };
+      if (position === "published getter") {
+        files["preset.mjs"] += `
+          import { touch } from "./effects.mjs";
+          export function getPalette() {
+            return { get current() { touch(); return palette.color; } };
+          }`;
+      }
+      const observe = (transformed: boolean) => {
+        const root = mkdtempSync(join(tmpdir(), "mincho-provider-order-"));
+        roots.push(root);
+        const directory =
+          resolution === "relative" ? root : join(root, "node_modules", preset);
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(
+          join(directory, "package.json"),
+          JSON.stringify({
+            name: "order-preset",
+            exports: { ".": "./preset.mjs", "./effects": "./effects.mjs" }
+          })
+        );
+        for (const [file, contents] of Object.entries(files))
+          writeFileSync(join(directory, file), contents);
+        const filename = join(root, "entry.mjs");
+        const load = createRequire(filename);
+        expect(load.resolve(preset)).toBe(join(directory, "preset.mjs"));
+        expect(load.resolve(effects)).toBe(join(directory, "effects.mjs"));
+        writeFileSync(filename, source);
+        if (transformed) {
+          const { code, result } = babelTransform(
+            source,
+            { extractCalls: { [preset]: names } },
+            { root, filename }
+          );
+          if (!touch || position === "after")
+            expect(result[1]).toContain("css(");
+          writeFileSync(join(root, "sheet.mjs"), result[1]);
+          // Resolve the virtual sidecar as a sibling of its owner.
+          writeFileSync(
+            filename,
+            code.replace(JSON.stringify(result[0]), '"./sheet.mjs"')
+          );
+        }
+        const events: string[] = load(join(directory, "cell.mjs")).events;
+        const rules: Parameters<typeof transformCss>[0]["cssObjs"] = [];
+        setAdapter({
+          appendCss(block) {
+            if (block.type === "local") {
+              rules.push(block);
+              events.push(`css ${block.rule.color}`);
+            }
+          },
+          registerClassName() {},
+          registerComposition() {},
+          markCompositionUsed() {},
+          onEndFileScope() {},
+          getIdentOption: () => "short"
+        });
+        setFileScope("owner.css.ts", "provider-order");
+        try {
+          const { label, view } = load(filename);
+          const classes = view("extra").split(/\s+/);
+          const css = transformCss({
+            localClassNames: [label],
+            composedClassLists: [],
+            cssObjs: rules.filter(
+              (rule) => rule.type === "local" && classes.includes(rule.selector)
+            )
+          }).join("\n");
+          return { events, label, classes, css };
+        } finally {
+          endFileScope();
+          removeAdapter();
+        }
+      };
+      const authored = observe(false);
+      const actual = observe(true);
+      const color = touch && position !== "after" ? "blue" : "red";
+      expect(authored.events).toEqual([
+        ...(color === "blue" ? ["touch"] : []),
+        `css ${color}`,
+        ...(position === "after" ? ["touch"] : [])
+      ]);
+      expect(authored.classes).toEqual([authored.label, "extra"]);
+      expect(authored.css).toContain(`.${authored.label} {`);
+      expect(authored.css).toContain(`color: ${color};`);
+      expect(actual).toEqual(authored);
+    }
+  );
 
   it.each([false, true])(
     "orders render calls after the required module binding, later effect=%s",
