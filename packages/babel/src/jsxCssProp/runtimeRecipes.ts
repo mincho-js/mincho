@@ -21,6 +21,7 @@ import {
   getModuleReference,
   isProvenModuleDataRead,
   isProvenPrimitiveImport,
+  isStableNamedImport,
   staticMemberName
 } from "../commonjs/bindings.js";
 import {
@@ -96,8 +97,9 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
       // registration identifies the export, not independence from its this.
       // A CommonJS binding also must retain its original require condition;
       // the runtime capture below is emitted with an ESM import.
-      if (!callee.isExpression() || !unwrapCxArgument(callee).isIdentifier())
-        return;
+      if (!callee.isExpression()) return;
+      const identifier = unwrapCxArgument(callee);
+      if (!identifier.isIdentifier()) return;
       const reference = getModuleReference(callee);
       if (
         reference?.kind === "import" &&
@@ -116,7 +118,11 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
         canCaptureExtractionCallable(callee)
       ) {
         retainRuntimeInvocation(call.node);
-        captures.push({ callee, source: reference.source });
+        // mincho$ evaluates its callback in the sidecar. Keep the authored
+        // read at the call unless the producer's binding is known to be stable.
+        const binding = identifier.scope.getBinding(identifier.node.name);
+        if (binding && isStableNamedImport(binding))
+          captures.push({ callee, source: reference.source });
       }
     }
   });
