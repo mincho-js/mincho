@@ -256,6 +256,50 @@ describe("native library CSS in one Vite application build", () => {
     }
   );
 
+  it.each(["before", "after", "foreign"])(
+    "checks installed style provider order with a repeated import (%s)",
+    async (mode) => {
+      const root = await fixture({
+        "ink.js":
+          'import { style } from "@vanilla-extract/css"; export function ink(rule) { return style(rule); }',
+        "observe.js": 'console.log("observed");',
+        "entry.js": [
+          mode === "after" ? "" : 'import "./ink.js";',
+          'import { ink } from "./ink.js";',
+          mode === "after" ? 'import "./ink.js";' : "",
+          mode === "foreign" ? 'import "./observe.js";' : "",
+          'export const label = ink({ color: "orchid" });'
+        ].join("\n")
+      });
+      const build = compile(root, {
+        format: "cjs",
+        analysis: "inline",
+        extractCalls: { "./ink.js": ["ink"] }
+      });
+      if (mode === "foreign") {
+        await expect(build).rejects.toThrow(
+          /build-time provider.*initialization order/
+        );
+        return;
+      }
+
+      const output = await build;
+      const entry = chunks(output).find((chunk) => chunk.isEntry)!;
+      const [sheet] = cssAssets(output);
+      expect(cssReferences(entry)).toEqual([sheet!.fileName]);
+      const module = { exports: {} as { label: string } };
+      runInNewContext(entry.code, {
+        module,
+        exports: module.exports,
+        process: { env: { NODE_ENV: "production" } },
+        require: (id: string) => expect(id).toMatch(/\.css$/)
+      });
+      expect(String(sheet!.source).trim()).toBe(
+        `.${module.exports.label} {\n  color: orchid;\n}`
+      );
+    }
+  );
+
   it.each(
     [false, true].flatMap((vanilla) =>
       ["ts", "cjs"].map((extension) => [vanilla, extension] as const)

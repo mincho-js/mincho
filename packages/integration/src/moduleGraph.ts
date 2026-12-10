@@ -40,11 +40,12 @@ export async function driveModuleGraph<T>(
         | { kind: "conflicting-resolution"; id: string };
 
       if (request.kind === "resolve") {
+        const kind = request.mode ?? "import";
         if (provider) {
           const resolved = await provider.resolve(
             request.importer,
             request.source,
-            { kind: request.mode ?? "import" }
+            { kind }
           );
           for (const file of resolved?.watchFiles ?? []) watchFiles.add(file);
 
@@ -88,7 +89,8 @@ export async function driveModuleGraph<T>(
         } else {
           value = internalResolveExtractCallsFile(
             request.importer,
-            request.source
+            request.source,
+            kind
           );
         }
       } else if (request.kind === "token-reference") {
@@ -113,11 +115,15 @@ export async function driveModuleGraph<T>(
         }
         const runtime =
           request.purpose === "consumer-runtime"
-            ? request.bindingSlotsOnly
+            ? request.registrationOrder
               ? await runtimeSource?.(loadKey ?? request.id, {
-                  purpose: "registered-binding-slots"
+                  purpose: "registered-order"
                 })
-              : await runtimeSource?.(loadKey ?? request.id)
+              : request.bindingSlotsOnly
+                ? await runtimeSource?.(loadKey ?? request.id, {
+                    purpose: "registered-binding-slots"
+                  })
+                : await runtimeSource?.(loadKey ?? request.id)
             : undefined;
 
         for (const file of runtime?.watchFiles ?? []) watchFiles.add(file);

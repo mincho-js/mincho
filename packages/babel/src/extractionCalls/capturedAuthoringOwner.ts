@@ -16,7 +16,7 @@ export interface CapturedAuthoringOwner {
 // Creation-only evaluation is insufficient for closures: their free captures
 // may pull effectful initializers into the sidecar. Keep this new receipt's
 // auxiliary data closed and literal; existing broader proofs remain separate.
-function closedData(node: t.Node): boolean {
+export function closedData(node: t.Node): boolean {
   if (
     t.isStringLiteral(node) ||
     t.isNumericLiteral(node) ||
