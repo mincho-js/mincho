@@ -36,11 +36,15 @@ import { internalStripStaticCssEvalRequestQuery } from "./staticCssEvalUtils.js"
 type ResolverOptions = Pick<
   CompileOptions,
   | "cwd"
+  | "define"
   | "esbuild"
   | "externals"
   | "filePath"
   | "format"
   | "loader"
+  | "plugins"
+  | "resolveHostPackage"
+  | "resolveOnlyBundled"
   | "readFile"
   | "readFileBytes"
 > & {
@@ -117,9 +121,21 @@ function preservesImportAttributes(
 export function compilationResolutionOptions(
   options: ResolverOptions
 ): BuildOptions {
+  // Standalone CommonJS and external SSR packages have a Node consumer. The implicit
+  // "module" condition otherwise wins before both import and require. An SDK
+  // or an explicit host mapping supplies a bundler resolution contract.
+  const launch =
+    !options.esbuild &&
+    (options.resolveOnlyBundled ||
+      (!options.plugins?.length && !options.resolveHostPackage)) &&
+    !options.resolvedImports &&
+    options.format !== "esm"
+      ? nodeLaunch()
+      : undefined;
   return {
     absWorkingDir: options.cwd ?? process.cwd(),
     platform: "node",
+    ...(launch?.known && { conditions: launch.conditions }),
     // Preserve unspecified native defaults if a wrapper changes the platform.
     ...(options.format || isNativeChildCompiler(options)
       ? { format: options.format ?? "cjs" }
@@ -129,6 +145,7 @@ export function compilationResolutionOptions(
       "@mincho-js/css",
       ...(options.externals ?? [])
     ],
+    ...(options.define && { define: options.define }),
     alias: options.alias,
     loader: options.loader
   };
@@ -1257,6 +1274,66 @@ export async function babelChildSelection(
   };
 }
 
+function standaloneRolePlugin(options: ResolverOptions): Plugin[] {
+  if (
+    options.esbuild ||
+    options.resolveHostPackage ||
+    options.resolveOnlyBundled ||
+    options.plugins?.length ||
+    options.format === "esm"
+  )
+    return [];
+  return [
+    {
+      name: "mincho:bundled-variant-role",
+      setup(build) {
+        const conditions = build.initialOptions.conditions;
+        if (!conditions || conditions.includes("module")) return;
+        // A bundled recipe imports its own private implementation with the
+        // bundler's module condition. Public Node import/require edges retain
+        // the launch conditions of their runtime consumer.
+        build.onResolve(
+          { filter: /^#mincho-variant-role$/, namespace: "file" },
+          async (args) => {
+            const manifest = await issuerPackageManifest(
+              args.importer,
+              "@mincho-js/css"
+            );
+            if (!manifest || !args.importer.startsWith(dirname(manifest) + sep))
+              return;
+            const resolver = localGraphResolver({
+              ...build.initialOptions,
+              conditions: [...conditions, "module"]
+            });
+            try {
+              const selected = await resolver.select(
+                args.path,
+                args.importer,
+                args.kind,
+                args.with
+              );
+              if (
+                !selected.errors.length &&
+                !selected.external &&
+                selected.namespace === "file" &&
+                selected.path.startsWith(dirname(manifest) + sep)
+              ) {
+                return {
+                  path: selected.path,
+                  suffix: selected.suffix,
+                  sideEffects: selected.sideEffects
+                };
+              }
+            } finally {
+              await resolver.dispose();
+            }
+          }
+        );
+      }
+    }
+  ];
+}
+
 export function resolvedImportPlugin(
   options: ResolverOptions,
   officialFileScope?: (args: OnResolveArgs) => OnResolveResult | undefined,
@@ -1276,7 +1353,7 @@ export function resolvedImportPlugin(
   hostHook?: (kind: "resolve" | "load", path: string) => boolean,
   isOfficialInject?: (path: string) => boolean
 ): Plugin[] {
-  if (!options.resolvedImports) return [];
+  if (!options.resolvedImports) return standaloneRolePlugin(options);
   let launchOptions: ReturnType<typeof nodeLaunch> | undefined;
   async function prepareInputs(
     files: ReadonlyMap<string, string | null | undefined>

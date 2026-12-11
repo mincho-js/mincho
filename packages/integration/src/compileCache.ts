@@ -19,6 +19,7 @@ import { currentCompilationExecution } from "./compilationExecution.js";
 import { cacheDigest } from "./compilationCache.js";
 import { recordCompilationDiagnostic } from "./diagnostics.js";
 import {
+  compilationResolutionOptions,
   isNativeChildCompiler,
   issuerPnpApi,
   localGraphResolver,
@@ -48,12 +49,14 @@ type Compiled = {
   source: string;
   watchFiles: string[];
   watchDirs?: string[];
-  externalWatches?: string[];
+  pluginWatchFiles?: string[];
   cssScopeOrigins: CssScopeOrigin[];
   resolutions?: CompileResolutionManifest;
+  consultedHost?: boolean;
 };
 
-type TsconfigRoot = { file: string } | { directory: string };
+type TsconfigRoot =
+  { file: string; parents?: string[] } | { directory: string };
 type TsconfigContext = Pick<
   BuildOptions,
   "absWorkingDir" | "platform" | "conditions" | "preserveSymlinks"
@@ -128,9 +131,9 @@ export async function cachedCompile(
         result = await run(true);
       } else result = accepted;
     } else result = await run();
-    if (result.externalWatches?.length)
+    if (result.pluginWatchFiles?.length)
       result.watchFiles = [
-        ...new Set([...result.watchFiles, ...result.externalWatches])
+        ...new Set([...result.watchFiles, ...result.pluginWatchFiles])
       ];
     if (result.resolutions?.records.length)
       inputs.observeResolutions(async () =>
@@ -226,6 +229,7 @@ async function compileWithInputs(
   const babelDisk = inputs.hasCallerReader ? new CompilationInputs() : inputs;
   const configurations = new Map<string, string | null>();
   const observed = new Map<string, string | null>();
+  const tsconfigInputs = new Map<string, string | null>();
   const callerReads: Array<{
     file: string;
     reader: "readFile" | "readFileBytes";
@@ -590,9 +594,11 @@ async function compileWithInputs(
         }
       }
     }
+    let implicitWithoutBabel = false;
     async function tsconfigChain(root: TsconfigRoot, context: TsconfigContext) {
       const files: ConfigInputs = new Map();
       const targets = new Map<string, string>();
+      let inherits = false;
 
       async function probe(file: string) {
         const input = await babelDisk.probeFile(file);
@@ -627,9 +633,15 @@ async function compileWithInputs(
             file = physical;
           }
         }
-        for (const request of tsconfigParents(
-          Buffer.from(bytes).toString("utf8")
-        )) {
+        await includeParents(
+          file,
+          tsconfigParents(Buffer.from(bytes).toString("utf8"))
+        );
+        return true;
+      }
+      async function includeParents(file: string, parents: string[]) {
+        for (const request of parents) {
+          inherits = true;
           if (request === "." || request === "..") {
             await include(resolve(dirname(file), request, "tsconfig.json"));
           } else if (isAbsolute(request) || /^\.{1,2}[/\\]/.test(request)) {
@@ -638,7 +650,6 @@ async function compileWithInputs(
             await includePackage(file, request);
           }
         }
-        return true;
       }
       async function includeWithExtension(file: string) {
         return (await include(file)) || (await include(file + ".json"));
@@ -786,7 +797,10 @@ async function compileWithInputs(
             return;
         }
       }
-      if ("file" in root) await include(root.file);
+      if ("file" in root) {
+        if (root.parents) await includeParents(root.file, root.parents);
+        else await include(root.file);
+      }
       // Native skips implicit project config lookup for installed dependencies.
       else if (!root.directory.split(sep).includes("node_modules")) {
         for (let dir = root.directory; ; dir = dirname(dir)) {
@@ -799,6 +813,9 @@ async function compileWithInputs(
         }
       }
       return (timing: "before-resolution" | "watch-only") => {
+        // Ordinary compilation already fingerprints nearest tsconfig candidates.
+        // Only an inherited configuration adds a new physical input here.
+        if (implicitWithoutBabel && !inherits) return;
         if (timing === "before-resolution")
           for (const [file, physical] of targets)
             inputs.observeFileRevision(
@@ -807,7 +824,20 @@ async function compileWithInputs(
                 (await realpath(file).catch(() => undefined)) === physical
             );
         for (const [path, digest] of files) {
-          nativeDataWatches.add(path);
+          if (
+            !implicitWithoutBabel ||
+            typeof digest === "string" ||
+            typeof digest === "function"
+          )
+            nativeDataWatches.add(path);
+          if (collectForReuse) {
+            if (
+              timing === "watch-only" ||
+              (typeof digest !== "string" && digest !== null)
+            )
+              cacheable = false;
+            else tsconfigInputs.set(path, digest);
+          }
           if (timing === "before-resolution") {
             if (typeof digest === "function")
               inputs.observeFileRevision(path, digest);
@@ -827,13 +857,35 @@ async function compileWithInputs(
       };
     }
     async function configureTsconfig(child: BuildOptions) {
-      if (
-        child.tsconfigRaw !== undefined ||
-        (!externalBabel && !child.tsconfig)
-      )
-        return;
       const { absWorkingDir, platform, conditions, preserveSymlinks } = child;
       const context = { absWorkingDir, platform, conditions, preserveSymlinks };
+      if (child.tsconfigRaw !== undefined) {
+        const raw = child.tsconfigRaw;
+        const field =
+          typeof raw === "object" && raw
+            ? Object.getOwnPropertyDescriptor(raw, "extends")?.value
+            : undefined;
+        const parents =
+          typeof raw === "string"
+            ? tsconfigParents(raw)
+            : typeof field === "string"
+              ? [field]
+              : Array.isArray(field)
+                ? field.filter(
+                    (value): value is string => typeof value === "string"
+                  )
+                : [];
+        if (parents.length) {
+          const file = await explicitTsconfigFile(
+            "<tsconfig.json>",
+            absWorkingDir
+          );
+          const receipt = await tsconfigChain({ file, parents }, context);
+          receipt("before-resolution");
+        }
+        return;
+      }
+      implicitWithoutBabel = !externalBabel && !child.tsconfig;
       if (child.tsconfig) {
         const file = await explicitTsconfigFile(child.tsconfig, absWorkingDir);
         const receipt = await tsconfigChain({ file }, context);
@@ -991,9 +1043,7 @@ async function compileWithInputs(
       },
       {
         readOwnedFile,
-        ...((externalBabel ||
-          plugins.some((plugin) => plugin !== cacheBridge?.plugin)) &&
-          isNativeChildCompiler(options) && { configureTsconfig }),
+        ...(isNativeChildCompiler(options) && { configureTsconfig }),
         prepareConfig,
         async readReceiptEvidence(file) {
           // Sharing a store is optional. Adopt the snapshot only if its bytes
@@ -1261,7 +1311,7 @@ async function compileWithInputs(
 
   const cwd = options.cwd ?? process.cwd();
   // Older entries may contain a different child grammar or module identity.
-  const key = `compile-v32-mapped-child-selection:${cacheDigest(
+  const key = `compile-v36-host-inputs:${cacheDigest(
     JSON.stringify([
       "host-selected-runtime-with-issued-receipts-v1",
       options.format ?? "cjs",
@@ -1276,6 +1326,11 @@ async function compileWithInputs(
       options.loader,
       options.parserPlugins,
       options.alias,
+      options.define,
+      options.defineSource,
+      Boolean(options.resolveHostPackage),
+      Boolean(options.resolveOnlyBundled),
+      compilationResolutionOptions(options).conditions,
       options.resolvedImports,
       options.dependencyGraph,
       options.staticStyles,
@@ -1293,6 +1348,8 @@ async function compileWithInputs(
         collectForReuse = true;
         const compiled = await compileObserved();
 
+        // A native resolver replay cannot establish the application's selection.
+        if (compiled.consultedHost) cacheable = false;
         const bridge = attemptReceipt;
 
         for (const file of bridge?.files ?? [])
@@ -1307,7 +1364,8 @@ async function compileWithInputs(
           if (
             !synthetic.has(dependency) &&
             !observed.has(dependency) &&
-            !configurations.has(dependency)
+            !configurations.has(dependency) &&
+            !tsconfigInputs.has(dependency)
           ) {
             cacheable = false;
             recordCompilationDiagnostic("cache-bypass", {
@@ -1316,7 +1374,11 @@ async function compileWithInputs(
             });
           }
 
-        const fingerprints = new Map([...configurations, ...observed]);
+        const fingerprints = new Map([
+          ...configurations,
+          ...observed,
+          ...tsconfigInputs
+        ]);
 
         // Configuration probes already came from this snapshot. Only bytes
         // independently supplied to the build need a comparison on a fresh run.
@@ -1362,11 +1424,12 @@ async function compileWithInputs(
           watchFiles: [
             ...new Set([
               ...compiled.watchFiles,
-              ...(compiled.externalWatches ?? []),
+              ...(compiled.pluginWatchFiles ?? []),
               ...watches,
               ...(bridge?.files.map((file) => file.path) ?? [])
             ])
           ],
+          physicalConfigs: inputs.hasCallerReader ? [...tsconfigInputs] : [],
           callerReads,
           bridge: bridge?.data
         };
@@ -1386,6 +1449,10 @@ async function compileWithInputs(
         };
       },
       async (value) => {
+        for (const [file, digest] of value.physicalConfigs) {
+          if ((await babelDisk.probeFile(file)).digest !== digest) return false;
+          inputs.observePhysicalDigest(file, digest);
+        }
         for (const { file, reader, digest } of value.callerReads) {
           const current = await options[reader]?.(file);
           if (current === undefined || cacheDigest(current) !== digest)

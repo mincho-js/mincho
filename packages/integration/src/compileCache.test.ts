@@ -851,7 +851,13 @@ describe("sidecar compilation cache", () => {
       const dep = join(root, "dependency");
       await mkdir(dep);
       const config = join(dep, "tsconfig.json");
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"h"}}');
+      const parent = join(dep, "base.json");
+      const unrelated = join(dep, "unused.json");
+      const factory = (name: string) =>
+        JSON.stringify({ compilerOptions: { jsxFactory: name } });
+      await writeFile(config, '{"extends":"./base.json"}');
+      await writeFile(parent, factory("h"));
+      await writeFile(unrelated, factory("paint"));
       await writeFile(
         join(dep, "view.tsx"),
         `function h(tag: string){return "jsx:" + tag}
@@ -880,10 +886,28 @@ describe("sidecar compilation cache", () => {
       expect(await evaluate(warm)).toBe(await evaluate(uncached));
       expect(build).toHaveBeenCalledTimes(2);
 
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"paint"}}');
+      await writeFile(unrelated, factory("h"));
+      expect(await evaluate(await compile(options))).toBe(await evaluate(cold));
+      expect(build).toHaveBeenCalledTimes(2);
+
+      await writeFile(parent, factory("paint"));
+      const fresh = await evaluate(await compile(base));
+      expect(fresh).toContain("paint:tomato");
       const changed = await compile(options);
-      expect(await evaluate(changed)).toContain("paint:tomato");
-      expect(build).toHaveBeenCalledTimes(3);
+      expect(await evaluate(changed)).toBe(fresh);
+      expect(
+        changed.watchFiles
+          .filter((path) => [config, parent, unrelated].includes(path))
+          .sort()
+      ).toEqual([parent, config].sort());
+      expect(await evaluate(await compile(options))).toBe(fresh);
+      expect(build).toHaveBeenCalledTimes(4);
+
+      await writeFile(config, factory("h"));
+      const direct = await compile(options);
+      expect(await evaluate(direct)).toContain("jsx:tomato");
+      expect(direct.watchFiles).not.toContain(parent);
+      expect(build).toHaveBeenCalledTimes(5);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -3323,11 +3347,36 @@ it.each([
         join(root, "tsconfig.json")
       ])
         expect(inline.watchFiles).not.toContain(config);
+      for (const raw of [
+        { extends: "./base.json" },
+        '{"extends":"./base.json"}'
+      ]) {
+        const inherited = await run([
+          caller,
+          {
+            name: "inherit-inline-config",
+            setup(b) {
+              b.initialOptions.absWorkingDir = work;
+              delete b.initialOptions.tsconfig;
+              b.initialOptions.tsconfigRaw =
+                raw as esbuild.BuildOptions["tsconfigRaw"];
+            }
+          }
+        ]);
+        expect(css(inherited.source)).toBe(".swatch{color:blue}");
+        expect(inherited.watchFiles).toContain(join(work, "base.json"));
+      }
     }
   }
 );
 
-it.each(["parent", "package-directory", "conditional-export"] as const)(
+it.each([
+  "parent",
+  "package-directory",
+  "conditional-export",
+  "wildcard-export",
+  "implicit-symlink"
+] as const)(
   "tracks the actual %s tsconfig selected by the child",
   async (layout) => {
     const load = createRequire(join(process.cwd(), "package.json"));

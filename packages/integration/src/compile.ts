@@ -96,6 +96,28 @@ export interface CompileOptions {
   externals?: Array<string>;
   loader?: BuildOptions["loader"];
   alias?: BuildOptions["alias"];
+  define?: BuildOptions["define"];
+  /** @internal Host-owned literal replacements that require an injected binding. */
+  defineSource?: string;
+  /** @internal In an SSR build only bundled importers use application resolution. */
+  resolveOnlyBundled?: boolean;
+  /** @internal Already scheduled bundled module in this host build. */
+  readBundledSource?: (id: string) => Promise<string | null>;
+  /** @internal Application resolution for a package import and its file-backed descendants. */
+  resolveHostPackage?: (
+    args: OnResolveArgs,
+    possibleBrowserDisable?: boolean
+  ) => Promise<
+    | { path: string; suffix?: string; sideEffects?: boolean }
+    | { path: string; external: true }
+    | {
+        path: string;
+        empty: "native" | "default";
+        suffix?: string;
+        sideEffects?: boolean;
+      }
+    | undefined
+  >;
   /**
    * Exact host mappings for entry imports. Dependencies keep local resolution.
    * A plain public fileScope ESM export can use Node's native module instance.
@@ -424,17 +446,19 @@ function isAbsentPackageManifest(error: unknown) {
   return code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR";
 }
 
-function packageManifestName(contents: string | undefined) {
+function packageManifestInfo(contents: string | undefined) {
   if (contents === undefined) return;
-  const manifest = JSON.parse(contents.replace(/^\uFEFF/, "")) as {
-    name?: unknown;
-  };
-  return typeof manifest.name === "string" && manifest.name
-    ? manifest.name
-    : undefined;
+  const { name, browser } = JSON.parse(contents.replace(/^\uFEFF/, ""));
+  if (typeof name === "string" && name)
+    return {
+      name,
+      possibleBrowserDisable:
+        !!browser &&
+        typeof browser === "object" &&
+        Object.values(browser).includes(false)
+    };
 }
 
-// Package boundaries can change during a dev-server process. Do not use
 // vanilla-extract's process-global directory/require cache for ownership.
 export function currentPackageInfo(directory: string, watchFiles: Set<string>) {
   const start = resolve(directory);
@@ -448,8 +472,8 @@ export function currentPackageInfo(directory: string, watchFiles: Set<string>) {
     } catch (error) {
       if (!isAbsentPackageManifest(error)) throw error;
     }
-    const name = packageManifestName(contents);
-    if (name) return { name, path, dirname: current };
+    const info = packageManifestInfo(contents);
+    if (info) return { ...info, path, dirname: current };
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -476,8 +500,8 @@ async function snapshotPackageInfo(
     } catch (error) {
       if (!isAbsentPackageManifest(error)) throw error;
     }
-    const name = packageManifestName(contents);
-    if (name) return { name, path, dirname: current };
+    const info = packageManifestInfo(contents);
+    if (info) return { ...info, path, dirname: current };
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -497,11 +521,71 @@ function physicalSourcePath(filePath: string): string {
   }
 }
 
+// esbuild interns a file before it resolves that file's imports. A bundled SSR
+// instance therefore needs its own address even if Node selected the same file.
+const bundledNamespace = "mincho-ssr-bundled";
+const emptyNamespace = "mincho-host-empty";
+
+function inertPackageModule(source: string, allowCommonJs = false) {
+  let ast;
+  try {
+    ast = parseSync(source, {
+      babelrc: false,
+      configFile: false,
+      sourceType: "unambiguous"
+    });
+  } catch {
+    return false;
+  }
+  return (
+    !!ast &&
+    ast.program.body.every((node) => {
+      if (
+        allowCommonJs &&
+        t.isExpressionStatement(node) &&
+        t.isAssignmentExpression(node.expression, { operator: "=" })
+      ) {
+        const { left, right } = node.expression;
+        return (
+          t.isMemberExpression(left, { computed: false }) &&
+          t.isIdentifier(left.object, { name: "exports" }) &&
+          t.isIdentifier(left.property) &&
+          left.property.name !== "__proto__" &&
+          t.isMemberExpression(right, { computed: false }) &&
+          t.isIdentifier(right.property) &&
+          t.isCallExpression(right.object) &&
+          t.isIdentifier(right.object.callee, { name: "require" }) &&
+          right.object.arguments.length === 1 &&
+          t.isStringLiteral(right.object.arguments[0])
+        );
+      }
+      return (
+        t.isExportNamedDeclaration(node) &&
+        (node.source
+          ? node.specifiers.every((spec) => t.isExportSpecifier(spec))
+          : t.isVariableDeclaration(node.declaration, { kind: "const" }) &&
+            node.declaration.declarations.every(
+              ({ id, init }) =>
+                t.isIdentifier(id) &&
+                (t.isStringLiteral(init) ||
+                  t.isNumericLiteral(init) ||
+                  t.isBooleanLiteral(init) ||
+                  t.isNullLiteral(init) ||
+                  (t.isObjectExpression(init) && !init.properties.length))
+            ))
+      );
+    })
+  );
+}
+
 function createCompileSourceSelection(
   readFile: CompileOptions["readFile"],
-  callerReadsText: boolean
+  callerReadsText: boolean,
+  localPackage: string | undefined
 ) {
   const paths = new Map<string, string>();
+  const hostFiles = new Map<string, string>();
+  const applicationFiles = new Set<string>();
   const assertSame = (file: string, previous: string, current: string) => {
     if (previous !== current)
       throw new Error(
@@ -518,6 +602,21 @@ function createCompileSourceSelection(
     // Each child has a single entry mapping for fileScope. Set this only
     // after that mapping wins a real, unqualified file edge.
     fileScopeRuntime: undefined as string | undefined,
+    hostFiles,
+    selectHostFile(file: string, importer: string) {
+      if (!applicationFiles.has(file)) hostFiles.set(file, importer);
+    },
+    browserDisableIssuers: new Set<string>(),
+    roleInputs: new Map<string, Promise<string>>(),
+    // Only the actual scoped file loader can attest the bytes used by both roles.
+    roleSources: new Map<string, string>(),
+    observePackage(file: string, owner: string) {
+      // A package redirect back into the client application ends this chain.
+      if (owner === localPackage) {
+        applicationFiles.add(file);
+        hostFiles.delete(file);
+      }
+    },
     babelOptions: new Map<
       string,
       Promise<ReturnType<typeof scopedBabelOptions>>
@@ -791,7 +890,8 @@ async function scopedDependencyOptions(
   parserPlugins: CompileOptions["parserPlugins"],
   readPackageFile: CompileOptions["readPackageFile"],
   babel: Awaited<ReturnType<CompileInputObservation["beforeBabel"]>>,
-  fileScopeRuntime: boolean
+  fileScopeRuntime: boolean,
+  sources: ReturnType<typeof createCompileSourceSelection>
 ): Promise<ScopedDependencyOptions> {
   const directory = dirname(physicalFilePath);
   let packageInfo: ReturnType<typeof currentPackageInfo>;
@@ -823,6 +923,9 @@ async function scopedDependencyOptions(
     };
   }
 
+  sources.observePackage(filePath, packageInfo.dirname);
+  if (packageInfo.possibleBrowserDisable)
+    sources.browserDisableIssuers.add(filePath);
   // All generated scopes under an emitted package name share one base.
   // An independently installed copy with the entry's name must not use
   // a second base, which could give its files the entry's logical scopes.
@@ -982,13 +1085,19 @@ function createScopedOnLoadPlugin(
   observeAuthorSource: (source: string) => void = () => {},
   deferLoad: (path: string) => boolean = () => false,
   entry?: string,
-  compilerLoaders?: BuildOptions["loader"]
+  compilerLoaders?: BuildOptions["loader"],
+  ssrRoles = false
 ) {
   return {
     name: "mincho:custom-extract-scope",
 
     setup(build: PluginBuild) {
-      build.onLoad(
+      const registerLoad: PluginBuild["onLoad"] = (options, load) => {
+        build.onLoad(options, load);
+        if (ssrRoles)
+          build.onLoad({ ...options, namespace: bundledNamespace }, load);
+      };
+      registerLoad(
         { filter: /.*/, namespace: "file" },
         AsyncResource.bind(
           async (args: {
@@ -1127,9 +1236,10 @@ function createScopedOnLoadPlugin(
               return supply(await read(args.path), loader);
             }
 
-            const prepared = !scriptBytes
-              ? graph?.()?.sources.get(args.path)
-              : undefined;
+            const prepared =
+              !scriptBytes && !ssrRoles && !sources.hostFiles.has(args.path)
+                ? graph?.()?.sources.get(args.path)
+                : undefined;
 
             if (prepared !== undefined) {
               observeAuthorSource(prepared);
@@ -1167,7 +1277,8 @@ function createScopedOnLoadPlugin(
                 return;
               }
             }
-            const contents = await sources.read(args.path, scriptBytes);
+            const contents = await (sources.roleInputs.get(args.path) ??
+              sources.read(args.path, scriptBytes));
             const physical = sources.get(args.path)!;
             observeAuthorSource(contents);
 
@@ -1183,8 +1294,12 @@ function createScopedOnLoadPlugin(
               parserPlugins,
               readPackageFile,
               babel ?? (await observation.beforeBabel(args.path)),
-              sources.isFileScopeRuntime(args, physical)
+              sources.isFileScopeRuntime(args, physical),
+              sources
             );
+
+            if (ssrRoles && loader === "js" && !input.babelFiles?.length)
+              sources.roleSources.set(args.path, contents);
 
             if (
               entry &&
@@ -1322,7 +1437,8 @@ function scopeLoadedDependencies(
                 parserPlugins,
                 readPackageFile,
                 await observation.beforeBabel(args.path),
-                sources.isFileScopeRuntime(args)
+                sources.isFileScopeRuntime(args),
+                sources
               );
 
               const transformed = await executeScopedTransform(input, () =>
@@ -1394,6 +1510,22 @@ export async function compile(options: CompileOptions) {
   };
 }
 
+// The direct program admits intrinsic imports, literal arguments and local
+// aliases only. Environment member reads cannot occur in an admitted program.
+// Invalid replacements still belong to esbuild's ordinary option validation.
+function literalEnvDefine([key, value]: [string, string]): boolean {
+  const envPath =
+    /^(?:import\.meta\.(?:hot|env)|(?:(?:global|globalThis)\.)?process\.env)(?:\.[$A-Z_a-z][$\w]*)*$/;
+  if (!envPath.test(key)) return false;
+  if (value === "undefined") return true;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function compileUncached(
   options: CompileOptions,
   observation: CompileInputObservation
@@ -1458,6 +1590,8 @@ async function compileUncached(
     nativeBuild &&
     options.format !== "esm" &&
     !alias &&
+    !options.defineSource &&
+    Object.entries(options.define ?? {}).every(literalEnvDefine) &&
     !resolvedImports &&
     currentCompilationExecution()?.evaluation !== "fresh" &&
     trustedPlugins
@@ -1512,10 +1646,16 @@ async function compileUncached(
       );
   };
   observeAuthorSource(contents);
+  const hostOwnsEntry =
+    options.resolveOnlyBundled ||
+    originalPath.split(sep).includes("node_modules");
   const sources = createCompileSourceSelection(
     readFile,
-    observation.callerReadsText
+    observation.callerReadsText,
+    hostOwnsEntry ? undefined : sourcePackageInfo.dirname
   );
+  if (options.resolveHostPackage && hostOwnsEntry)
+    sources.selectHostFile(filePath, originalPath);
   // A matching preliminary target preserves the lexical invalidation check
   // even when an SDK can redirect the request to the same file.
   const relativeTargets = new Map<string, Promise<string | undefined>>();
@@ -1546,6 +1686,11 @@ async function compileUncached(
     ]);
   const runtimeOrigins = new Map<string, string>();
   const runtimeNamespace = "mincho-css-scope-proxy";
+  const bundledIssuer = {};
+  const bundledFiles = new Map<string, { file: string; importer: string }>();
+  const externalEdges = new Set<string>();
+  const emptyFiles = new Map<string, "native" | "default">();
+  let hasFileLoaders = false;
   let hasCallerResolvers = false;
   const localHooks = { resolve: [] as RegExp[], load: [] as RegExp[] };
   let childBuildOptions: BuildOptions | undefined;
@@ -1590,7 +1735,7 @@ async function compileUncached(
   // For an official mapped ESM entry, declared resolvers get the final choice.
   // A decline preserves either the selected source loader or a native external.
   const mappedScopes = new Map<string, MappedScopeSelection>();
-  const externalWatches = new Set<string>();
+  const pluginWatchFiles = new Set<string>();
   const mappedLinks = new Map<string, string>();
   const watchDirs = new Set<string>();
   let nativeGraph: string | undefined;
@@ -1641,32 +1786,12 @@ async function compileUncached(
     (nativeResolve: PluginBuild["resolve"]): PluginBuild["resolve"] =>
     async (path, opts) => {
       if (!opts?.kind) return nativeResolve(path, opts);
-      const injectLookup =
-        knownInjectionChain &&
-        opts.kind === "entry-point" &&
-        path === mappedRuntime &&
-        childBuildOptions?.inject?.includes(path);
-      const relativeLookup = knownInjectionChain && /^\.{1,2}[/\\]/.test(path);
-      // Declared resolve() queries can share an importer and specifier with a
-      // real package import while selecting from another resolveDir.
-      const packageLookup =
-        nativeBuild && knownInjectionChain && isPackageLookup(path);
-      if (
-        !packageLookup &&
-        !relativeLookup &&
-        !injectLookup &&
-        (!options.resolvedImports ||
-          !Object.hasOwn(options.resolvedImports, path) ||
-          opts.importer !== filePath ||
-          (opts.namespace && opts.namespace !== "file"))
-      )
-        return nativeResolve(path, opts);
-      if (
-        packageLookup ||
-        relativeLookup ||
-        injectLookup ||
-        knownResolverChain
-      ) {
+      const mappedEntry =
+        options.resolvedImports &&
+        Object.hasOwn(options.resolvedImports, path) &&
+        opts.importer === filePath &&
+        (!opts.namespace || opts.namespace === "file");
+      if (knownInjectionChain || (knownResolverChain && mappedEntry)) {
         // We control every declared resolver here. Keep a private identity for
         // this invocation, even if the caller leaves its query outstanding.
         const query = {};
@@ -1797,7 +1922,7 @@ async function compileUncached(
     if (selection.physical)
       mappedLinks.set(selection.mapping, selection.target);
     for (const file of selection.result.watchFiles ?? [])
-      externalWatches.add(file);
+      pluginWatchFiles.add(file);
     if (selection.fileScopeRuntime)
       sources.fileScopeRuntime = selection.fileScopeRuntime;
     return selection.result;
@@ -1828,10 +1953,53 @@ async function compileUncached(
   };
   const localConfigs = new Map<string, ConfigSample | null>();
   let implicitConfig: PrepareDirectoryTsconfig | undefined;
+  const defineNamespace = "mincho-host-defines";
+  const defineSource = options.defineSource;
+  const defineId = defineSource && "mincho:define-" + cacheDigest(defineSource);
+  let loadedDefines = false;
   const runtimePlugin: Plugin = {
     name: "mincho:css-scope-runtime",
     setup(build) {
       childBuildOptions = build.initialOptions;
+      if (defineId && defineSource) {
+        childBuildOptions.inject = [
+          ...(childBuildOptions.inject ?? []),
+          defineId
+        ];
+        build.onResolve({ filter: /^mincho:define-/ }, (args) =>
+          args.kind === "entry-point" && args.path === defineId
+            ? { path: defineId, namespace: defineNamespace }
+            : undefined
+        );
+        build.onLoad({ filter: /.*/, namespace: defineNamespace }, (args) => {
+          if (args.path !== defineId) return;
+          loadedDefines = true;
+          return { contents: defineSource, loader: "js" };
+        });
+      }
+      if (options.resolveOnlyBundled) {
+        // Forward the real request through the declared file hooks exactly once.
+        // ResolveResult is sufficient here for the supported JS package sources.
+        build.onResolve(
+          { filter: /.*/, namespace: bundledNamespace },
+          ({ path, ...args }) =>
+            build.resolve(path, {
+              importer: args.importer,
+              resolveDir: args.resolveDir,
+              kind: args.kind,
+              with: args.with,
+              namespace: "file",
+              pluginData: bundledIssuer
+            })
+        );
+      }
+      build.onLoad({ filter: /.*/, namespace: emptyNamespace }, (args) => {
+        const empty = emptyFiles.get(args.path);
+        if (!empty) return;
+        return empty === "default"
+          ? { contents: "export default {}", loader: "js" }
+          : { contents: "", loader: "empty" };
+      });
       if (observation.configureTsconfig) {
         // Sample before any nested build.resolve() can populate esbuild's
         // directory cache. Only a real load in the completed graph adopts it.
@@ -1996,6 +2164,88 @@ async function compileUncached(
     Map<string, { args: OnResolveArgs; receipt: ConfigReceipt }>
   >();
 
+  async function selectHostFile(args: OnResolveArgs) {
+    if (
+      !options.resolveHostPackage ||
+      (options.resolveOnlyBundled &&
+        args.pluginData !== bundledIssuer &&
+        !sources.hostFiles.has(args.importer)) ||
+      !["import-statement", "dynamic-import", "require-call"].includes(
+        args.kind
+      )
+    )
+      return;
+    consultedHost = true;
+    const selected = await options.resolveHostPackage(
+      args.importer === filePath
+        ? {
+            ...args,
+            importer: originalPath,
+            resolveDir:
+              args.resolveDir === dirname(filePath)
+                ? dirname(originalPath)
+                : args.resolveDir
+          }
+        : args.pluginData === bundledIssuer
+          ? { ...args, pluginData: undefined }
+          : args,
+      args.importer === filePath
+        ? sourcePackageInfo.possibleBrowserDisable
+        : sources.browserDisableIssuers.has(args.importer)
+    );
+    if (!selected) return;
+    if ("external" in selected) {
+      if (selected.path !== args.path)
+        throw new Error(
+          `Unsupported redirected CSS runtime external ${args.path} from ${args.importer}: ${selected.path}`
+        );
+      externalEdges.add(
+        edgeKey(args.importer, args.kind, args.path, args.with)
+      );
+      return;
+    }
+    if ("empty" in selected) {
+      const { empty, ...identity } = selected;
+      emptyFiles.set(identity.path, empty);
+      return { ...identity, namespace: emptyNamespace };
+    }
+    return selectFileInstance(selected, args);
+  }
+
+  async function selectFileInstance(
+    selected: { path: string; suffix?: string; sideEffects?: boolean },
+    args: OnResolveArgs
+  ) {
+    if (
+      options.resolveOnlyBundled &&
+      !hasFileLoaders &&
+      !selected.suffix &&
+      !observation.callerReadsBytes &&
+      !observation.callerReadsText &&
+      !observation.sessionReadsFiles &&
+      effectiveLoader(selected.path, loader) === "js" &&
+      !Object.keys(args.with).length &&
+      selected.path !== filePath
+    ) {
+      // Only the native scoped loader owns this read. Reuse the same snapshot
+      // when it loads the instance. Other programs retain normal file semantics.
+      let input = sources.roleInputs.get(selected.path);
+      if (!input) {
+        input = sources.read(selected.path);
+        sources.roleInputs.set(selected.path, input);
+      }
+      if (inertPackageModule(await input)) {
+        bundledFiles.set(bundledNamespace + ":" + selected.path, {
+          file: selected.path,
+          importer: args.importer
+        });
+        return { ...selected, namespace: bundledNamespace };
+      }
+    }
+    sources.selectHostFile(selected.path, args.importer);
+    return selected;
+  }
+
   function registerRelativeInputs(build: PluginBuild, atTerminal: boolean) {
     if (terminalKnown !== atTerminal) return;
     build.onResolve(
@@ -2025,6 +2275,7 @@ async function compileUncached(
     );
   }
 
+  let consultedHost = false;
   let terminalKnown = false;
   const terminal: Plugin = {
     name: "mincho:native-load-observer",
@@ -2065,6 +2316,32 @@ async function compileUncached(
           return undefined;
         });
       }
+      // Sample lexical links before asking the host. Only a matching real
+      // link can back a host edge; a stock child replay cannot certify it.
+      registerRelativeInputs(build, true);
+      if (options.resolveHostPackage && terminalKnown && nativeBuild) {
+        build.onResolve(
+          { filter: /^(?:\.{1,2}[/\\]|#)/, namespace: "file" },
+          async (args) => {
+            if (
+              (!sources.hostFiles.has(args.importer) &&
+                args.pluginData !== bundledIssuer) ||
+              !args.resolveDir ||
+              (args.pluginData != null && args.pluginData !== bundledIssuer) ||
+              isLookup(args)
+            )
+              return;
+            const selected = await selectHostFile(args);
+            if (selected) {
+              const sample = relativeEdges.get(
+                edgeKey(args.importer, args.kind, args.path, args.with)
+              );
+              if (sample) sample.atTerminal = false;
+            }
+            return selected;
+          }
+        );
+      }
       // Observe stock package selection after declared resolvers have declined.
       // This receipt is only used for a completed, internal file edge.
       build.onResolve(
@@ -2074,7 +2351,7 @@ async function compileUncached(
             !terminalKnown ||
             !nativeBuild ||
             isLookup(args) ||
-            args.pluginData != null ||
+            (args.pluginData != null && args.pluginData !== bundledIssuer) ||
             !args.importer ||
             !args.resolveDir ||
             !isPackageLookup(args.path)
@@ -2097,6 +2374,15 @@ async function compileUncached(
             packageProbes.set(key, probe);
           }
           const receipt = await probe;
+          if (!args.path.startsWith("@vanilla-extract/")) {
+            const selected = await selectHostFile(args);
+            if (selected) {
+              // Only the application can decide whether a changed manifest
+              // still selects this target. Pin its revision for this build.
+              receipt?.adopt();
+              return selected;
+            }
+          }
           if (receipt?.present) {
             const edge = edgeKey(
               args.importer,
@@ -2119,7 +2405,6 @@ async function compileUncached(
           return undefined;
         }
       );
-      registerRelativeInputs(build, true);
       build.onLoad(
         { filter: /.*/, namespace: "file" },
         AsyncResource.bind(async (args) => {
@@ -2159,7 +2444,8 @@ async function compileUncached(
     observeAuthorSource,
     (path) => deferredRoleLoads.has(path),
     originalPath,
-    loader
+    loader,
+    options.resolveOnlyBundled
   );
   const suppliedFallbackSetup = scopedFallback.setup;
   const result = await measureCompilationPhase("esbuild", () =>
@@ -2211,7 +2497,7 @@ async function compileUncached(
             rememberSpelling,
             (result) => {
               for (const file of result.watchFiles ?? [])
-                externalWatches.add(file);
+                pluginWatchFiles.add(file);
               for (const dir of result.watchDirs ?? []) watchDirs.add(dir);
             },
             parserPlugins,
@@ -2219,6 +2505,11 @@ async function compileUncached(
             observeAuthorSource,
             (kind, hook) => {
               if (kind === "resolve") hasCallerResolvers = true;
+              if (
+                kind === "load" &&
+                (!hook.namespace || hook.namespace === "file")
+              )
+                hasFileLoaders = true;
               if (
                 mappedRuntime &&
                 (!hook.namespace || hook.namespace === "file")
@@ -2229,9 +2520,14 @@ async function compileUncached(
             async (args, callback, registration) => {
               const queryAtEntry = isLookup(args);
               const result = await callback(
-                nativeQueries.has(args.pluginData)
-                  ? { ...args, pluginData: nativeQueries.get(args.pluginData) }
-                  : args
+                args.pluginData === bundledIssuer
+                  ? { ...args, pluginData: undefined }
+                  : nativeQueries.has(args.pluginData)
+                    ? {
+                        ...args,
+                        pluginData: nativeQueries.get(args.pluginData)
+                      }
+                    : args
               );
               const group = opaqueLookup(args);
               if (
@@ -2243,10 +2539,30 @@ async function compileUncached(
                 if (queryAtEntry) group.passed.add(registration);
                 else group.outerDecline = registration;
               }
-              if (result?.external && !result.errors?.length && !queryAtEntry) {
+              if (result && !result.errors?.length && !queryAtEntry) {
                 for (const file of result.watchFiles ?? [])
-                  externalWatches.add(file);
+                  pluginWatchFiles.add(file);
                 for (const dir of result.watchDirs ?? []) watchDirs.add(dir);
+              }
+              if (
+                options.resolveOnlyBundled &&
+                !queryAtEntry &&
+                result?.path &&
+                isAbsolute(result.path) &&
+                !result.external &&
+                !result.errors?.length &&
+                !result.pluginData &&
+                (!result.namespace || result.namespace === "file") &&
+                (args.pluginData === bundledIssuer ||
+                  sources.hostFiles.has(args.importer))
+              ) {
+                return {
+                  ...result,
+                  ...(await selectFileInstance(
+                    { ...result, path: result.path },
+                    args
+                  ))
+                };
               }
               // Respect the caller's chosen edge. Only an unchanged official
               // API external gets the producer facade; redirects remain opaque.
@@ -2350,7 +2666,10 @@ async function compileUncached(
   }
   const dataFiles = new Map<string, FileLoad | null>();
   const imported = new Set<string>();
-  if ((browserData.length || spellings.size) && inputs) {
+  if (
+    (browserData.length || spellings.size || childBuildOptions?.define) &&
+    inputs
+  ) {
     for (const input of Object.values(inputs))
       for (const edge of input.imports)
         if (
@@ -2457,8 +2776,30 @@ async function compileUncached(
   // These exact virtual inputs/edges were created above, not resolved from user
   // imports. Keep every physical and unknown virtual edge in the cache proof.
   const generatedInputs = new Set([
+    ...(loadedDefines ? [defineNamespace + ":" + defineId] : []),
+    ...[...emptyFiles.keys()].map((id) => emptyNamespace + ":" + id),
     ...[...runtimeOrigins.keys()].map((id) => runtimeNamespace + ":" + id)
   ]);
+  // esbuild lists injected object/array definitions as metafile inputs, even
+  // when unused. A real module can have exactly that filename on POSIX.
+  if (nativeBuild && childBuildOptions?.define && inputs) {
+    const fileLoads = new Set([...spellings.values()].map((load) => load.key));
+    const entries = new Set(
+      Object.values(result.metafile!.outputs).map((out) => out.entryPoint)
+    );
+    for (const [key, value] of Object.entries(childBuildOptions.define)) {
+      const id = `<define:${key}>`;
+      if (
+        /^\s*[[{]/.test(value) &&
+        Object.hasOwn(inputs, id) &&
+        !fileLoads.has(id) &&
+        !imported.has(id) &&
+        !entries.has(id)
+      ) {
+        generatedInputs.add(id);
+      }
+    }
+  }
   const authorMetafile = result.metafile && {
     ...result.metafile,
     inputs: Object.fromEntries(
@@ -2476,6 +2817,76 @@ async function compileUncached(
     )
   };
 
+  // Detect a real intersection in the completed graph, before the evaluator
+  // runs either initializer. Unrelated runtime externals keep their normal path.
+  if (inputs && externalEdges.size) {
+    const base = childBuildOptions?.absWorkingDir ?? cwd;
+    const runtime = new Map<string, Set<string>>();
+    const walk = (id: string, root: string) => {
+      const roots = runtime.get(id) ?? new Set<string>();
+      if (roots.has(root)) return;
+      roots.add(root);
+      runtime.set(id, roots);
+      for (const edge of authorMetafile?.inputs[id]?.imports ?? [])
+        if (!edge.external) walk(edge.path, root);
+    };
+    for (const [id, input] of Object.entries(inputs)) {
+      const issuer = bundledFiles.get(id)?.file ?? resolve(base, id);
+      for (const edge of input.imports)
+        if (
+          !edge.external &&
+          edge.original &&
+          externalEdges.has(
+            edgeKey(issuer, edge.kind, edge.original, edge.with)
+          )
+        )
+          walk(edge.path, edge.path);
+    }
+    const verifyBundled = new Set<string>();
+    for (const [id, roots] of runtime) {
+      const file = resolve(base, id);
+      const bundled = bundledFiles.get(bundledNamespace + ":" + file);
+      if (!bundled && !sources.hostFiles.has(file)) continue;
+      const checked = new Set<string>();
+      const inert = (target: string): boolean => {
+        if (checked.has(target)) return true;
+        checked.add(target);
+        const instance = bundledFiles.get(target);
+        if (instance) verifyBundled.add(instance.file);
+        const path = instance?.file ?? resolve(base, target);
+        const bytes = sources.roleSources.get(path);
+        return (
+          bytes !== undefined &&
+          inertPackageModule(bytes, !bundledFiles.has(target)) &&
+          (inputs[target]?.imports ?? []).every(
+            (edge) =>
+              (edge.path === "<runtime>" && edge.external && !edge.original) ||
+              generatedInputs.has(edge.path) ||
+              (!edge.external && inert(edge.path))
+          )
+        );
+      };
+      if (
+        !bundled ||
+        ![...roots].every(inert) ||
+        !inert(bundledNamespace + ":" + file)
+      )
+        throw new Error(
+          `Cannot evaluate shared SSR CSS dependency ${file} across bundled and external initializers (${bundled?.importer ?? sources.hostFiles.get(file)} and ${[...roots].join(", ")})`
+        );
+    }
+    if (options.readBundledSource) {
+      for (const file of verifyBundled) {
+        const host = await options.readBundledSource(file);
+        if (host?.trim() !== sources.roleSources.get(file)?.trim())
+          throw new Error(
+            `Cannot verify the bundled source of shared SSR CSS dependency ${file}`
+          );
+      }
+    }
+  }
+  for (const [id, { file }] of bundledFiles)
+    if (inputs?.[id]) dataFiles.set(id, { file, key: id, attributes: {} });
   const selectedSources = [...sources.entries()];
   const graphCwd = childBuildOptions?.absWorkingDir ?? cwd;
   const graphFiles = getWatchFiles(
@@ -2512,7 +2923,7 @@ async function compileUncached(
     for (const edge of input.imports) {
       if (edge.external || !edge.original) continue;
       const key = edgeKey(
-        resolve(graphCwd, issuer),
+        bundledFiles.get(issuer)?.file ?? resolve(graphCwd, issuer),
         edge.kind,
         edge.original,
         edge.with
@@ -2609,7 +3020,8 @@ async function compileUncached(
       JSON.stringify(left).localeCompare(JSON.stringify(right))
     ),
     resolutions: proof,
-    externalWatches: [...externalWatches],
+    consultedHost,
+    pluginWatchFiles: [...pluginWatchFiles],
     watchDirs: [...watchDirs],
     watchFiles: [
       ...new Set([

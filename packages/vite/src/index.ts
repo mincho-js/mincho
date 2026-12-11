@@ -85,6 +85,7 @@ import {
   createViteStaticCssEvalSourceProvider,
   viteOptimizerRequest
 } from "./staticCssEvalSourceProvider.js";
+import { sidecarDefines } from "./sidecarDefines.js";
 import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
 import { commonJsRuntimePrefix, commonJsRuntimeRequest } from "./commonJs.js";
 import { createCssSharing } from "./cssSharing.js";
@@ -956,6 +957,8 @@ function createMinchoViteEnvironmentPlugin(
     );
 
   let config: ResolvedConfig;
+  let compileDefines: ReturnType<typeof sidecarDefines> | undefined;
+  let nodeEnv: string;
 
   function compilerOptimizations() {
     return internalResolveOptimizationOptions(
@@ -2304,6 +2307,8 @@ function createMinchoViteEnvironmentPlugin(
       cancelDiagnosticsFlush();
       diagnosticsClosed = false;
       config = resolvedConfig;
+      nodeEnv = process.env.NODE_ENV || config.mode;
+      compileDefines = undefined;
       hasUserAliases = userAliases;
       appThemes.configure(config, _options?.appCss?.mode);
       distChunkCss.setUsage(_options?.appCss?.usage);
@@ -2905,13 +2910,128 @@ function createMinchoViteEnvironmentPlugin(
           let entryCssSource:
             ReturnType<typeof resolveEntryCssSource> | undefined;
 
+          const { define, defineSource } = (compileDefines ??= sidecarDefines(
+            this.environment?.getTopLevelConfig?.() ?? config,
+            this.environment?.config,
+            consumer === "server",
+            nodeEnv
+          ));
           const { source, watchFiles, cssScopeOrigins } = await tracedCompile({
             filePath: moduleInfo.filePath,
             cwd: config.root,
             originalPath: moduleInfo.originalPath,
             contents: code,
+            define,
+            defineSource,
             parserPlugins: moduleInfo.parserPlugins,
             resolverCache,
+            // In an SSR build this environment's resolver distinguishes a
+            // bundled package from a runtime external. Only adopt bundled files.
+            ...((consumer === "client" || config.command === "build") && {
+              ...(consumer === "server" && {
+                resolveOnlyBundled: true,
+                readBundledSource: async (id: string) => {
+                  // A file resolver can still be followed by a replacing loader.
+                  // Only join a module already scheduled in this Rollup graph.
+                  const info = this.getModuleInfo(id);
+                  // Rollup can publish an import resolution before exposing the
+                  // target's ModuleInfo. Its nonexternal edge also proves ownership.
+                  if (
+                    !info &&
+                    !Array.from(this.getModuleIds()).some((issuer) =>
+                      this.getModuleInfo(issuer)?.importedIdResolutions.some(
+                        (edge) => !edge.external && edge.id === id
+                      )
+                    )
+                  )
+                    return null;
+                  return (
+                    info?.code ??
+                    (await this.load({ id, resolveDependencies: false })).code
+                  );
+                }
+              }),
+              resolveHostPackage: async (args) => {
+                // Rollup resolves from the importer. A child loader may have
+                // deliberately assigned a different resolveDir to its source.
+                if (
+                  normalizePath(args.resolveDir) !==
+                  normalizePath(dirname(args.importer))
+                )
+                  return;
+                const selected = await resolveAuthoringSource(
+                  args.path,
+                  args.importer,
+                  {
+                    attributes: args.with,
+                    ...(args.kind === "require-call" && {
+                      custom: { "node-resolve": { isRequire: true } }
+                    })
+                  }
+                );
+                if (!selected) return;
+                if (selected.external)
+                  return consumer === "server"
+                    ? { path: selected.id, external: true as const }
+                    : undefined;
+                if (
+                  consumer === "client" &&
+                  config.command === "build" &&
+                  selected.id === "__vite-browser-external" &&
+                  "resolvedBy" in selected &&
+                  selected.resolvedBy === "vite:resolve" &&
+                  /^\.{1,2}[/\\]/.test(args.path)
+                ) {
+                  const module = await this.load({
+                    id: selected.id,
+                    resolveDependencies: false
+                  });
+                  // The production placeholder has a default object. A dev proxy
+                  // or a plugin replacement has different observable semantics.
+                  const body = module.ast?.body;
+                  if (
+                    body?.length === 1 &&
+                    body[0]?.type === "ExportDefaultDeclaration" &&
+                    body[0].declaration.type === "ObjectExpression" &&
+                    body[0].declaration.properties.length === 0
+                  )
+                    return { path: selected.id, empty: "default" as const };
+                }
+                if (selected.id.includes("\0"))
+                  throw new Error(
+                    `[mincho] Cannot evaluate virtual CSS dependency ${args.path} from ${args.importer}: ${selected.id}`
+                  );
+                const optimizer =
+                  this.environment?.mode === "dev"
+                    ? this.environment.depsOptimizer
+                    : undefined;
+                // A transport path can exist on disk after Vite canceled its generation.
+                // The scan normally returns source. Only a live entry can identify it otherwise.
+                const dep = viteOptimizerRequest(optimizer, selected.id);
+                if (
+                  optimizer?.isOptimizedDepFile(selected.id) &&
+                  (!dep?.published || !dep.source)
+                )
+                  return;
+                const path =
+                  dep?.source ?? normalizeStaticCssEvalFileId(selected.id);
+                if (
+                  !isAbsolute(path) ||
+                  !fs.statSync(path, { throwIfNoEntry: false })?.isFile()
+                )
+                  throw new Error(
+                    `[mincho] CSS dependency ${args.path} from ${args.importer} resolved to ${selected.id} without a physical source.`
+                  );
+                const suffix = !dep && selected.id.match(/[?#].*$/)?.[0];
+                return {
+                  path,
+                  ...(suffix && { suffix }),
+                  ...(selected.moduleSideEffects === false && {
+                    sideEffects: false
+                  })
+                };
+              }
+            }),
             plugins:
               cssSource || aliases.length > 0
                 ? [

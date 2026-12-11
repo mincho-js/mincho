@@ -1184,7 +1184,7 @@ it.each([
       const run = (source: string) => {
         seen.length = 0;
         const color = evaluate<{ color: string }>(source).color;
-        return { color, events: seen.slice().sort() };
+        return { color, events: seen.slice() };
       };
       const role = mode === "host" ? "cjs" : "esm";
       const nativeResult = run(native.outputFiles[0]!.text);
@@ -1197,8 +1197,7 @@ it.each([
         );
       const current = run(result.source);
       expect(current).toEqual(nativeResult);
-      if (used)
-        expect(current.events).toEqual([role + "-role", "esm-ctor"].sort());
+      if (used) expect(current.events).toEqual([role + "-role", "esm-ctor"]);
     }
   }
 );
