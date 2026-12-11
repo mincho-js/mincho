@@ -1,0 +1,11 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "test": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/packages/integration/src/__fixtures__/commonjs-conditions/**"
+      ]
+    }
+  }
+}
