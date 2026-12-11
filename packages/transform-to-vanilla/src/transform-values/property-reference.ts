@@ -1,43 +1,66 @@
+import { numberWithUnit } from "../numericUnits.js";
 import { initTransformContext } from "../transform-object/index.js";
 import type {
   TransformContext,
   CSSRuleExistValue
 } from "../transform-object/index.js";
+import { createLiteralScanner } from "./css-literals.js";
 
 // == Interface ================================================================
 const LITERAL_PROPERTY_REFERENCE_REGEX = /^@[\w\-_]+$/;
 const PROPERTY_REFERENCE_REGEX = /\B@[\w\-_]+/g;
 
+export type ReferenceValue = CSSRuleExistValue | ReferenceValue[];
+
+export interface ReferenceContext extends TransformContext {
+  referenceProperties?: ReadonlyMap<string, string>;
+}
+
 export function replacePropertyReference(
-  valueStr: string,
-  context: TransformContext
-): string | CSSRuleExistValue | (string | CSSRuleExistValue)[] {
-  if (LITERAL_PROPERTY_REFERENCE_REGEX.test(valueStr)) {
-    return getReplacement(valueStr, context);
+  value: ReferenceValue,
+  context: ReferenceContext
+): ReferenceValue {
+  if (Array.isArray(value)) {
+    return value.map((item) => replacePropertyReference(item, context));
+  }
+  if (typeof value !== "string") return value;
+  if (LITERAL_PROPERTY_REFERENCE_REGEX.test(value)) {
+    return getReplacement(value, context);
   }
 
-  return valueStr.replace(PROPERTY_REFERENCE_REGEX, (matched: string) => {
+  return replaceInlineReferences(value, (matched) => {
     const result = getReplacement(matched, context);
     if (typeof result === "object") return JSON.stringify(result);
+    // A whole reference keeps its number for the destination declaration.
+    // Inside text this is the last point where the source property is known.
+    if (typeof result === "number") {
+      const key = matched.slice(1);
+      const property = context.referenceProperties?.get(key) ?? key;
+      return String(numberWithUnit(property, result));
+    }
     return String(result);
   });
 }
 
+function replaceInlineReferences(
+  value: string,
+  resolve: (reference: string) => string
+) {
+  if (!value.includes("@")) return value;
+  const literalEnd = createLiteralScanner(value);
+  return value.replace(PROPERTY_REFERENCE_REGEX, (match, offset: number) =>
+    literalEnd(offset) > offset ? match : resolve(match)
+  );
+}
+
 function getReplacement(
   reference: string,
-  context: TransformContext
-): string | CSSRuleExistValue | (string | CSSRuleExistValue)[] {
+  context: ReferenceContext
+): ReferenceValue {
   const withoutPrefix = reference.substring(1);
   if (isPropertyKeyExist(withoutPrefix, context)) {
     const target = context.propertyReference[withoutPrefix];
-    if (Array.isArray(target)) {
-      return target.map((v) =>
-        typeof v === "string" ? replacePropertyReference(v, context) : v
-      );
-    }
-    return typeof target === "string"
-      ? replacePropertyReference(target, context)
-      : (target as CSSRuleExistValue);
+    return replacePropertyReference(target as CSSRuleExistValue, context);
   } else {
     throw new Error(`Property reference not found: ${reference}`);
   }
@@ -118,6 +141,30 @@ if (import.meta.vitest) {
           }
         })
       ).toBe("calc(50px / 2)");
+    });
+
+    it("keeps literal references in URLs and quoted text", () => {
+      const context = {
+        ...initTransformContext,
+        propertyReference: { width: 8 }
+      };
+      const url = String.raw`UrL(/assets/\)@width.svg?label=@logo)`;
+      const text = String.raw`"say \"@width\"" 'it\'s @width'`;
+      expect(replacePropertyReference(`${url} calc(@width / 2)`, context)).toBe(
+        `${url} calc(8px / 2)`
+      );
+      expect(replacePropertyReference(`${text} @width`, context)).toBe(
+        `${text} 8px`
+      );
+    });
+
+    it("reports missing references outside literals", () => {
+      expect(() =>
+        replacePropertyReference(
+          'url(/@asset) "@label" calc(@missing / 2)',
+          initTransformContext
+        )
+      ).toThrowError("Property reference not found: @missing");
     });
 
     it("With multiple", () => {
