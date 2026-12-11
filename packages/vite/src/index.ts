@@ -1753,6 +1753,8 @@ function createMinchoViteEnvironmentPlugin(
     return publication?.origin === null ? publication : undefined;
   }
 
+  const preloadedLibraryEntries = new Set<string>();
+
   // Vite's direct CSS flag. Unlike style JavaScript, ?direct remains CSS
   // through every later Vite transform and supplies the native HTTP response.
   const isDirectStyleRequest = (id: string) => /[?&]direct\b/.test(id);
@@ -2188,6 +2190,7 @@ function createMinchoViteEnvironmentPlugin(
 
         abortOutputLinkers(new Error("Vite started a new build generation"));
         validatedUnsplitCssByDirectory.clear();
+        preloadedLibraryEntries.clear();
 
         if (config.command === "build" && config.build.lib && this.load) {
           const entry = config.build.lib.entry;
@@ -2225,7 +2228,9 @@ function createMinchoViteEnvironmentPlugin(
           };
 
           for (const id of entryIds) {
-            await preload({ id: normalizePath(resolve(config.root, id)) });
+            const entryId = normalizePath(resolve(config.root, id));
+            preloadedLibraryEntries.add(entryId);
+            await preload({ id: entryId });
           }
         }
       }
@@ -3496,6 +3501,15 @@ function createMinchoViteEnvironmentPlugin(
               (this.environment.config?.consumer ?? "unknown")
             : "legacy",
           staticCssEvalProjectEngine,
+          // This transform has no complete inventory of client or SSR entry roots.
+          ...(babelOptions?.extractCalls && {
+            providerRoot:
+              config.command === "build" &&
+              (this.getModuleInfo?.(id)?.isEntry ||
+                preloadedLibraryEntries.has(id))
+                ? ("entry" as const)
+                : ("open" as const)
+          }),
           consumerRuntimeSource: async (moduleId, request) => {
             const orderOnly = request?.purpose === "commonjs-runtime-order";
             // This host does not provide a final owner view before its own
@@ -3520,6 +3534,8 @@ function createMinchoViteEnvironmentPlugin(
               getScriptLoader(hostPath) !== undefined &&
               (request?.purpose === "intrinsic-runtime" ||
                 request?.purpose === "registered-binding-slots" ||
+                (config.command === "build" &&
+                  request?.purpose === "registered-order") ||
                 (!hasNodeModulesSegment(hostPath) &&
                   !/(^|[\\/])\.yarn[\\/]/.test(hostPath))) &&
               !hostPath.endsWith(".vanilla.js");
@@ -4136,7 +4152,10 @@ function createMinchoViteEnvironmentPlugin(
 
         return {
           code: transformedCode,
-          map: map ?? null
+          map: map ?? null,
+          meta: {
+            minchoOrderedStyleInputs: transformResult.orderedStyleInputs ?? []
+          }
         };
       }
 
@@ -4328,6 +4347,30 @@ function createMinchoViteEnvironmentPlugin(
         // Watch transforms may reuse cached owners or leave old files unreachable.
         // Only the completed build graph can distinguish those two cases.
         if (config.command === "build") {
+          for (const owner of this.getModuleIds()) {
+            const info = this.getModuleInfo?.(owner);
+            const inputs: string[] | undefined =
+              info?.meta?.minchoOrderedStyleInputs;
+            if (!inputs?.length) continue;
+            if (!info?.isEntry)
+              throw new Error(
+                `Cannot safely extract ordered style in ${owner}: host did not select the proved entry.`
+              );
+            const allowed = new Set([owner, ...inputs]);
+            for (const id of allowed) {
+              const module = this.getModuleInfo(id);
+              if (
+                !module ||
+                (id !== owner && module.isEntry) ||
+                module.dynamicImporters.length ||
+                module.importers.some((importer) => !allowed.has(importer))
+              ) {
+                throw new Error(
+                  `Cannot safely extract ordered style in ${owner}: additional or unknown importer of ${id}.`
+                );
+              }
+            }
+          }
           const liveOwners = new Set(
             Array.from(this.getModuleIds(), (id) =>
               normalizeStaticCssEvalFileId(id, rootRealpath)

@@ -41,7 +41,7 @@ interface ExtractionBindings {
   owners: Map<string, Binding>;
   references: WeakMap<t.Identifier, Binding>;
   extractedReferences: WeakSet<t.Node>;
-  publishedRuleArguments: WeakSet<t.Node>;
+  publishedRuleReads: WeakSet<t.Node>;
   executedBranches: WeakMap<t.Node, readonly string[]>;
   selectedRoots: WeakSet<t.VariableDeclaration>;
   writeStatements: WeakSet<t.Node>;
@@ -64,7 +64,7 @@ function getState(program: ProgramScope): ExtractionBindings {
       owners: new Map(),
       references: new WeakMap(),
       extractedReferences: new WeakSet(),
-      publishedRuleArguments: new WeakSet(),
+      publishedRuleReads: new WeakSet(),
       executedBranches: new WeakMap(),
       selectedRoots: new WeakSet(),
       writeStatements: new WeakSet(),
@@ -194,6 +194,37 @@ function isStockCss(reference: ModuleReference | null | undefined) {
   );
 }
 
+/** Find the stock css call reading this value through a literal rule. */
+function stockRuleConsumer(read: NodePath<t.Node>) {
+  let value = read;
+  const member = read.parentPath;
+  if (
+    member?.isMemberExpression() &&
+    read.key === "object" &&
+    staticPropertyName(member.node.property, member.node.computed) !== null
+  )
+    value = member;
+
+  // Bare values in object fields may be previously published classes. Their
+  // initializer dependencies already belong to the publication scheduler.
+  let parent = value.parentPath;
+  while (
+    parent?.isSpreadElement() ||
+    (value !== read && parent?.isObjectProperty() && value.key === "value")
+  ) {
+    if (!parent.parentPath.isObjectExpression()) return;
+    value = parent.parentPath;
+    parent = value.parentPath;
+  }
+  if (
+    parent?.isCallExpression() &&
+    parent.node.arguments.length === 1 &&
+    parent.node.arguments[0] === value.node &&
+    isStockCss(getModuleReference(parent.get("callee")))
+  )
+    return parent;
+}
+
 /** An ESM rule can replay a direct write to its own literal field at the
  * original statement or sibling declarator. The CSS call snapshots the rule. */
 function precedingEsmRuleWrites(
@@ -298,18 +329,12 @@ function precedingEsmRuleWrites(
   // A scalar snapshot and another ordinary CSS call both leave the rule private.
   for (const reference of otherUses) {
     const use = reference.parentPath;
-    if (
-      use?.isCallExpression() &&
-      use.node.arguments.length === 1 &&
-      use.node.arguments[0] === reference.node &&
-      isStockCss(getModuleReference(use.get("callee")))
-    )
-      continue;
+    if (stockRuleConsumer(reference)) continue;
     if (
       use?.isMemberExpression() &&
       use.node.object === reference.node &&
-      use.parentPath.isVariableDeclarator() &&
-      use.key === "init"
+      ((use.parentPath.isVariableDeclarator() && use.key === "init") ||
+        use.parentPath.isReturnStatement())
     ) {
       const key = staticPropertyName(use.node.property, use.node.computed);
       if (key !== null && fields?.get(key) === true) continue;
@@ -1016,7 +1041,7 @@ export function planExtractionBindings(
   const branches = new Map<t.Node, readonly string[]>();
   const writeStatements = new Set<NodePath<t.ExpressionStatement>>();
   let consumer: ModuleReference | null | undefined;
-  let ruleArgument: t.Node | undefined;
+  const ruleReads = new Set<t.Node>();
   let runtimeBinding: Binding | undefined;
   const collect = (
     binding: Binding,
@@ -1069,16 +1094,13 @@ export function planExtractionBindings(
       else if (
         consumer?.kind === "import" &&
         isStockCss(consumer) &&
-        path === read.parentPath &&
-        path.isCallExpression() &&
-        path.node.arguments.length === 1 &&
-        path.node.arguments[0] === read.node
+        stockRuleConsumer(read) === path
       ) {
-        ruleArgument = read.node;
+        ruleReads.add(read.node);
         writes = precedingEsmRuleWrites(
           binding,
           read,
-          getState(program).publishedRuleArguments
+          getState(program).publishedRuleReads
         );
       }
       if (!writes) runtimeBinding ??= owner ?? binding;
@@ -1333,7 +1355,7 @@ export function planExtractionBindings(
   }
   return {
     classInput,
-    ruleArgument,
+    ruleReads,
     declarations,
     bindings,
     branches,
@@ -1416,7 +1438,7 @@ export function collectExtractionBindings(
   for (const call of nextOutputs) requireExtractionPublication(call);
   // Replacing the call detaches its argument's parent path. Retain the exact
   // stock CSS read so a later write can be planned across two publications.
-  if (plan.ruleArgument) state.publishedRuleArguments.add(plan.ruleArgument);
+  for (const read of plan.ruleReads) state.publishedRuleReads.add(read);
   for (const [dependent, predecessor] of plan.initializerDependencies)
     state.initializerDependencies.set(dependent, predecessor);
 

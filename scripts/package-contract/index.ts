@@ -220,6 +220,34 @@ async function main(): Promise<void> {
         join(consumerRoot, "fixture", "extraction")
       );
       await runNode(
+        ["fixture/modules/imported-initializer.mjs"],
+        join(consumerRoot, "fixture", "modules")
+      );
+      // Build once and load each condition's CJS in its own stock Node process.
+      if (linker === "npm") {
+        const root = await mkdtemp(
+          join(consumerRoot, "provider-initialization-")
+        );
+        try {
+          for (const action of [
+            "build",
+            "esm",
+            "commonjs",
+            "api",
+            "watch",
+            "client",
+            "ssr-bundled",
+            "ssr-external"
+          ])
+            await runNode(
+              ["fixture/modules/provider-initialization.mjs", action, root],
+              root
+            );
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+      await runNode(
         ["fixture/modules/compiler-execution.mjs"],
         join(consumerRoot, "fixture", "modules")
       );

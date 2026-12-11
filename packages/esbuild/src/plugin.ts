@@ -533,6 +533,46 @@ function createMinchoEsbuildPlugin(
         ownsBuildSetup?.(build) ??
         hasExactBuildPlugins(build.initialOptions, [plugin]);
       const ownedAliasSetupAtRegistration = ownsAliasSetup();
+      // Only this entry and its explicitly inspected static imports can
+      // observe the package cells. An extra root or loader withdraws ownership.
+      const host = build.initialOptions;
+      const entry =
+        extractCalls &&
+        nativeCss &&
+        Array.isArray(host.entryPoints) &&
+        host.entryPoints.length === 1
+          ? host.entryPoints[0]
+          : undefined;
+      const ownsProviderSetup = () =>
+        ownsAliasSetup() ||
+        getBuildTransaction(build.initialOptions)?.onlyMinchoPlugins === true;
+      const closedProviderEntry =
+        extractCalls &&
+        nativeCss &&
+        ownsProviderSetup() &&
+        build.esbuild.build === nativeBuild &&
+        host.bundle &&
+        !host.stdin &&
+        !includeNodeModulesPattern &&
+        !host.inject?.length &&
+        !host.alias &&
+        !host.define &&
+        !host.loader &&
+        !host.mangleProps &&
+        !host.pure?.length &&
+        !host.drop?.length &&
+        !host.dropLabels?.length &&
+        !host.banner &&
+        !host.footer &&
+        !host.preserveSymlinks &&
+        !host.external?.length &&
+        host.packages !== "external" &&
+        typeof entry === "string" &&
+        !entry.includes("*")
+          ? resolvePath(host.absWorkingDir ?? process.cwd(), entry)
+          : undefined;
+      const ownsProviderRoot = (path: string) =>
+        path === closedProviderEntry && ownsProviderSetup();
       const residentAliasInputs = new Map<string, readonly string[]>();
       async function aliasesPreserveNativeOwner(
         path: string,
@@ -1302,6 +1342,11 @@ function createMinchoEsbuildPlugin(
                 : {})
             },
             compilationCache,
+            ...(extractCalls && {
+              providerRoot: ownsProviderRoot(path)
+                ? ("closed" as const)
+                : ("open" as const)
+            }),
             staticCssEvalSourceProvider: provider,
             consumerRuntimeSource: async (
               id: string,
@@ -1629,7 +1674,8 @@ function createMinchoEsbuildPlugin(
                 ) {
                   // Native JS owns this file after our observed decline. A
                   // const export's binding cannot be replaced by define/inject.
-                  // This surface is consumed only for its lexical declaration.
+                  // A closed single-entry configuration separately certifies native
+                  // JS bytes for the bounded provider initialization proof.
                   const source = (
                     await (transaction
                       ? transaction.snapshot.readFile(file)
@@ -1638,10 +1684,16 @@ function createMinchoEsbuildPlugin(
                   const sourceHash = createHash("sha256")
                     .update(source)
                     .digest("hex");
+                  const nativeProviderInput = ownsProviderRoot(path);
                   return {
                     source,
                     sourceHash,
-                    version: sourceHash,
+                    ...(nativeProviderInput && {
+                      nativeProviderInput: true as const
+                    }),
+                    version: nativeProviderInput
+                      ? "provider-input/" + sourceHash
+                      : sourceHash,
                     watchFiles: [file],
                     authoringId: file
                   };
@@ -1763,7 +1815,30 @@ function createMinchoEsbuildPlugin(
         const generation = residentGeneration;
         const native =
           args.namespace === "file" && !speculativeScript.getStore();
-        const prepared = await prepareScript(args.path, native);
+        let prepared: Awaited<ReturnType<typeof prepareScript>>;
+        try {
+          prepared = await prepareScript(args.path, native);
+        } catch (error) {
+          if (
+            !extractCalls ||
+            !native ||
+            !(error instanceof Error) ||
+            !("staticCssEval" in error)
+          )
+            throw error;
+          // esbuild discards watches when onLoad throws. Keep the rejected
+          // input live so correcting a provider can recover the same context.
+          const watched = getWatchableStaticCssEvalDependencyFiles(
+            await rootRealpath,
+            error.staticCssEval as BabelTransformResult["staticCssEval"],
+            args.path
+          );
+          if (!watched.length) throw error;
+          return {
+            errors: [{ text: error.message, detail: error }],
+            watchFiles: [args.path, ...watched]
+          };
+        }
         if (prepared === deferredApplicationView)
           return native ? staleOrigin(args.path) : { watchFiles: [args.path] };
         if (!prepared) return;

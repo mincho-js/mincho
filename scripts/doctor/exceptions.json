@@ -2664,9 +2664,9 @@
     "file": "packages/babel/src/extraction.property.test.ts",
     "type": "warning",
     "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
-    "source": "resolution === \"relative\" ? root : join(root, \"node_modules\", preset);",
+    "source": "resolution === \"relative\" ? stage : join(stage, \"node_modules\", preset);",
     "count": 1,
-    "reason": "The isolated fixture builds a native Node package layout to compare packaged and relative ESM initialization order; it verifies both imports with require.resolve.",
+    "reason": "Each build and application stage creates its own native package layout and resolves both the preset and its effects subpath to compare packaged and relative ESM initialization order.",
     "expires": "2026-12-31"
   },
   {
@@ -2817,6 +2817,66 @@
     "source": "const external = join(paletteRoot, \"node_modules\", wrapper);",
     "count": 1,
     "reason": "The SSR fixture installs a sibling external CommonJS wrapper so Node resolves its token dependency independently of Vite’s bundled edge.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-prefix-installed-id",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const base = \"/app/node_modules/provider\";",
+    "count": 1,
+    "reason": "The simulated source provider returns installed-package IDs to exercise prefix ownership while the test supplies the module sources itself.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-application-manifest-boundary",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (dir.endsWith(\"/node_modules\")) return false;",
+    "count": 1,
+    "reason": "The package-name walk stops at the installation boundary so an enclosing consumer manifest cannot identify the selected CSS implementation.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-manifest-watch-boundary",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (dir.endsWith(\"/node_modules\")) break;",
+    "count": 1,
+    "reason": "The dependency walk records manifests for an observed provider file and stops before collecting manifests from the enclosing consumer.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-provider-order-installed-fixture",
+    "file": "packages/esbuild/src/registeredOrder.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const modules = join(root, \"node_modules\");",
+    "count": 1,
+    "reason": "The fixture installs a provider and an application CSS implementation to execute the selected method and check its receiver, side effects, and thrown value.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-provider-order-onload-js",
+    "file": "packages/esbuild/src/registeredOrder.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "The test’s onLoad callback returns JavaScript with esbuild’s built-in js loader to verify the diagnostic when the application supplies different palette code.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-registered-order-tsx-loader",
+    "file": "packages/integration/src/test/registeredOrder.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "The registration fixture runs the build and application graphs separately using esbuild’s TSX parser and its explicit React.createElement JSX factory.",
     "expires": "2026-12-31"
   }
 ]

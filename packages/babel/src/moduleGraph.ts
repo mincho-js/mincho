@@ -81,11 +81,15 @@ export type ModuleGraphRequest =
       runtimeOnly?: true;
       /** Request direct lexical binding declarations, never value provenance. */
       bindingSlotsOnly?: true;
+      /** Exact executable input. The caller verifies every dependency it uses. */
+      registrationOrder?: true;
     }
   | { kind: "token-reference"; id: string; name?: string; value?: string };
 
 /** Actual host-transformed bytes, never an inference from a filename. */
 export interface RuntimeModuleSource {
+  /** Exact native JS input for this closed provider root and loader configuration. */
+  readonly nativeProviderInput?: true;
   readonly source: string;
   readonly sourceHash: string;
   readonly watchFiles: readonly string[];
@@ -106,6 +110,7 @@ export type ModuleGraphFlow<T> = Generator<
 >;
 
 export interface SourceModule {
+  readonly source?: string;
   readonly id: string;
   readonly program: NodePath<t.Program>;
   readonly runtimeSource?: RuntimeModuleSource;
@@ -379,6 +384,7 @@ export function createModuleGraph(
 
     const record = {
       id,
+      source,
       program: parseProgram(id, source),
       ...(runtimeSource ? { runtimeSource } : {})
     };
@@ -2422,6 +2428,7 @@ export function createModuleGraph(
     dependencies,
     resolutions,
     exportDemands,
+    authoringCallContract,
     objectExportOrigins,
     load,
     resolveImport,

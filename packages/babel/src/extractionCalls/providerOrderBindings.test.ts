@@ -145,3 +145,58 @@ it("requests only named data reads before an eager provider invocation", () => {
     "b"
   ]);
 });
+
+it("invalidates the owner prefix when the selected class starts coercing at runtime", () => {
+  const source =
+    'import {theme,css} from "preset";export const label="panel "+theme;export const cls=css({color:"red"});';
+  const extractCalls = { preset: ["css"] };
+  const results = ['"light"', '{toString(){return "dark"}}'].map((theme) => {
+    const prepared = prepareModuleSourceFixture(
+      source,
+      { preset: `export const theme=${theme};export const css=r=>r.color;` },
+      extractCalls,
+      true
+    );
+    const { code, result } = babelTransform(source, {
+      preparedExtractCalls: prepared
+    });
+    const events: string[] = [];
+    const preset = {
+      theme:
+        theme === '"light"'
+          ? "light"
+          : {
+              toString() {
+                events.push("coerce");
+                return "dark";
+              }
+            },
+      css: (rule: { color: string }) => {
+        events.push("css");
+        return rule.color;
+      }
+    };
+    const sheet = executeModule(result[1], { preset });
+    const build = [...events];
+    events.length = 0;
+    const app = executeModule(code, { preset, [result[0]]: sheet });
+    expect(app.cls).toBe("red");
+    return {
+      build,
+      app: events,
+      label: app.label,
+      fingerprint: prepared.fingerprint
+    };
+  });
+  expect(results[0]).toMatchObject({
+    build: ["css"],
+    app: [],
+    label: "panel light"
+  });
+  expect(results[1]).toMatchObject({
+    build: [],
+    app: ["coerce", "css"],
+    label: "panel dark"
+  });
+  expect(results[0]!.fingerprint).not.toBe(results[1]!.fingerprint);
+});

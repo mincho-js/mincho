@@ -1,3 +1,4 @@
+import { executeModule } from "./testUtils/executeModule.js";
 import {
   mkdtempSync,
   writeFileSync,
@@ -375,6 +376,21 @@ describe("CommonJS extraction", () => {
       expect(result.result[1]).toContain('color: "red"');
       expect(result.code).not.toContain('color: "red"');
       expect(result.code).toContain(usage.split(" = ")[0]);
+      if (usage.startsWith("export const classes")) {
+        const factory = {
+          themeClass: "theme",
+          css: (rule: { color: string }) => "cls-" + rule.color
+        };
+        const sheet = executeModule(result.result[1], { "./factory": factory });
+        const app = executeModule(result.code, {
+          "./factory": factory,
+          [result.result[0]]: sheet
+        });
+        expect(app.cls).toBe("cls-red");
+        expect(app.classes).toEqual(
+          usage.includes("panel") ? "panel theme" : { primary: "theme" }
+        );
+      }
     }
   );
 
@@ -1638,3 +1654,55 @@ it("recognizes the TypeScript default interop fallback", () => {
   );
   expect(result.result[1]).toContain('color: "red"');
 });
+
+it.each([false, true])(
+  "preserves object coercion before the provider including its thrown identity (%s)",
+  (throws) => {
+    const run = fixture(
+      {
+        "factory.ts":
+          'export const token={toString(){return "theme"}};export const system={css(rule){return rule.color}};',
+        "entry.ts":
+          'import {system,token} from "./factory";export const theme="panel "+token;export const cls=system.css({color:"red"});'
+      },
+      { "./factory.ts": ["system.css"] }
+    );
+    const { code, result } = run("entry.ts");
+    const events: string[] = [];
+    const sentinel = {};
+    const system = {
+      css(rule: { color: string }) {
+        expect(this).toBe(system);
+        events.push("css");
+        return "cls-" + rule.color;
+      }
+    };
+    const factory = {
+      system,
+      token: {
+        toString() {
+          events.push("coerce");
+          if (throws) throw sentinel;
+          return "theme";
+        }
+      }
+    };
+    const sheet = executeModule(result[1], { "./factory": factory });
+    expect(events).toEqual([]);
+    const app = () =>
+      executeModule(code, { "./factory": factory, [result[0]]: sheet });
+    if (throws) {
+      let thrown;
+      try {
+        app();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBe(sentinel);
+      expect(events).toEqual(["coerce"]);
+    } else {
+      expect(app()).toMatchObject({ theme: "panel theme", cls: "cls-red" });
+      expect(events).toEqual(["coerce", "css"]);
+    }
+  }
+);

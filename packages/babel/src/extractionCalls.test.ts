@@ -15,6 +15,7 @@ import { transformSync } from "@babel/core";
 import { mincho$ } from "@mincho-js/css";
 import { execFileSync } from "node:child_process";
 import { analyzeExtractCalls } from "./extractionCalls/analysis.js";
+import { isExtractionCall } from "./extractionCalls/index.js";
 import { minchoBabelPlugin } from "./index.js";
 import { styledComponentPlugin } from "./styled.js";
 import { babelTransform } from "./testUtils/plugin.js";
@@ -2015,6 +2016,110 @@ describe("extractCalls configuration", () => {
     expect(events).toEqual(["require", "imported call", "required call"]);
   });
 
+  const mixedCssSource = `import { css as importedCss } from "esm-preset";
+    const { css: requiredCss } = require("cjs-preset");
+    export const imported = importedCss({ color: "blue" });
+    export const required = requiredCss({ color: "orange" });`;
+  const mixedCssOptions = (source: string) => ({
+    preparedExtractCalls: prepareModuleSourceFixture(
+      source,
+      {
+        "esm-preset": "export const css = makeCss();",
+        "cjs-preset": "exports.css = makeCss();"
+      },
+      { "esm-preset": ["css"], "cjs-preset": ["css"] }
+    )
+  });
+
+  it("publishes the destructured require and its getter before both CSS calls", () => {
+    const {
+      code,
+      result: [sidecar, source]
+    } = babelTransform(mixedCssSource, mixedCssOptions(mixedCssSource));
+    const events: string[] = [];
+    const modules = {
+      "esm-preset": {
+        css(rule: { color: string }) {
+          events.push("imported " + rule.color);
+          return rule.color;
+        }
+      },
+      get "cjs-preset"() {
+        events.push("load");
+        return {
+          get css() {
+            events.push("read");
+            return (rule: { color: string }) => {
+              events.push("required " + rule.color);
+              return rule.color;
+            };
+          }
+        };
+      }
+    };
+    const expected = executeModule(mixedCssSource, modules);
+    const ordered = ["load", "read", "imported blue", "required orange"];
+    expect(events).toEqual(ordered);
+    events.length = 0;
+    const published = executeModule(source, modules);
+    expect(events).toEqual(ordered);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: published }))
+    ).toEqual(expected);
+    expect(events).toEqual(ordered);
+  });
+
+  it.each([
+    ["earlier effect", "const { css", "observe(); const { css"],
+    [
+      "another static dependency",
+      "const { css",
+      'import "effects"; const { css'
+    ],
+    [
+      "load boundary",
+      "export const imported",
+      "observe(); export const imported"
+    ],
+    [
+      "call boundary",
+      "export const required",
+      "observe(); export const required"
+    ],
+    ["extra use", '"orange" });', '"orange" }); observe(requiredCss);'],
+    ["default", "css: requiredCss", "css: requiredCss = fallback()"],
+    ["computed key", "css: requiredCss", '["css"]: requiredCss'],
+    ["extra read", "css: requiredCss", "css: requiredCss, other"],
+    ["opaque loader", 'require("cjs-preset")', "require(choosePreset())"],
+    ["opaque import argument", 'color: "blue"', "color: observe()"],
+    ["opaque require argument", 'color: "orange"', "color: observe()"]
+  ])(
+    "declines a destructured require publication with %s",
+    (_case, from, to) => {
+      const source = mixedCssSource.replace(from, to);
+      const program = parseModuleProgram("/fixture/entry.ts", source);
+      (program.scope as ProgramScope).minchoData = {
+        cssFile: "entry.css.ts",
+        imports: new Map(),
+        nodes: [],
+        bindings: [],
+        extractCalls: mixedCssOptions(source).preparedExtractCalls
+      };
+      const decisions: boolean[] = [];
+      program.traverse({
+        CallExpression(call) {
+          const callee = call.get("callee");
+          if (
+            callee.isIdentifier({ name: "importedCss" }) ||
+            callee.isIdentifier({ name: "requiredCss" })
+          )
+            decisions.push(isExtractionCall(callee, false));
+        }
+      });
+      expect(decisions).toEqual([false, false]);
+    }
+  );
+
   it.each([
     [
       "import",
@@ -4008,5 +4113,81 @@ it.each([
     expect(
       step.value.exportOrigins?.[selected]?.stableNamedBindings ?? []
     ).toEqual(stable ? ["step"] : []);
+  }
+);
+
+it.each(["write()", "write?.()", "absent?.()"])(
+  "observes installed writer order and receiver identity for %s",
+  (invocation) => {
+    const source = `import {system} from "./reader"; import {write, absent} from "effects";
+      ${invocation}; export const cls=system.css();`;
+    const reader =
+      'import {cell} from "./state";export const system={css(){return cell.color}}';
+    const files = {
+      "/fixture/reader.ts": reader,
+      "/fixture/state.ts": 'export const cell={color:"red"}',
+      "/fixture/node_modules/effects/index.js":
+        'import {cell} from "./state";export const absent=undefined;export function write(){cell.color="blue"}'
+    };
+    const extractCalls = { "./reader": ["system.css"] };
+    const flow = analyzeExtractCalls({
+      source,
+      extractCalls,
+      root: "/fixture",
+      filename: "/fixture/entry.ts"
+    });
+    let step = flow.next();
+    while (!step.done) {
+      const req = step.value;
+      const id =
+        req.kind === "resolve"
+          ? {
+              "./reader": "/fixture/reader.ts",
+              "./state": "/fixture/state.ts",
+              effects: "/fixture/node_modules/effects/index.js"
+            }[req.source]
+          : undefined;
+      step = flow.next(
+        req.kind === "load"
+          ? (files[req.id as keyof typeof files] ?? null)
+          : (id ?? null)
+      );
+    }
+    const { code, result } = babelTransform(source, {
+      preparedExtractCalls: step.value
+    });
+    const events: string[] = [];
+    function realm(phase: string) {
+      let color = "red";
+      const system = {
+        css() {
+          expect(this).toBe(system);
+          events.push(phase + " css");
+          return color;
+        }
+      };
+      return {
+        "./reader": { system },
+        effects: {
+          absent: undefined,
+          write() {
+            events.push(phase + " write");
+            color = "blue";
+          }
+        }
+      };
+    }
+    const writes = invocation !== "absent?.()";
+    const expected = writes ? ["app write", "app css"] : ["app css"];
+    expect(executeModule(source, realm("app")).cls).toBe(
+      writes ? "blue" : "red"
+    );
+    expect(events).toEqual(expected);
+    events.length = 0;
+    const sheet = executeModule(result[1], realm("build"));
+    expect(
+      executeModule(code, { ...realm("app"), [result[0]]: sheet }).cls
+    ).toBe(writes ? "blue" : "red");
+    expect(events).toEqual(expected);
   }
 );

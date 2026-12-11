@@ -1,0 +1,18 @@
+{
+  "name": "@mincho-js-proof/ordered-palette",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./factory.d.mts",
+      "default": "./factory.mjs"
+    },
+    "./palette": {
+      "types": "./palette.d.mts",
+      "default": "./palette.mjs"
+    }
+  },
+  "dependencies": {
+    "@vanilla-extract/css": "1.21.3"
+  }
+}

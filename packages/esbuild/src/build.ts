@@ -106,6 +106,7 @@ export async function buildWithMincho(
     preludes: Map<string, string[]>
   ): Promise<Pass> => {
     const transaction: BuildTransaction = {
+      ...(!plugins && { onlyMinchoPlugins: true as const }),
       phase,
       snapshot,
       graphs: new Map(),

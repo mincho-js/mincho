@@ -1,3 +1,4 @@
+import { publishProviderPrefix } from "./transforms/providerPrefix.js";
 import {
   assertExtractionPublications,
   finishCapturedAuthoringOwners
@@ -181,6 +182,10 @@ function createMinchoBabelPlugin(
 
           const prepared = prepareExtractCalls(path, state);
           preprocess(path, prepared, state.file.opts);
+          const prefix =
+            prepared?.flatProviderOrder?.importedStyle ??
+            prepared?.providerPrefix;
+          if (prefix) publishProviderPrefix(path, prefix);
           if (admit?.(path.node) && retainLocalApplicationPhase(path, prepared))
             didReserve?.();
           if (state.opts.optimize?.styledComponents === true)

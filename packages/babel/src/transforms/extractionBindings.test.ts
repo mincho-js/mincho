@@ -419,6 +419,24 @@ describe("selected compound CommonJS declarators", () => {
 
 describe("ESM own data writes before css", () => {
   it.each([
+    [
+      "spread argument",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "{ ...rule }"
+    ],
+    [
+      "member argument",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "{ color: rule.color }"
+    ],
+    [
+      "deferred field read",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "rule"
+    ],
     ["direct literal", 'const rule = { color: "blue" };', 0],
     [
       "derived literal",
@@ -439,7 +457,16 @@ describe("ESM own data writes before css", () => {
     [
       "two snapshots",
       'const rule = { color: "red" }; export const first = css(rule); rule.color = "blue";',
-      0
+      0,
+      "rule",
+      "red"
+    ],
+    [
+      "spread then member snapshots",
+      'const rule = { color: "red" }; export const first = css({ ...rule }); rule.color = "blue";',
+      0,
+      "{ color: rule.color }",
+      "red"
     ],
     [
       "successive writes",
@@ -448,17 +475,25 @@ describe("ESM own data writes before css", () => {
     ]
   ] as const)(
     "links the exported class to the authored rule for %s",
-    (label, setup, marks) => {
+    (label, setup, marks, argument = "rule", firstColor?: string) => {
       const source = `import { css } from "@mincho-js/css";
       ${setup}
       export const color = rule.color;
-      export const cls = css(rule);`;
+      export const cls = css(${argument});
+      ${label === "deferred field read" ? "export function current() { return rule.color; }" : ""}`;
       const run = (transform: boolean) => {
         const rules = new Map<string, object>();
         const mark = vi.fn();
         const modules = new Map<string, unknown>([["@mincho-js/css", { css }]]);
         const execute = (code: string) => {
-          const app = { exports: {} as Record<string, string> };
+          const app = {
+            exports: {} as {
+              color: string;
+              cls: string;
+              first?: string;
+              current?: () => string;
+            }
+          };
           new Function(
             "module",
             "exports",
@@ -480,32 +515,35 @@ describe("ESM own data writes before css", () => {
           getIdentOption: () => "short"
         });
         setFileScope("rule.css.ts", "esm-data-writes");
+        let code = source;
+        let native: ReturnType<typeof execute> | undefined;
         try {
-          let code = source;
           if (transform) {
             const transformed = babelTransform(source);
             modules.set(transformed.result[0], execute(transformed.result[1]));
             code = transformed.code;
-          }
-          const app = execute(code);
-          return {
-            color: app.color,
-            cls: rules.get(app.cls!),
-            first: rules.get(app.first!),
-            ruleCount: rules.size,
-            marks: mark.mock.calls.length
-          };
+          } else native = execute(source);
         } finally {
           endFileScope();
           removeAdapter();
         }
+        const app = native ?? execute(code);
+        if (label === "deferred field read")
+          expect(app.current?.()).toBe("blue");
+        return {
+          color: app.color,
+          cls: rules.get(app.cls),
+          first: app.first && rules.get(app.first),
+          ruleCount: rules.size,
+          marks: mark.mock.calls.length
+        };
       };
       const authored = run(false);
       expect(authored).toEqual({
         color: "blue",
         cls: { color: "blue" },
-        first: label === "two snapshots" ? { color: "red" } : undefined,
-        ruleCount: label === "two snapshots" ? 2 : 1,
+        first: firstColor && { color: firstColor },
+        ruleCount: firstColor ? 2 : 1,
         marks
       });
       expect(run(true)).toEqual(authored);

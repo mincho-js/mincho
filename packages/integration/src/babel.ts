@@ -208,6 +208,8 @@ export interface StaticCssEvalSourceProvider {
 /** @internal An AST-observed edge, not a filename-only intrinsic assertion. */
 export type IntrinsicEffectRequest =
   | { purpose: "registered-binding-slots" }
+  /** Selected executable bytes for a bounded registration and its literal prefix. */
+  | { purpose: "registered-order" }
   | { purpose: "commonjs-runtime-order"; targetId: string }
   | {
       /** Existing eligible runtime view, for intrinsic observation only. */
@@ -229,6 +231,7 @@ export type IntrinsicEffectRequest =
 /** @internal The consumer surface observed from the host's existing transform. */
 export type ConsumerRuntimeSource =
   | {
+      nativeProviderInput?: true;
       source: string;
       sourceHash: string;
       version: string;
@@ -484,6 +487,9 @@ export type BabelOptions = Omit<
   experimental?: PluginOptions["experimental"];
   staticCssEvalProvider?: PluginOptions["staticCssEvalProvider"];
 
+  /** @internal Host scope for an ordered provider initialization. */
+  providerRoot?: "open" | "closed" | "entry";
+
   /** @internal Async source provider used to prepare imported css eval data. */
   staticCssEvalSourceProvider?: StaticCssEvalSourceProvider;
   /**
@@ -500,6 +506,8 @@ export type BabelOptions = Omit<
 };
 
 export type BabelTransformResult = {
+  /** @internal Host-selected modules whose importers must belong to this entry. */
+  readonly orderedStyleInputs?: readonly string[];
   /** @internal Effective owner syntax reused by extracted dependency compilation. */
   readonly parserPlugins?: NonNullable<BabelOptions["parserOpts"]>["plugins"];
   /** @internal Original use graph; never emitted to the application. */
@@ -818,6 +826,7 @@ export async function transformSourceUncached(
     privateRecipes: _privateRecipes,
     diagnostics,
     extractCalls: configuredExtractCalls,
+    providerRoot,
     jsxCssProp = false,
     optimize,
     bundleSize,
@@ -1064,13 +1073,24 @@ export async function transformSourceUncached(
     left.every((node, index) => t.isNodesEquivalent(node, right[index]!));
   let parserPlugins = babelCoreOptions.parserOpts?.plugins;
 
+  let providerConfigClosed = false;
   const prepareCalls = (
     registrations: NonNullable<typeof extractCalls>,
-    program: NodePath<t.Program> | undefined
+    program: NodePath<t.Program> | undefined,
+    importsChanged = false
   ) =>
     prepareExtractCalls(
       {
         extractCalls: registrations,
+        importsChanged,
+        providerRoot:
+          providerRoot === "closed" &&
+          (!providerConfigClosed ||
+            hasConfiguredChanges ||
+            observedGeneratorOverride ||
+            !sameInstalledCssPackage(path))
+            ? "open"
+            : providerRoot,
         root,
         filename: path,
         source,
@@ -1142,9 +1162,17 @@ export async function transformSourceUncached(
     let extraction: InternalPreparedExtractCalls | undefined;
     if (extractCalls !== undefined) {
       try {
-        extraction = await prepareCalls(extractCalls, analysis);
+        extraction = await prepareCalls(
+          extractCalls,
+          analysis,
+          importExportsChanged
+        );
       } catch (error) {
-        if (!(error instanceof InternalExtractCallsError)) throw error;
+        if (
+          !(error instanceof InternalExtractCallsError) ||
+          error.requiresDiagnostic
+        )
+          throw error;
         for (const file of error.dependencies)
           extractCallsDependencies.add(file);
       }
@@ -1292,6 +1320,15 @@ export async function transformSourceUncached(
       ...(inputSourceMap !== undefined ? { inputSourceMap } : {})
     };
 
+    if (providerRoot === "closed" && !hasConfiguredChanges) {
+      const config = await loadPartialConfigAsync(transformOptions);
+      providerConfigClosed =
+        !!config &&
+        !config.hasFilesystemConfig() &&
+        config.options.plugins?.length === transformOptions.plugins?.length &&
+        (config.options.presets?.length ?? 0) ===
+          (transformOptions.presets?.length ?? 0);
+    }
     const compilerPlugins = transformOptions.plugins;
     const parseConfiguredProgram = async () => {
       let configuredOptions = transformOptions;
@@ -1786,6 +1823,10 @@ export async function transformSourceUncached(
     });
 
   return {
+    ...(options.preparedExtractCalls?.flatProviderOrder?.importedStyle && {
+      orderedStyleInputs:
+        options.preparedExtractCalls.flatProviderOrder.importedStyle.inputs
+    }),
     ...(applicationPass?.applied() ? { nativeApplicationPhase: true } : {}),
     ...(parserPlugins ? { parserPlugins: [...parserPlugins] } : {}),
     ...(result.ast?.type === "File"

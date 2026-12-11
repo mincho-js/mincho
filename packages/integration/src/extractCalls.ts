@@ -91,6 +91,9 @@ export function retainRuntimeSourceDependencies(
   };
 
   return async (id, request) => {
+    // Without the application's resolver the bytes do not identify which
+    // module this particular import or require actually selected.
+    if (request?.purpose === "registered-order" && !provider) return undefined;
     const runtime = await (request === undefined
       ? runtimeSource(id)
       : runtimeSource(id, request));
@@ -103,7 +106,10 @@ export function retainRuntimeSourceDependencies(
     // watches; rewalking every authoring closure here is redundant. Inputs of
     // a virtual authoringId absent from emitted edges remain the host's watch/
     // version responsibility, just like any other erased transform input.
+    // Registered order separately validates the selected style endpoint and
+    // every crossed module. Its receipt supplies bytes only for this purpose.
     if (
+      request?.purpose === "registered-order" ||
       request?.purpose === "registered-binding-slots" ||
       request?.purpose === "commonjs-runtime-order" ||
       request?.purpose === "intrinsic-effects" ||
