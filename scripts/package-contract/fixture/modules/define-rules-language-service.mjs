@@ -1,19 +1,31 @@
 import assert from "node:assert/strict";
 import { dirname, join } from "node:path";
+import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const root = dirname(fileURLToPath(import.meta.url));
-const expected = new Map();
-const positions = new Map();
-function cursor(label, names) {
-  expected.set(label, names);
-  return `/*completion:${label}*/`;
+const property = ts.ScriptElementKind.memberVariableElement;
+const literal = ts.ScriptElementKind.string;
+function cursor(label, names, kind, excluded = []) {
+  return { label, names, kind, excluded };
+}
+
+// Cursor interpolations record offsets in the exact source the editor sees.
+function editorFile(parts, ...sites) {
+  let source = parts[0];
+  const completions = [];
+  for (const [index, site] of sites.entries()) {
+    if (typeof site === "string") source += site;
+    else completions.push({ ...site, position: source.length });
+    source += parts[index + 1];
+  }
+  return { source, completions };
 }
 
 // Use the declaration files an editor loads from an installed package. Valid
 // source checks inference as well as the language service's completion list.
-const marked = `
+const defineRules = editorFile`
 import { defineRules, rules as standaloneRules } from "@mincho-js/css";
 const definitions = defineRules({
   properties: {
@@ -175,22 +187,208 @@ restricted({ color: "brand" });
 contextualMixin({ px: "small" })({ tone: "missing" });
 `;
 
-let removed = 0;
-const source = marked.replace(
-  /\/\*completion:([\w-]+)\*\//g,
-  (marker, label, offset) => {
-    positions.set(label, offset - removed);
-    removed += marker.length;
-    return "";
+const explicit = editorFile`
+import { defineRules, type CSSRule } from "@mincho-js/css";
+type Options = { example?: { read?: () => string }; color?: "ink" | "paper" };
+const { css } = defineRules({
+  properties: {
+    example: (options: { read?: () => string }) => ({ color: options.read?.() ?? "navy" }),
+    color: { ink: "navy", paper: "white", accent: "red" }
+  },
+  context: { preferredColor: "ink" }
+});
+
+css<Options>({ ${cursor("explicit-css-keys", ["example", "color"], property)} });
+css<Options>({ example: {}, color: "${cursor("explicit-css-color", ["ink", "paper"], literal, ["accent"])}ink" }) satisfies string;
+css<Options>(context => ({
+  example: {}, color: context.${cursor("explicit-css-context", ["preferredColor"], property)}preferredColor
+})) satisfies string;
+
+css.raw<Options>({ ${cursor("explicit-raw-keys", ["example", "color"], property)} });
+css.raw<Options>({ example: {}, color: "${cursor("explicit-raw-color", ["ink", "paper"], literal, ["accent"])}paper" }) satisfies CSSRule;
+css.raw<Options>(context => ({
+  example: {}, color: context.${cursor("explicit-raw-context", ["preferredColor"], property)}preferredColor
+})) satisfies CSSRule;
+
+// @ts-expect-error The configured accent token is outside the caller's Options.
+css<Options>({ color: "accent" });
+// @ts-expect-error The raw callback receives only the configured context.
+css.raw<Options>(context => ({ color: context.unknownColor }));
+// @ts-expect-error The optional callback must be omitted from the supplied style.
+css<Options>({ example: { read: () => "red" } });
+// @ts-expect-error The same restriction applies to returned raw styles.
+css.raw<Options>(() => ({ example: { read: () => "red" } }));
+`;
+
+const themeUI = editorFile`
+import { defineRules, theme } from "@mincho-js/css";
+import { themeSpec } from "@mincho-js/theme-ui";
+const [, vars] = theme({
+  colors: { surfaceQuiet: "#fff", inkStrong: "#123" },
+  space: { cardInset: "4px", pageGutter: "16px" }
+});
+const { css } = defineRules(themeSpec(vars));
+css({ ${cursor("theme-keys", ["color", "px", "_md"], property)} });
+css({
+  color: "${cursor("theme-color", ["surfaceQuiet", "inkStrong"], literal, ["pageGutter"])}surfaceQuiet",
+  px: "${cursor("theme-px", ["cardInset", "pageGutter"], literal, ["inkStrong"])}cardInset"
+});
+// @ts-expect-error Horizontal padding accepts space tokens.
+css({ px: "inkStrong" });
+`;
+
+const composition = editorFile`
+import { css as standaloneCss, defineRules } from "@mincho-js/css";
+import { defineRules as forReact, styled as globalStyled } from "@mincho-js/react";
+
+const definition = defineRules({
+  properties: { color: { ink: "navy", mist: "gray" }, padding: { snug: 4, roomy: 12 } },
+  conditions: { hover: { selector: "&:hover" } },
+  context: { defaultInk: "ink" }
+});
+const { css, rules, styled } = forReact(definition);
+const surface = css({
+  ${cursor("surface-keys", ["_hover", "padding"], property)}color: "${cursor("surface-color", ["ink", "mist"], literal)}ink"
+});
+
+// Standalone css.with accepts an existing class in its returned style list.
+const outline = standaloneCss.with<{ outlineStyle: "solid" | "dashed" }>(style => [
+  surface, { outlineStyle: style.${cursor("outline-style", ["outlineStyle"], property)}outlineStyle }
+]);
+const parent = rules({
+  base: outline({ outlineStyle: "${cursor("outline-value", ["solid", "dashed"], literal, ["double"])}solid" }),
+  variants: { tone: { muted: { color: "mist" }, strong: { color: "ink" } } }
+});
+const withDensity = rules.with(style => ({
+  base: { padding: style.${cursor("density-style", ["padding", "_hover"], property)}padding },
+  variants: { density: {
+    compact: context => ({ color: context.${cursor("density-context", ["defaultInk"], property)}defaultInk }),
+    spacious: { padding: "roomy" }
+  } }
+}));
+const action = withDensity.extends(parent, {
+  _hover: { padding: "${cursor("extended-padding", ["snug", "roomy"], literal)}snug" }
+});
+
+export const Button = styled.${cursor("styled-intrinsics", ["button", "a", "svg"], property)}button({
+  base: action({
+    ${cursor("inherited-groups", ["density"], property)}tone: "${cursor("inherited-tone", ["muted", "strong"], literal)}muted"
+  }),
+  variants: { intent: {
+    primary: context => {
+      // @ts-expect-error Recipe variants are absent from the configured context.
+      context.tone;
+      return { color: context.${cursor("button-context", ["defaultInk"], property, ["tone"])}defaultInk satisfies "ink" };
+    },
+    secondary: action({ density: "${cursor("inherited-density", ["compact", "spacious"], literal)}compact" })
+  } },
+  compoundVariants: selection => [{
+    condition: [selection.${cursor("button-selector-group", ["intent"], property, ["tone"])}intent.${cursor("button-selector", ["primary", "secondary"], property)}primary],
+    style: { _hover: { color: "${cursor("button-color", ["mist", "ink"], literal)}ink" } }
+  }]
+});
+
+// The top-level styled factory can wrap a component using resolved recipe options.
+export const ToolbarButton = globalStyled(Button, withDensity.raw({ padding: "snug" }));
+// @ts-expect-error The standalone restriction survives the with callback.
+outline({ outlineStyle: "double" });
+// @ts-expect-error The inherited recipe retains its parent's variant vocabulary.
+action({ tone: "compact" });
+`;
+
+function componentUse(extension) {
+  return editorFile`
+import { Button, ToolbarButton } from "./composition-editor.${extension === "mts" ? "mjs" : "cjs"}";
+<Button ${cursor("button-attributes", ["intent", "disabled", "type"], property, ["tone", "density"])} />;
+<Button intent="${cursor("button-intent", ["primary", "secondary"], literal)}secondary" />;
+<ToolbarButton ${cursor("wrapped-attributes", ["density", "intent", "disabled"], property, ["tone"])} />;
+<ToolbarButton
+  intent="${cursor("wrapped-intent", ["primary", "secondary"], literal, ["compact"])}primary"
+  density="${cursor("wrapped-density", ["compact", "spacious"], literal, ["primary"])}compact"
+/>;
+// @ts-expect-error A private recipe variant is not a component prop.
+<Button density="compact" />;
+// @ts-expect-error The wrapper preserves the original component's variant values.
+<ToolbarButton intent="compact" />;
+`;
+}
+
+function checkCompletions(group, file, extension, options) {
+  const files = new Map([[join(root, `${group}-editor.${extension}`), file]]);
+  if (group === "composition") {
+    files.set(join(root, "consumer.tsx"), componentUse(extension));
   }
-);
+  const settings =
+    group === "composition"
+      ? { ...options, jsx: ts.JsxEmit.ReactJSX }
+      : options;
+  const host = {
+    ...ts.sys,
+    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
+    getCompilationSettings: () => settings,
+    getScriptFileNames: () => [...files.keys()],
+    getScriptVersion: () => "0",
+    getScriptSnapshot(file) {
+      const text = files.get(file)?.source ?? ts.sys.readFile(file);
+      return text === undefined
+        ? undefined
+        : ts.ScriptSnapshot.fromString(text);
+    },
+    getCurrentDirectory: () => root,
+    getDefaultLibFileName: (settings) => ts.getDefaultLibFilePath(settings),
+    fileExists: (file) => files.has(file) || ts.sys.fileExists(file)
+  };
+  const service = ts.createLanguageService(host);
+  try {
+    let count = 0;
+    for (const [filename, { completions }] of files) {
+      const diagnostics = [
+        ...service.getCompilerOptionsDiagnostics(),
+        ...service.getSyntacticDiagnostics(filename),
+        ...service.getSemanticDiagnostics(filename)
+      ];
+      assert.equal(
+        diagnostics.length,
+        0,
+        ts.formatDiagnostics(diagnostics, {
+          getCanonicalFileName: (file) => file,
+          getCurrentDirectory: () => root,
+          getNewLine: () => "\n"
+        })
+      );
+      for (const { label, names, kind, excluded, position } of completions) {
+        const result = service.getCompletionsAtPosition(filename, position, {});
+        const entries = result?.entries ?? [];
+        for (const name of names) {
+          assert(
+            entries.some(
+              (entry) => entry.name === name && (!kind || entry.kind === kind)
+            ),
+            `${extension} ${label}: missing ${name}`
+          );
+        }
+        for (const name of excluded) {
+          assert(
+            !entries.some((entry) => entry.name === name),
+            `${extension} ${label}: unexpected ${name}`
+          );
+        }
+      }
+      count += completions.length;
+    }
+    console.log(
+      `[${group} language service] ${extension}: inference and ${count} completion sites passed`
+    );
+  } finally {
+    service.dispose();
+  }
+}
 
 for (const [extension, module, moduleResolution] of [
   ["mts", ts.ModuleKind.NodeNext, ts.ModuleResolutionKind.NodeNext],
   ["cts", ts.ModuleKind.NodeNext, ts.ModuleResolutionKind.NodeNext],
   ["ts", ts.ModuleKind.CommonJS, ts.ModuleResolutionKind.Node10]
 ]) {
-  const filename = join(root, `define-rules-editor.${extension}`);
   const options = {
     strict: true,
     skipLibCheck: true,
@@ -199,53 +397,16 @@ for (const [extension, module, moduleResolution] of [
     moduleResolution,
     types: []
   };
-  const host = {
-    ...ts.sys,
-    useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
-    getCompilationSettings: () => options,
-    getScriptFileNames: () => [filename],
-    getScriptVersion: () => "0",
-    getScriptSnapshot(file) {
-      const text = file === filename ? source : ts.sys.readFile(file);
-      return text === undefined
-        ? undefined
-        : ts.ScriptSnapshot.fromString(text);
-    },
-    getCurrentDirectory: () => root,
-    getDefaultLibFileName: (settings) => ts.getDefaultLibFilePath(settings),
-    fileExists: (file) => file === filename || ts.sys.fileExists(file)
+  const groups = {
+    "define-rules": defineRules,
+    explicit,
+    "theme-ui": themeUI,
+    composition
   };
-  const service = ts.createLanguageService(host);
-  try {
-    const diagnostics = [
-      ...service.getCompilerOptionsDiagnostics(),
-      ...service.getSyntacticDiagnostics(filename),
-      ...service.getSemanticDiagnostics(filename)
-    ];
-    assert.equal(
-      diagnostics.length,
-      0,
-      ts.formatDiagnostics(diagnostics, {
-        getCanonicalFileName: (file) => file,
-        getCurrentDirectory: () => root,
-        getNewLine: () => "\n"
-      })
-    );
-    for (const [label, names] of expected) {
-      const result = service.getCompletionsAtPosition(
-        filename,
-        positions.get(label),
-        {}
-      );
-      const candidates = new Set(result?.entries.map((entry) => entry.name));
-      for (const name of names) {
-        assert(candidates.has(name), `${extension} ${label}: missing ${name}`);
-      }
-    }
-    console.log(
-      `[define-rules language service] ${extension}: inference and ${expected.size} completion sites passed`
-    );
-  } finally {
-    service.dispose();
+  for (const [group, file] of Object.entries(groups)) {
+    if (extension === "ts" && group !== "define-rules") continue;
+    test(`${group}.${extension}`, () => {
+      checkCompletions(group, file, extension, options);
+    });
   }
 }
