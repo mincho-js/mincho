@@ -209,6 +209,19 @@ async function main(): Promise<void> {
         true
       );
       await runNode(
+        [
+          "fixture/modules/styled-recipe-docs.mjs",
+          join(
+            repoRoot,
+            "site/src/content",
+            linker === "npm" ? "" : "ko",
+            "styled.mdx"
+          )
+        ],
+        join(consumerRoot, "fixture", "modules", "styled-recipe-docs"),
+        true
+      );
+      await runNode(
         ["fixture/modules/squircle.mjs"],
         join(consumerRoot, "fixture", "modules")
       );
