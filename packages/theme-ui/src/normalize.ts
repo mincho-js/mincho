@@ -56,19 +56,32 @@ type ArrayKeys<T extends readonly unknown[]> =
   | Exclude<Extract<keyof T, string>, keyof unknown[]>
   | (number extends T["length"] ? number : never);
 
+type ScaleEntries<T> = T extends readonly unknown[]
+  ? { [K in keyof T as K extends ArrayKeys<T> ? Index<K> : never]: T[K] }
+  : T;
+
+type OptionalEntryKey<K, V> = undefined extends V
+  ? [Exclude<V, undefined>] extends [never]
+    ? never
+    : K
+  : never;
+
+// Classify source entries before recursing into their values.
+type DefinedEntries<T> = {
+  [K in keyof T as undefined extends T[K] ? never : K]: T[K];
+} & {
+  [K in keyof T as OptionalEntryKey<K, T[K]>]?: Exclude<T[K], undefined>;
+};
+
+type NormalizeEntries<T, S> = { -readonly [K in keyof T]: Normalize<T[K], S> };
+
 type Normalize<T, S> = T extends undefined
   ? undefined
   : T extends string | number
     ? S extends LengthScale
       ? string
       : T
-    : T extends readonly unknown[]
-      ? {
-          -readonly [
-            K in keyof T as K extends ArrayKeys<T> ? Index<K> : never
-          ]: Normalize<T[K], S>;
-        }
-      : { -readonly [K in keyof T]: Normalize<T[K], S> };
+    : NormalizeEntries<DefinedEntries<ScaleEntries<T>>, S>;
 
 // Each source replaces its defaults; omitted optional scales keep a fallback.
 type EffectiveScales<T> = T extends unknown
@@ -139,7 +152,10 @@ type ColorTokens<T> = {
   ]: ColorValue<NonNullable<UnionValue<T, K>>>;
 } & {
   [
-    K in UnionKeys<T> as K extends RequiredColorKeys<T> ? never : Index<K>
+    K in Exclude<UnionKeys<T>, RequiredColorKeys<T>> as OptionalEntryKey<
+      Index<K>,
+      UnionValue<T, K>
+    >
   ]?: ColorValue<NonNullable<UnionValue<T, K>>>;
 };
 
