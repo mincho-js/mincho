@@ -5,6 +5,7 @@ import {
   parse as parseCss,
   type CssNode
 } from "css-tree";
+import * as integration from "@mincho-js/integration";
 import {
   InternalCompilationCache,
   InternalRuntimeOptimizations
@@ -37,6 +38,7 @@ import {
   normalizePath,
   resolveConfig,
   transformWithEsbuild,
+  parseAst,
   type DevEnvironment,
   type InlineConfig,
   type Plugin,
@@ -310,6 +312,393 @@ function optimizerFixtureConfig(root: string, pkg: string): InlineConfig {
     optimizeDeps: { noDiscovery: true, include: [pkg] }
   };
 }
+
+const paletteEntry = (request: string) => `
+  import { css } from "@mincho-js/css";
+  import { tone } from "${request}";
+  export const host = tone;
+  export const cls = css({ color: tone, marginLeft: 7 });`;
+
+// Follow the imports actually emitted by Vite. In particular, a path-only
+// lookup here would make two different query variants look interchangeable.
+async function executePaletteClient(
+  env: DevEnvironment,
+  url: string
+): Promise<Record<string, string>> {
+  const graph = env.moduleGraph;
+  const node = await graph.getModuleByUrl(url.replace(/^\/@id\/__x00__/, "\0"));
+  if (!node?.id) throw new Error("Missing client module " + url);
+  if (
+    node.id.includes(".vanilla.css") ||
+    node.id.startsWith("\0mincho-virtual-css:") ||
+    node.id.endsWith("/packages/css/dist/esm/index.mjs")
+  )
+    return {};
+  const published = await env.transformRequest(node.url);
+  if (!published) throw new Error("Unpublished client module " + url);
+  const imports = new Map<string, object>();
+  for (const item of parseAst(published.code).body) {
+    if (item.type !== "ImportDeclaration") continue;
+    const request = item.source.value;
+    if (typeof request !== "string") throw new Error("Invalid import source");
+    imports.set(request, await executePaletteClient(env, request));
+  }
+  const { code } = await transformWithEsbuild(published.code, url, {
+    loader: "js",
+    format: "cjs"
+  });
+  const module = { exports: {} as Record<string, string> };
+  new Function("module", "exports", "require", code)(
+    module,
+    module.exports,
+    (id: string) => {
+      if (!imports.has(id)) throw new Error("Unexpected client import " + id);
+      return imports.get(id);
+    }
+  );
+  return module.exports;
+}
+
+function checkPalette(app: Record<string, string>, css: string, color: string) {
+  expect(app.host).toBe(color);
+  const rules = classRuleDeclarations(app.cls, css);
+  expect(rules).toHaveLength(1);
+  expect(rules[0]?.filter((entry) => entry.property === "color")).toEqual([
+    { property: "color", value: color, important: false }
+  ]);
+  expect(rules[0]).toContainEqual({
+    property: "margin-left",
+    value: "7px",
+    important: false
+  });
+}
+
+async function checkPaletteDev(
+  server: ViteDevServer,
+  color: string,
+  url = "/entry.ts"
+) {
+  const client = server.environments.client!;
+  const output = await readCssPropOutput(client, url);
+  const app = await executePaletteClient(client, url);
+  checkPalette(app, output.css, color);
+  const ssr = await server.ssrLoadModule(url);
+  const styles = await readCssPropOutput(server.environments.ssr!, url);
+  checkPalette(ssr, styles.css, color);
+  return app.cls;
+}
+
+async function paletteServer(
+  root: string,
+  plugins: Plugin[],
+  discover = false
+) {
+  return createServer({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    plugins,
+    server: { middlewareMode: true, watch: null, preTransformRequests: false },
+    optimizeDeps: discover
+      ? { entries: ["entry.ts"], exclude: ["@mincho-js/css"] }
+      : { noDiscovery: true }
+  });
+}
+
+async function paletteBuild(
+  root: string,
+  plugins: Plugin[],
+  input = "entry.ts"
+) {
+  const output = await build({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    plugins,
+    build: {
+      write: false,
+      minify: false,
+      cssMinify: false,
+      rollupOptions: {
+        input: join(root, input),
+        preserveEntrySignatures: "strict",
+        output: { format: "cjs", exports: "named" }
+      }
+    }
+  });
+  const files = [output].flat().flatMap((o) => ("output" in o ? o.output : []));
+  const entry = files.find((f) => f.type === "chunk" && f.isEntry);
+  if (entry?.type !== "chunk") throw new Error("Missing palette entry");
+  const app: Record<string, string> = {};
+  new Function("exports", entry.code)(app);
+  const { importedCss } = (
+    entry as Rollup.OutputChunk & {
+      viteMetadata: { importedCss: Set<string> };
+    }
+  ).viteMetadata;
+  const css = files
+    .flatMap((f) =>
+      f.type === "asset" && importedCss.has(f.fileName)
+        ? [String(f.source)]
+        : []
+    )
+    .join("\n");
+  return { app, css };
+}
+
+it.each(["?flavor=blue", "", "?v=123"])(
+  "links the retained client loader output for palette.js%s",
+  async (suffix) => {
+    vi.stubEnv("NODE_ENV", "production");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const red = 'export const tone = "red";';
+    const blue = 'export const tone = "blue";';
+    const request = "./palette.js";
+    const root = await createFixture({
+      "package.json": '{"name":"palette-app","type":"module"}',
+      "palette.js": red,
+      "entry.js":
+        'import { tone } from "./palette.js"; export const host = tone;'
+    });
+    const owner = join(root, "entry.js");
+    const file = join(root, "palette.js");
+    const selected = file + suffix;
+    const loads: string[] = [];
+    let sidecar: string | null | undefined;
+    const plugin: Plugin = {
+      name: "selected-palette",
+      enforce: "pre",
+      resolveId(id, importer) {
+        if (id === request && importer === owner) return selected;
+      },
+      load(id) {
+        if (id !== selected) return;
+        loads.push(id);
+        return blue;
+      },
+      generateBundle() {
+        const ids = this.getModuleInfo(owner)!.importedIds;
+        expect(ids.filter((id) => id.startsWith(file))).toEqual([selected]);
+        expect(this.getModuleInfo(selected)?.code).toBe(blue);
+        const css = ids.find((id) => id.startsWith("\0mincho-extracted-css:"));
+        if (css) sidecar = this.getModuleInfo(css)?.code;
+      }
+    };
+    const stock = await paletteBuild(root, [plugin], "entry.js");
+    expect(stock.app.host).toBe("blue");
+    expect(loads.splice(0)).toEqual([selected]);
+    expect(sidecar).toBeUndefined();
+
+    await writeFile(owner, paletteEntry(request));
+    const { app, css } = await paletteBuild(
+      root,
+      [plugin, minchoVitePlugin()],
+      "entry.js"
+    );
+    expect(loads).toEqual([selected]);
+    expect(await readFile(file, "utf8")).toBe(red);
+    expect(app.host).toBe(stock.app.host);
+    expect(app.cls).toMatch(/^[\w-]+$/);
+    expect(sidecar).toMatch(new RegExp("['\"]" + app.cls + "['\"]"));
+    const rules = [
+      ...css.matchAll(new RegExp("\\." + app.cls + "\\s*\\{([^}]*)\\}", "g"))
+    ];
+    expect(rules).toHaveLength(1);
+    expect(rules[0]![1]?.trim()).toMatch(/^color: blue;\s*margin-left: 7px;$/);
+  },
+  60000
+);
+
+it("diagnoses a selected loader variant with an unverified re-export", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"palette-app","type":"module"}',
+    "entry.js": paletteEntry("./palette.js"),
+    "palette.js": 'export const tone = "red";',
+    "child.js": 'export const tone = "blue";'
+  });
+  const selected = join(root, "palette.js?v=123&flavor=blue");
+  await expect(
+    paletteBuild(
+      root,
+      [
+        {
+          name: "forwarded-palette",
+          enforce: "pre",
+          resolveId(id) {
+            if (id === "./palette.js") return selected;
+          },
+          load(id) {
+            if (id === selected) return 'export {tone} from "./child.js";';
+          }
+        },
+        minchoVitePlugin()
+      ],
+      "entry.js"
+    )
+  ).rejects.toThrow(
+    /Cannot verify selected CSS data dependency \.\/palette\.js from .*entry\.js resolved to .*palette\.js\?v=123&flavor=blue/
+  );
+});
+
+const formattedPalette =
+  'export const palette = { primary: "lime" };\nexport const tone = palette.primary;\n';
+
+it("links the same published TypeScript palette after reprinting and type erasure", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"palette-app","type":"module"}',
+    "entry.ts": paletteEntry("./tone.ts")
+  });
+  const file = join(root, "tone.ts");
+  let original: string | undefined;
+  let token: string | undefined;
+  for (const source of [
+    formattedPalette,
+    'export const palette={primary:"lime"};export const tone=palette.primary;',
+    formattedPalette.replace("};", "} as const;"),
+    formattedPalette.replace("lime", "gold").replace("};", "} as const;")
+  ]) {
+    const color = source.includes("gold") ? "gold" : "lime";
+    await writeFile(file, source);
+    const server = await paletteServer(root, [minchoVitePlugin()]);
+    try {
+      const result =
+        await server.environments.client!.transformRequest("/tone.ts");
+      expect(result).toBeTruthy();
+      original ??= result!.code;
+      if (color === "lime") expect(result!.code).toBe(original);
+      const current = await checkPaletteDev(server, color);
+      token ??= current;
+      if (color === "lime") expect(current).toBe(token);
+      else expect(await checkPaletteDev(server, color)).toBe(current);
+    } finally {
+      await server.close();
+    }
+    const { app, css } = await paletteBuild(root, [minchoVitePlugin()]);
+    checkPalette(app, css, color);
+  }
+}, 120000);
+
+it("uses the selected palette member and rejects unproven replacements", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"palette-app","type":"module"}',
+    "entry.ts": paletteEntry("./tone.ts"),
+    "tone.ts": formattedPalette
+  });
+  const publish = (object: string) =>
+    paletteBuild(root, [
+      minchoVitePlugin(),
+      {
+        name: "replace-palette",
+        enforce: "post",
+        transform(code, id) {
+          if (id === join(root, "tone.ts"))
+            return code.replace('{ primary: "lime" }', object);
+        }
+      }
+    ]);
+  const { app, css } = await publish('{ primary: "blue" }');
+  checkPalette(app, css, "blue");
+  for (const value of [
+    '{ get primary() { return "red" } }',
+    "{ primary: getColor() }",
+    '{ other: "red" }'
+  ])
+    await expect(publish(value)).rejects.toThrow(
+      /Cannot evaluate transformed CSS data dependency .*tone\.ts/
+    );
+}, 60000);
+
+it.each(["cjs", "cts", "ts", "mjs"])(
+  "links the local .%s palette through Vite's static client edge",
+  async (extension) => {
+    const common = extension.startsWith("c");
+    const request = "./tone." + extension;
+    const root = await createFixture({
+      "package.json": '{"name":"edge-app","type":"module"}',
+      "entry.ts": paletteEntry(request),
+      ["tone." + extension]: common
+        ? 'exports.tone = "pink";'
+        : 'export const tone = "pink";'
+    });
+    for (const discover of common ? [false, true] : [false]) {
+      const server = await paletteServer(root, [minchoVitePlugin()], discover);
+      try {
+        await checkPaletteDev(server, "pink");
+      } finally {
+        await server.close();
+      }
+    }
+  },
+  60000
+);
+
+it("keeps versioned client import markers scoped to their issuer across HMR", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"edge-app","type":"module"}',
+    "left.ts": paletteEntry("./tone.cjs"),
+    "right.ts": paletteEntry("./tone.cjs"),
+    "tone.cjs": 'exports.tone = "red";'
+  });
+  const file = join(root, "tone.cjs");
+  const server = await paletteServer(root, [
+    {
+      name: "versioned-palette",
+      enforce: "pre",
+      resolveId(id, importer) {
+        if (id === "./tone.cjs")
+          return file + (importer === join(root, "left.ts") ? "?v=1" : "?v=2");
+      },
+      load(id) {
+        if (id === file + "?v=1") return 'export const tone = "blue";';
+        if (id === file + "?v=2") return 'export const tone = "gold";';
+      }
+    },
+    minchoVitePlugin()
+  ]);
+  servers.push(server);
+  const client = server.environments.client!;
+  const graph = client.moduleGraph;
+  for (const [url, version, color] of [
+    ["/left.ts", "1", "blue"],
+    ["/right.ts", "2", "gold"]
+  ] as const) {
+    await client.transformRequest(url);
+    const child = graph.getModuleById(file + "?v=" + version)!;
+    child.lastHMRTimestamp = Date.now();
+    graph.invalidateModule((await graph.getModuleByUrl(url))!);
+    const output = await readCssPropOutput(client, url);
+    expect(output.code).toContain(
+      "/tone.cjs?import&t=" + child.lastHMRTimestamp + "&v=" + version
+    );
+    checkPalette(await executePaletteClient(client, url), output.css, color);
+  }
+});
+
+it("does not turn a client import marker with a loader query into a file read", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"edge-app","type":"module"}',
+    "entry.ts": paletteEntry("./tone.cjs?flavor=blue"),
+    "tone.cjs": 'exports.tone = "red";'
+  });
+  const server = await paletteServer(root, [
+    {
+      name: "semantic-palette",
+      load(id) {
+        if (id.endsWith("/tone.cjs?flavor=blue"))
+          return 'export const tone = "blue";';
+      }
+    },
+    minchoVitePlugin()
+  ]);
+  servers.push(server);
+  const client = server.environments.client!;
+  await client.transformRequest("/tone.cjs");
+  await expect(readCssPropOutput(client, "/entry.ts")).rejects.toThrow(
+    /Cannot verify changed CSS import .*tone\.cjs\?flavor=blue/
+  );
+});
 
 const cjsInitializationSource =
   'const init=require("./init.cjs"); const {css}=require("@mincho-js/css"); const ref=require("./later.cjs"); exports.className=css({color:"red"}); exports.read=()=>[init.ready&&ref.ok,globalThis.__minchoRuntimeOrder];';
@@ -3264,6 +3653,55 @@ describe("mincho with the Vite runtime", () => {
     }
   );
 
+  it("validates the registered CommonJS producer after later transforms", async () => {
+    const root = await createFixture({});
+    await cp(
+      join(
+        process.cwd(),
+        "../integration/src/__fixtures__/commonjs-conditions"
+      ),
+      root,
+      { recursive: true }
+    );
+    let replaced = false;
+    await expect(
+      build({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [
+          minchoVitePlugin({
+            extractCalls: {
+              "./import.cjs": ["make"],
+              "./require.cjs": ["make"]
+            }
+          }),
+          {
+            name: "replace-registered-producer",
+            enforce: "post",
+            transform(code, id) {
+              if (id !== join(root, "import.cjs")) return;
+              const changed = code.replace('"red"', "unverifiedColor()");
+              replaced = changed !== code;
+              return changed;
+            }
+          }
+        ],
+        build: {
+          write: false,
+          rollupOptions: {
+            input: join(root, "entry.js"),
+            preserveEntrySignatures: "strict",
+            output: { format: "cjs" }
+          }
+        }
+      })
+    ).rejects.toThrow(
+      /Cannot evaluate transformed CSS data dependency .*import\.cjs/
+    );
+    expect(replaced).toBe(true);
+  });
+
   it.each([
     ["original", "import.cjs", "require.cjs", "red", "blue"],
     ["swapped", "require.cjs", "import.cjs", "blue", "red"],
@@ -3540,20 +3978,100 @@ describe("mincho with the Vite runtime", () => {
     30_000
   );
 
+  function vanillaExtractSource() {
+    return readFile(
+      join(
+        process.cwd(),
+        "../integration/src/__fixtures__/vanilla-extract/entry.ts"
+      ),
+      "utf8"
+    );
+  }
+
+  it.each([false, true])(
+    "links vanilla-extract classes in a production build (vanilla plugin: %s)",
+    async (vanilla) => {
+      const root = await createFixture({
+        "src/entry.ts": await vanillaExtractSource()
+      });
+      const result = await build({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [
+          minchoVitePlugin(),
+          ...(vanilla ? vanillaExtractPlugin() : [])
+        ],
+        build: {
+          write: false,
+          minify: false,
+          cssMinify: false,
+          rollupOptions: {
+            input: join(root, "src/entry.ts"),
+            preserveEntrySignatures: "strict",
+            output: { format: "cjs" }
+          }
+        }
+      });
+      const files = [result]
+        .flat()
+        .flatMap((o) => ("output" in o ? o.output : []));
+      const entry = files.find((file) => file.type === "chunk" && file.isEntry);
+      if (entry?.type !== "chunk") throw new Error("Missing application entry");
+      const css = files
+        .flatMap((file) =>
+          file.type === "asset" && file.fileName.endsWith(".css")
+            ? [String(file.source)]
+            : []
+        )
+        .join("\n");
+      const app = {} as {
+        render(
+          tone: string,
+          display: string,
+          color: string
+        ): {
+          className: string;
+          inline: Record<string, string>;
+        };
+      };
+      runInNewContext(entry.code, { exports: app, module: { exports: app } });
+
+      for (const [tone, display, color, opacity] of [
+        ["quiet", "flex", "red", "0.5"],
+        ["loud", "grid", "blue", "1"]
+      ] as const) {
+        const rendered = app.render(tone, display, color);
+        expect(Object.values(rendered.inline)).toEqual([color]);
+        const rules = rendered.className
+          .split(/\s+/)
+          .map((name) => {
+            expect(name).toMatch(/^[\w-]+$/);
+            const rule = new RegExp("\\." + name + "\\s*\\{([^}]*)\\}").exec(
+              css
+            );
+            expect(rule, name).not.toBeNull();
+            return rule![1];
+          })
+          .join("\n");
+        expect(rules).toContain("padding: 13px;");
+        expect(rules).toContain("animation-name:");
+        expect(rules).toContain("display: " + display + ";");
+        expect(rules).toContain("opacity: " + opacity + ";");
+      }
+    }
+  );
+
   it.each(
-    [false, true].flatMap((vanilla) =>
-      ["ts", "cjs"].map((extension) => [vanilla, extension] as const)
-    )
+    [false, true].flatMap((vanilla) => [
+      [vanilla, "ts", undefined] as const,
+      [vanilla, "cjs", undefined] as const,
+      [vanilla, "ts", "production"] as const
+    ])
   )(
-    "extracts vanilla-extract definitions for client and SSR (vanilla plugin: %s, %s)",
-    async (vanilla, extension) => {
-      const source = await readFile(
-        join(
-          process.cwd(),
-          "../integration/src/__fixtures__/vanilla-extract/entry.ts"
-        ),
-        "utf8"
-      );
+    "extracts vanilla-extract definitions for client and SSR (vanilla plugin: %s, %s, optimization: %s)",
+    async (vanilla, extension, optimizationMode) => {
+      const source = await vanillaExtractSource();
 
       const root = await createFixture({
         [`src/entry.${extension}`]:
@@ -3568,7 +4086,7 @@ describe("mincho with the Vite runtime", () => {
       });
 
       const server = await createFixtureServer(root, [
-        minchoVitePlugin(),
+        minchoVitePlugin({ optimizationMode }),
         ...(vanilla ? vanillaExtractPlugin() : [])
       ]);
 
@@ -4191,8 +4709,843 @@ async function packageBuildOutput(
     }
     return createRequire(join(id === wrapper ? pkg : root, "entry.js"))(id);
   });
-  return { app, css: css.join("\n"), entry };
+  return { app, css: css.join("\n"), entry, files };
 }
+
+async function executePublishedClient(
+  owner: string,
+  inputs: [string, string][]
+) {
+  const modules = new Map<string, Record<string, string>>();
+  for (const [url, source] of inputs) {
+    const { code } = await transformWithEsbuild(source, url, {
+      loader: "js",
+      format: "cjs"
+    });
+    const module = { exports: {} as Record<string, string> };
+    runInNewContext(code, {
+      module,
+      exports: module.exports,
+      require: (name: string) => {
+        const id = name
+          .replace(/^\/@id\/__x00__/, "\0")
+          .replace(/([?&])t=\d+(&|$)/, (_match, start, end) =>
+            end ? start : ""
+          );
+        return modules.get(id) ?? modules.get(id.split("?")[0]!) ?? {};
+      }
+    });
+    modules.set(url, module.exports);
+  }
+  return modules.get(owner)!;
+}
+
+async function hostPalette(
+  mode:
+    | "retained export"
+    | "cached rename"
+    | "versioned"
+    | "variant"
+    | "alias"
+    | "default"
+    | "array"
+    | "tsx"
+    | "stock"
+    | "extensions"
+    | "signed"
+    | "nested"
+    | "selector"
+    | "root selector"
+    | "inert"
+    | "load"
+    | "transform"
+    | "typescript"
+    | "object"
+    | "forward"
+    | "barrel"
+    | "star"
+    | "list"
+) {
+  const custom = mode !== "stock" && mode !== "extensions";
+  const rewrite = mode === "retained export" || mode === "cached rename";
+  const suffix =
+    mode === "versioned"
+      ? "?v=123"
+      : mode === "variant"
+        ? "?v=123&flavor=custom"
+        : "";
+  const leaf =
+    mode === "tsx"
+      ? "palette.tsx"
+      : mode === "typescript"
+        ? "palette.ts"
+        : "palette.js";
+  const selector = mode === "selector" || mode === "root selector";
+  const issuer = mode === "root selector" ? "entry.ts" : "barrel.js";
+  const request =
+    mode === "root selector" || rewrite || suffix
+      ? "./palette.js"
+      : mode === "alias"
+        ? "@palette"
+        : mode === "forward" ||
+            mode === "barrel" ||
+            mode === "star" ||
+            mode === "nested" ||
+            mode === "selector"
+          ? "./barrel.js"
+          : custom
+            ? "named-palette-proof"
+            : "./palette";
+  const object = mode === "object";
+  const imported =
+    mode === "default"
+      ? "tone"
+      : mode === "array"
+        ? "{shades}"
+        : object
+          ? "{palette}"
+          : "{tone}";
+  const read =
+    mode === "array" ? "shades[0]" : object ? "palette.tone" : "tone";
+  const root = await createFixture({
+    "package.json": '{"name":"palette-app","type":"module"}',
+    "peer.ts":
+      'import {css} from "@mincho-js/css";export const host="purple";export const cls=css({color:"purple"});',
+    "green.js": 'export const tone="green";',
+    [leaf]: rewrite
+      ? 'export const tone="red", accent="blue", alternate="green";'
+      : mode === "signed"
+        ? 'export const tone="red"; export const offset=-4;'
+        : mode === "inert"
+          ? 'export const tone="red"; export const description=`primary`;'
+          : selector
+            ? 'export const tone="blue";'
+            : mode === "default"
+              ? 'export default "red";'
+              : mode === "array"
+                ? 'export const shades=["red"];'
+                : object
+                  ? 'export const palette={tone:"red"};'
+                  : mode === "typescript"
+                    ? 'export const tone: string="red";'
+                    : mode === "list"
+                      ? 'const tone="red"; export {tone};'
+                      : 'export const tone="red";',
+    "barrel.js":
+      mode === "forward"
+        ? 'import {tone as shade} from "./palette.js"; export {shade as tone};'
+        : mode === "nested"
+          ? 'export {tone} from "@palette";'
+          : mode === "star"
+            ? 'export * from "./palette.js";'
+            : 'export {tone} from "./palette.js";',
+    ...(mode === "extensions" && {
+      "palette.mjs": 'export const tone="blue";'
+    }),
+    "tone.txt": "blue",
+    "scan.js": 'export const tone="red";',
+    "entry.ts": `import {css} from "@mincho-js/css";
+      import ${imported} from "${request}";
+      ${read === "tone" ? "export {tone as host};" : "export const host=" + read + ";"} export const cls=css({color:${read}});`
+  });
+  const target =
+    join(root, mode === "extensions" ? "palette.mjs" : leaf) + suffix;
+  const watched = custom ? join(root, "tone.txt") : target;
+  const calls: string[] = [];
+  const peers: string[] = [];
+  const plugin: Plugin = {
+    name: "palette-source",
+    enforce: rewrite ? "post" : "pre",
+    async resolveId(specifier, _issuer, options) {
+      if (suffix && specifier === "./palette.js") return target;
+      if (
+        selector &&
+        specifier === "./palette.js" &&
+        _issuer === join(root, issuer)
+      )
+        return (await readFile(watched, "utf8")) === "blue"
+          ? target
+          : join(root, "green.js");
+      if (specifier === "named-palette-proof")
+        return "scan" in options && options.scan
+          ? join(root, "scan.js")
+          : target;
+    },
+    async generateBundle() {
+      if (selector) {
+        const selected = await readFile(watched, "utf8");
+        expect(this.getModuleInfo(join(root, issuer))?.importedIds).toContain(
+          selected === "blue" ? target : join(root, "green.js")
+        );
+      }
+      if (mode !== "forward" && mode !== "barrel" && mode !== "star") return;
+      const barrel = join(root, issuer);
+      expect(this.getModuleInfo(join(root, "entry.ts"))?.importedIds).toContain(
+        barrel
+      );
+      expect(this.getModuleInfo(barrel)?.importedIds).toContain(target);
+    },
+    async load(id) {
+      if (id !== target || mode !== "load") return;
+      calls.push("load");
+      this.addWatchFile(watched);
+      return `export const tone="${await readFile(watched, "utf8")}";`;
+    },
+    async transform(source, id) {
+      if (id === join(root, "peer.ts")) peers.push(id);
+      if (rewrite) {
+        // Change just the producer on rebuild. Rollup can reuse the renamed owner.
+        if (mode === "cached rename" && id === target) {
+          this.addWatchFile(watched);
+          return source.replace("blue", await readFile(watched, "utf8"));
+        }
+        if (id !== join(root, "entry.ts")) return;
+        calls.push("transform");
+        if (mode === "cached rename")
+          return source
+            .replace(/\btone\b/g, "picked")
+            .replace(/import\s*\{\s*picked\s*\}/, "import {accent as picked}");
+        this.addWatchFile(watched);
+        const name =
+          (await readFile(watched, "utf8")) === "blue" ? "accent" : "alternate";
+        const updated = source.replace(
+          /import\s*\{\s*tone\s*\}/,
+          `import {${name} as tone}`
+        );
+        expect(updated).not.toBe(source);
+        return updated;
+      }
+      if (selector) {
+        if (id === join(root, issuer)) this.addWatchFile(watched);
+        return;
+      }
+      if (id !== target || !custom || mode === "load") return;
+      calls.push("transform");
+      this.addWatchFile(watched);
+      return source.replace("red", await readFile(watched, "utf8"));
+    }
+  };
+  return {
+    target,
+    watched,
+    calls,
+    peers,
+    config: {
+      root,
+      configFile: false,
+      logLevel: "silent",
+      ...((mode === "alias" || mode === "nested") && {
+        resolve: { alias: { "@palette": target } }
+      }),
+      ...(mode === "extensions" && {
+        resolve: { extensions: [".mjs", ".js"] }
+      }),
+      plugins: [custom && plugin, minchoVitePlugin()]
+    } satisfies InlineConfig
+  };
+}
+
+it.each(["member", "scalar"] as const)(
+  "watches a CSS-only %s after Vite erases the TypeScript import",
+  watchCssOnlyData,
+  45000
+);
+
+it("watches a preloaded CSS-only define through cached and custom transforms", async () => {
+  await watchCssOnlyData("define");
+}, 45000);
+
+async function watchCssOnlyData(kind: "member" | "scalar" | "define") {
+  const member = kind === "member";
+  const computed = kind === "define";
+  const root = await createFixture({
+    "package.json": '{"name":"palette-app","type":"module"}',
+    "entry.ts":
+      `import {css} from "@mincho-js/css";
+      import {${member ? "palette" : "tone"}} from "./palette";
+      export const cls = css({color: ${member ? "palette.tone" : "tone"}});` +
+      (computed ? 'export { host } from "./host";' : ""),
+    // Keep the producer in Rollup's cache through an independent application
+    // edge. The style owner must still have no edge to the palette itself.
+    ...(computed && { "host.ts": 'export { tone as host } from "./palette";' }),
+    "palette.ts": computed
+      ? 'const env = import.meta.env; export const tone = env.MODE === "tints" ? APP_TONE : "red";'
+      : member
+        ? 'export const palette: {tone: string} = {tone: "red"};'
+        : 'export const tone: string = "red";',
+    "tone.txt": "blue"
+  });
+  const entry = join(root, "entry.ts");
+  const target = join(root, "palette.ts");
+  const watched = join(root, "tone.txt");
+  const transforms: string[] = [];
+  type Observation =
+    | { kind: "success"; output: Rollup.RollupOutput }
+    | { kind: "failure"; error: Rollup.RollupError };
+  const observations: Observation[] = [];
+  const watcher = await build({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    ...(computed && { mode: "tints", define: { APP_TONE: '"blue"' } }),
+    plugins: [
+      {
+        name: "palette-input",
+        enforce: computed ? "post" : "pre",
+        async buildStart() {
+          if (computed)
+            await this.load({ id: target, resolveDependencies: false });
+        },
+        async transform(code, id) {
+          if (id !== target) return;
+          this.addWatchFile(watched);
+          const color = await readFile(watched, "utf8");
+          transforms.push(color);
+          if (computed) {
+            if (color === "green") return 'export const tone = "green";';
+            if (color === "bad") return code.replace('"blue"', '"orange"');
+            return;
+          }
+          return code.replace(
+            '"red"',
+            color === "bad" ? "getTone()" : JSON.stringify(color)
+          );
+        },
+        writeBundle(_, bundle) {
+          expect(this.getModuleInfo(entry)?.importedIds).not.toContain(target);
+          const files = Object.values(bundle);
+          const chunk = files.find(
+            (file) => file.type === "chunk" && file.isEntry
+          );
+          if (chunk?.type !== "chunk")
+            throw new Error("Missing application entry");
+          observations.push({
+            kind: "success",
+            output: {
+              output: [chunk, ...files.filter((file) => file !== chunk)]
+            }
+          });
+        }
+      },
+      minchoVitePlugin()
+    ],
+    build: {
+      lib: { entry, formats: ["cjs"] },
+      cssCodeSplit: true,
+      cssMinify: false,
+      watch: { buildDelay: 20, chokidar: { usePolling: true, interval: 50 } }
+    }
+  });
+  if (!("on" in watcher)) throw new Error("Expected a Vite watcher");
+  watcher.on("event", (event) => {
+    if (event.code === "ERROR")
+      observations.push({ kind: "failure", error: event.error });
+  });
+  try {
+    const steps = computed
+      ? ["blue", "cached", "green", "bad", "blue"]
+      : ["blue", "green", "bad", "purple"];
+    for (const [index, color] of steps.entries()) {
+      if (color === "cached")
+        await writeFile(entry, (await readFile(entry, "utf8")) + "\n");
+      else if (index) await writeFile(watched, color);
+      const event = await vi.waitFor(
+        () => {
+          const observation = observations[index];
+          if (!observation) throw new Error(`Waiting for ${color} build`);
+          return observation;
+        },
+        { timeout: 10000 }
+      );
+      if (color === "bad") {
+        if (event.kind !== "failure")
+          throw new Error("Unexpected bundle for bad input");
+        expect(event.error.message).toMatch(
+          /Cannot evaluate transformed CSS data dependency/
+        );
+      } else {
+        if (event.kind === "failure") throw event.error;
+        const { app, css } = await packageBuildOutput(
+          Promise.resolve(event.output),
+          root
+        );
+        const expected = color === "cached" ? "blue" : color;
+        if (computed) expect(app.host).toBe(expected);
+        expect(linkedColor(app.cls, css)).toBe(expected);
+      }
+      expect(observations).toHaveLength(index + 1);
+      expect(transforms.splice(0)).toEqual(color === "cached" ? [] : [color]);
+    }
+  } finally {
+    await watcher.close();
+  }
+}
+
+it.each(["literal", "getter", "effect"] as const)(
+  "checks the selected leaf of a named rule re-export (%s)",
+  async (kind) => {
+    const root = await createFixture({
+      "package.json": '{"name":"palette-app","type":"module"}',
+      "entry.ts": `import {css} from "@mincho-js/css";
+        import {palette} from "./barrel";
+        const rule = {color: palette.tone};
+        export const cls = css(rule);`,
+      "barrel.js":
+        'export {palette} from "./palette";' +
+        (kind === "effect" ? "observe();" : ""),
+      "palette.js": 'export const palette = {tone: "red"};'
+    });
+    const result = packageBuildOutput(
+      build({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [
+          minchoVitePlugin(),
+          {
+            name: "select-palette-leaf",
+            transform(code, id) {
+              if (id === join(root, "palette.js"))
+                return kind === "getter"
+                  ? 'export const palette = {get tone() { return "blue" }};'
+                  : code.replace("red", "blue");
+            }
+          }
+        ],
+        build: {
+          write: false,
+          lib: { entry: join(root, "entry.ts"), formats: ["cjs"] },
+          cssCodeSplit: true,
+          cssMinify: false
+        }
+      }),
+      root
+    );
+    if (kind !== "literal") {
+      await expect(result).rejects.toThrow(
+        /initializer cannot be safely repeated/
+      );
+      return;
+    }
+    const { app, css } = await result;
+    expect(linkedColor(app.cls, css)).toBe("blue");
+  }
+);
+
+it("recovers an SSR palette transform in the same generation", async () => {
+  const { config, target, watched } = await hostPalette("transform");
+  await writeFile(watched, "invalid");
+  const server = await createServer({
+    ...config,
+    server: { middlewareMode: true, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [
+      ...config.plugins,
+      {
+        name: "validate-palette",
+        transform(source, id) {
+          if (id === target && source.includes('"invalid"'))
+            throw new Error("Invalid palette input");
+        }
+      }
+    ]
+  });
+  servers.push(server);
+  const env = server.environments.ssr!;
+  await expect(env.transformRequest("/palette.js")).rejects.toThrow(
+    "Invalid palette input"
+  );
+  const node = env.moduleGraph.getModuleById(target)!;
+  expect(node.transformResult).toBeNull();
+  const { lastInvalidationTimestamp, lastHMRTimestamp } = node;
+
+  await writeFile(watched, "blue");
+  const app = await server.ssrLoadModule("/entry.ts");
+  const output = await readCssPropOutput(env, "/entry.ts");
+  expect(env.moduleGraph.getModuleById(target)).toBe(node);
+  expect(node).toMatchObject({ lastInvalidationTimestamp, lastHMRTimestamp });
+  expect({ host: app.host, linked: linkedColor(app.cls, output.css) }).toEqual({
+    host: "blue",
+    linked: "blue"
+  });
+});
+
+it.each([
+  "versioned",
+  "load",
+  "object",
+  "typescript",
+  "list",
+  "signed",
+  "forward"
+] as const)(
+  "rejects an executable replacement of a literal CSS dependency (%s)",
+  async (mode) => {
+    const { config, target, calls } = await hostPalette(mode);
+    // The forwarded leaf can be executable on disk as well. A different
+    // published expression must not authorize a fallback to those bytes.
+    if (mode === "forward")
+      await writeFile(target, 'export const tone="red".trim();');
+    const effect: Plugin = {
+      name: "executable-palette",
+      transform(code, id) {
+        if (id === target)
+          return code.replace('"blue"', "getApplicationColor()");
+      }
+    };
+    await expect(
+      build({
+        ...config,
+        plugins: [...config.plugins, effect],
+        build: {
+          write: false,
+          cssCodeSplit: true,
+          lib: { entry: join(config.root, "entry.ts"), formats: ["cjs"] },
+          rollupOptions: { external: ["@mincho-js/css"] }
+        }
+      })
+    ).rejects.toThrow(
+      /Cannot evaluate transformed CSS data dependency .*palette\.[jt]s/
+    );
+    expect(calls).toEqual([mode === "load" ? "load" : "transform"]);
+  }
+);
+
+it.each([
+  "retained export",
+  "cached rename",
+  "versioned",
+  "variant",
+  "selector",
+  "root selector",
+  "extensions",
+  "transform",
+  "forward",
+  "barrel",
+  "alias",
+  "list",
+  "star"
+] as const)(
+  "updates the linked class in a Vite watch build (%s)",
+  async (mode) => {
+    const { config, watched, calls, peers } = await hostPalette(mode);
+    const bundles: Rollup.RollupOutput[] = [];
+    const capture: Plugin = {
+      name: "observe-palette-bundle",
+      writeBundle(_, bundle) {
+        bundles.push({ output: Object.values(bundle) } as Rollup.RollupOutput);
+      }
+    };
+    const watcher = await build({
+      ...config,
+      plugins: [...config.plugins, capture],
+      build: {
+        watch: { buildDelay: 20, chokidar: { usePolling: true, interval: 50 } },
+        minify: false,
+        cssMinify: false,
+        cssCodeSplit: true,
+        lib: {
+          entry:
+            mode === "root selector"
+              ? {
+                  entry: join(config.root, "entry.ts"),
+                  peer: join(config.root, "peer.ts")
+                }
+              : join(config.root, "entry.ts"),
+          formats: ["cjs"]
+        },
+        rollupOptions: { external: ["@mincho-js/css"] }
+      }
+    });
+    if (!("on" in watcher)) throw new Error("Expected a Vite watcher");
+    let error: Rollup.RollupError | undefined;
+    watcher.on("event", (event) => {
+      if (event.code === "ERROR") error = event.error;
+    });
+    try {
+      for (const [index, color] of ["blue", "green"].entries()) {
+        if (index)
+          await writeFile(
+            watched,
+            mode === "extensions" ? 'export const tone="green";' : "green"
+          );
+        await vi.waitFor(() => expect(!!error || !!bundles[index]).toBe(true), {
+          timeout: 12000
+        });
+        if (error) throw error;
+        const entryOutput = (name: string) =>
+          Promise.resolve({
+            output: bundles[index]!.output.filter(
+              (file) => file.type !== "chunk" || file.name === name
+            )
+          } as Rollup.RollupOutput);
+        if (mode === "root selector") {
+          const peer = await packageBuildOutput(
+            entryOutput("peer"),
+            config.root
+          );
+          expect([peer.app.host, linkedColor(peer.app.cls, peer.css)]).toEqual([
+            "purple",
+            "purple"
+          ]);
+          expect(peers).toHaveLength(1);
+        }
+        const { app, css } = await packageBuildOutput(
+          mode === "root selector"
+            ? entryOutput("entry")
+            : Promise.resolve(bundles[index]!),
+          config.root
+        );
+        expect({ host: app.host, linked: linkedColor(app.cls, css) }).toEqual({
+          host: color,
+          linked: color
+        });
+        expect(calls.splice(0)).toEqual(
+          mode === "extensions" ||
+            mode === "selector" ||
+            mode === "root selector" ||
+            (mode === "cached rename" && index > 0)
+            ? []
+            : ["transform"]
+        );
+      }
+    } finally {
+      await watcher.close();
+    }
+  },
+  30000
+);
+
+it.each(["cleared", "replaced transform", "replaced dependencies"] as const)(
+  "checks the versioned SSR edge after a second invalidation (%s)",
+  async (state) => {
+    const { config, target, watched, calls } = await hostPalette("versioned");
+    const server = await createServer({
+      ...config,
+      optimizeDeps: { noDiscovery: true },
+      server: {
+        middlewareMode: true,
+        ws: false,
+        preTransformRequests: false,
+        watch: null
+      }
+    });
+    servers.push(server);
+    const env = server.environments.ssr!;
+    const graph = env.moduleGraph;
+    const read = async (color: string) => {
+      const app = await server.ssrLoadModule("/entry.ts");
+      const { css } = await readCssPropOutput(env, "/entry.ts");
+      expect([app.host, linkedColor(app.cls, css)]).toEqual([color, color]);
+      expect(calls.splice(0)).toEqual(["transform"]);
+    };
+    await read("blue");
+    const owner = (await graph.getModuleByUrl("/entry.ts"))!;
+    const selected = graph.getModuleById(target)!;
+    await writeFile(watched, "green");
+    graph.onFileChange(watched);
+
+    // The sidecar has matched the running owner's imports, but esbuild has
+    // not resolved them yet. Deliver a second notification in that gap.
+    const compile = integration.compile;
+    const spy = vi
+      .spyOn(integration, "compile")
+      .mockImplementationOnce((options) => {
+        const edges = owner.importedModules;
+        const result = owner.transformResult;
+        expect(result).toBeTruthy();
+        expect(edges.has(selected)).toBe(true);
+        expect(selected.url).toBe("/palette.js?v=123");
+        graph.onFileChange(watched);
+        expect(owner.transformResult).toBeNull();
+        expect(owner.importedModules).toBe(edges);
+        if (state === "replaced transform")
+          owner.transformResult = { ...result! };
+        if (state === "replaced dependencies")
+          owner.importedModules = new Set(edges);
+        return compile(options);
+      });
+    try {
+      if (state === "cleared") await read("green");
+      else
+        await expect(server.ssrLoadModule("/entry.ts")).rejects.toThrow(
+          /Cannot verify changed CSS import \.\/palette\.js/
+        );
+      expect(spy).toHaveBeenCalled();
+      expect(await readFile(join(config.root, "palette.js"), "utf8")).toContain(
+        "red"
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  },
+  30000
+);
+
+describe.each(["client", "SSR"] as const)("host palette in %s", (host) => {
+  it.each([
+    "retained export",
+    "versioned",
+    "extensions",
+    "load",
+    "transform",
+    "inert",
+    "typescript",
+    "alias",
+    "signed",
+    "forward",
+    ...(host === "SSR" ? (["barrel", "nested"] as const) : [])
+  ] as const)(
+    "follows the published dev selection on edit (%s)",
+    async (mode) => {
+      const { config, target, watched, calls } = await hostPalette(mode);
+      const server = await createServer({
+        ...config,
+        optimizeDeps: { noDiscovery: true },
+        server: {
+          middlewareMode: true,
+          ws: false,
+          preTransformRequests: false,
+          watch: { usePolling: true, interval: 25 }
+        }
+      });
+      servers.push(server);
+      const env = server.environments[host === "SSR" ? "ssr" : "client"]!;
+      for (const color of ["blue", "green"]) {
+        if (color === "green") {
+          const selected =
+            mode === "retained export"
+              ? (await env.moduleGraph.getModuleByUrl("/entry.ts"))!
+              : env.moduleGraph.getModuleById(target)!;
+          const before = selected.lastInvalidationTimestamp;
+          await writeFile(
+            watched,
+            mode === "extensions" ? 'export const tone="green";' : "green"
+          );
+          await vi.waitFor(
+            () =>
+              expect(selected.lastInvalidationTimestamp).toBeGreaterThan(
+                before
+              ),
+            { timeout: 8000 }
+          );
+        }
+        const ssr =
+          host === "SSR" ? await server.ssrLoadModule("/entry.ts") : undefined;
+        const output = await readCssPropOutput(env, "/entry.ts");
+        const selected = env.moduleGraph.getModuleById(target)!;
+        const published = await env.transformRequest(selected.url);
+        expect(selected.transformResult).toBe(published);
+        if (ssr) {
+          expect({
+            host: ssr.host,
+            linked: linkedColor(ssr.cls, output.css)
+          }).toEqual({
+            host: color,
+            linked: color
+          });
+        } else {
+          // Only convert the published modules' format. Follow the URLs
+          // actually emitted by Vite for the owner, its sidecar and palette.
+          const owner = await env.moduleGraph.getModuleByUrl("/entry.ts");
+          const sidecar = [...owner!.importedModules].find((node) =>
+            node.id?.startsWith("\0mincho-extracted-css:")
+          )!;
+          const forwarding: [string, string][] = [];
+          if (mode === "forward") {
+            const barrel = await env.moduleGraph.getModuleByUrl("/barrel.js");
+            forwarding.push([barrel!.url, barrel!.transformResult!.code]);
+          }
+          const app = await executePublishedClient(owner!.url, [
+            [selected.url, published!.code],
+            ...forwarding,
+            [sidecar.url, output.sidecarCode!],
+            [owner!.url, output.code!]
+          ]);
+          expect({
+            host: app.host,
+            linked: linkedColor(app.cls!, output.css)
+          }).toEqual({
+            host: color,
+            linked: color
+          });
+        }
+        expect(calls.splice(0)).toEqual(
+          mode === "extensions" ? [] : [mode === "load" ? "load" : "transform"]
+        );
+      }
+    },
+    30000
+  );
+
+  it.each([
+    "retained export",
+    "versioned",
+    "stock",
+    "alias",
+    "default",
+    "array",
+    "tsx",
+    "extensions",
+    "load",
+    "transform",
+    "inert",
+    "typescript",
+    "object",
+    "forward",
+    "barrel",
+    "list",
+    "star"
+  ] as const)("links the actual build selection (%s)", async (mode) => {
+    const { config, calls, target, watched } = await hostPalette(mode);
+    const entry = join(config.root, "entry.ts");
+    // Reopen the same project and compilation cache with unchanged disk
+    // fallback bytes. Both the warm and the changed output must stay linked.
+    const colors =
+      mode === "stock"
+        ? ["red"]
+        : mode === "inert" ||
+            mode === "retained export" ||
+            mode === "versioned" ||
+            mode === "forward" ||
+            mode === "load" ||
+            mode === "list" ||
+            mode === "star"
+          ? ["blue", "blue", "green"]
+          : ["blue"];
+    for (const expected of colors) {
+      if (expected === "green") await writeFile(watched, expected);
+      const output = await packageBuildOutput(
+        build({
+          ...config,
+          build: {
+            ...(host === "SSR" && { ssr: entry, ssrEmitAssets: true }),
+            write: false,
+            minify: false,
+            cssMinify: false,
+            cssCodeSplit: true,
+            lib: { entry, formats: ["cjs"] },
+            rollupOptions: { external: ["@mincho-js/css"] }
+          }
+        }),
+        config.root
+      );
+      expect(Object.keys(output.entry.modules)).toContain(target);
+      expect({
+        host: output.app.host,
+        linked: linkedColor(output.app.cls, output.css)
+      }).toEqual({
+        host: expected,
+        linked: expected
+      });
+      expect(calls.splice(0)).toEqual(
+        mode === "stock" || mode === "extensions"
+          ? []
+          : [mode === "load" ? "load" : "transform"]
+      );
+    }
+  });
+});
 
 it.each(["client", "SSR"] as const)(
   "links application package imports in a %s build",
@@ -4410,9 +5763,7 @@ it.each(["bundled", "external"] as const)(
     // Strict PnP supplies Mincho. A linked source imports the ordinary installed packages.
     const project = await mkdtemp(join(tmpdir(), "ssr-dev-palette-"));
     roots.push(project);
-    const installed = join(project, "node_modules");
-    const token = join(installed, name);
-    const external = join(installed, wrapper);
+    const { pkg: token, external } = palettePackages(project, name, wrapper);
     const selectedFile = join(project, "development.js");
     await mkdir(token, { recursive: true });
     await mkdir(external);
@@ -4531,11 +5882,321 @@ it.each(["bundled", "external"] as const)(
 );
 
 it.each([
+  "formats",
+  "pair",
+  "nearer",
+  "browser",
+  "bundled",
+  "es",
+  "object override"
+])(
+  "links the CSS value of the emitted client library (%s)",
+  async (scenario) => {
+    const name = "client-output-palette";
+    const project = await mkdtemp(join(tmpdir(), "client-output-"));
+    roots.push(project);
+    const { pkg } = palettePackages(project, name, name);
+    const browser = scenario === "browser";
+    const bundled = scenario === "bundled";
+    const esm = scenario === "es" || scenario === "object override";
+    await writeFile(join(project, "package.json"), '{"type":"module"}');
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      join(pkg, "package.json"),
+      JSON.stringify({
+        name,
+        type: "module",
+        exports: {
+          ...(browser && {
+            browser: { require: "./blue.cjs", import: "./red.cjs" }
+          }),
+          import: "./orange.cjs",
+          require: "./green.cjs"
+        }
+      })
+    );
+    for (const tone of ["green", "orange", "blue", "red"])
+      await writeFile(join(pkg, tone + ".cjs"), `exports.tone="${tone}";`);
+
+    const root = await createFixture({
+      "package.json": '{"name":"client-library","type":"module"}',
+      "entry.ts": `import {css} from "@mincho-js/css";
+        import {tone} from "./palette.js";
+        export {tone as host};
+        export const cls=css({color:tone});`
+    });
+    // Use the package's self-reference for the bundled control under PnP.
+    const palette = join(bundled ? pkg : project, "palette.js");
+    await writeFile(palette, `export {tone} from "${name}";`);
+    await symlink(palette, join(root, "palette.js"));
+    const base = scenario === "nearer" ? join(project, "consumer") : project;
+    const installed = palettePackages(base, name, name).pkg;
+    if (base !== project) {
+      await mkdir(installed, { recursive: true });
+      await writeFile(
+        join(installed, "package.json"),
+        JSON.stringify({
+          name,
+          exports: { require: "./purple.cjs", import: "./orange.cjs" }
+        })
+      );
+      await writeFile(join(installed, "purple.cjs"), 'exports.tone="purple";');
+      await writeFile(join(installed, "orange.cjs"), 'exports.tone="orange";');
+    }
+    const outDir = join(browser ? pkg : base, "dist");
+    const result = await build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [minchoVitePlugin({ execution: { workers: 0 } })],
+      build: {
+        lib: {
+          entry: join(root, "entry.ts"),
+          formats: [esm || scenario === "pair" ? "es" : "cjs"]
+        },
+        outDir,
+        cssCodeSplit: true,
+        cssMinify: false,
+        rollupOptions: {
+          external: bundled ? [] : [name],
+          ...(scenario === "pair" && {
+            output: ["a", "b"].map((file) => ({
+              format: "cjs" as const,
+              entryFileNames: file + ".cjs"
+            }))
+          }),
+          ...(scenario === "object override" && {
+            output: { format: "cjs" as const }
+          })
+        }
+      }
+    });
+    const groups = Array.isArray(result) ? result : [result];
+    expect(groups).toHaveLength(scenario === "pair" ? 2 : 1);
+    for (const group of groups) {
+      if (!("output" in group)) throw new Error("Missing library output");
+      const chunk = group.output.find((f) => f.type === "chunk" && f.isEntry);
+      if (chunk?.type !== "chunk") throw new Error("Missing library entry");
+      expect(chunk.imports.includes(name)).toBe(!bundled);
+      const file = join(outDir, chunk.fileName);
+      if (browser) {
+        // Consume the emitted CJS without Mincho. The native CommonJS plugin
+        // must select browser.require even though Node would load green.
+        const app = join(root, "app.js");
+        await writeFile(
+          app,
+          `import {host,cls} from ${JSON.stringify(normalizePath(file))}; console.log(JSON.stringify({host,cls}));`
+        );
+        const built = await build({
+          root,
+          configFile: false,
+          logLevel: "silent",
+          build: {
+            write: false,
+            cssMinify: false,
+            rollupOptions: { input: app }
+          }
+        });
+        if (!("output" in built)) throw new Error("Missing consumer output");
+        const js = built.output.find((f) => f.type === "chunk" && f.isEntry);
+        if (js?.type !== "chunk") throw new Error("Missing consumer entry");
+        expect(
+          js.modules[normalizePath(join(pkg, "blue.cjs"))]?.renderedLength
+        ).toBeGreaterThan(0);
+        const run = spawnSync(
+          process.execPath,
+          ["--input-type=module", "-e", js.code],
+          { encoding: "utf8", env: { ...process.env, NODE_OPTIONS: "" } }
+        );
+        expect(run.status, run.stderr).toBe(0);
+        const { host, cls } = JSON.parse(run.stdout);
+        const sheets = built.output.flatMap((f) =>
+          f.type === "asset" && f.fileName.endsWith(".css")
+            ? [String(f.source)]
+            : []
+        );
+        expect(sheets).toHaveLength(1);
+        expect([host, linkedColor(cls, sheets[0]!)]).toEqual(["blue", "blue"]);
+        continue;
+      }
+      const run = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+        import {register,createRequire} from "node:module";
+        import {pathToFileURL} from "node:url";
+        const styles=globalThis.styles=[];
+        const file=process.argv[1], req=createRequire(file);
+        req.extensions[".css"]=(_,path)=>styles.push(path);
+        if(!file.endsWith(".cjs")) register("data:text/javascript,"+encodeURIComponent(
+          'import {fileURLToPath} from "node:url"; export function load(url,ctx,next){'+
+          'if(!url.endsWith(".css")) return next(url,ctx);'+
+          'return {format:"module",source:"globalThis.styles.push("+JSON.stringify(fileURLToPath(url))+")",shortCircuit:true}}'
+        ));
+        const {host,cls}=file.endsWith(".cjs")?req(file):await import(pathToFileURL(file));
+        console.log(JSON.stringify({host,cls,styles,loaded:Object.keys(req.cache)}));`,
+          file
+        ],
+        {
+          cwd: project,
+          encoding: "utf8",
+          env: { ...process.env, NODE_OPTIONS: "" }
+        }
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const { host, cls, styles, loaded } = JSON.parse(run.stdout);
+      const expected =
+        esm || bundled ? "orange" : scenario === "nearer" ? "purple" : "green";
+      const target = join(installed, expected + ".cjs");
+      if (bundled)
+        expect(Object.keys(chunk.modules)).toContain(normalizePath(target));
+      expect(loaded.filter((p: string) => p.includes(name))).toEqual(
+        bundled ? [] : [target]
+      );
+      expect(styles).toHaveLength(1);
+      expect([
+        host,
+        linkedColor(cls, await readFile(styles[0], "utf8"))
+      ]).toEqual([expected, expected]);
+    }
+  },
+  60000
+);
+
+it.each([
+  "same directory",
+  "shared target",
+  "different targets",
+  "mixed formats"
+])(
+  "links an external CSS value across SSR library outputs (%s)",
+  async (scenario) => {
+    const name = "vite-output-palette";
+    const project = await mkdtemp(join(tmpdir(), "vite-output-"));
+    roots.push(project);
+    const install = async (base: string, tone: string) => {
+      const { pkg } = palettePackages(base, name, name);
+      const requireFile = join(pkg, "require.cjs");
+      await mkdir(pkg, { recursive: true });
+      await writeFile(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name,
+          exports: { import: "./import.cjs", require: "./require.cjs" }
+        })
+      );
+      await writeFile(join(pkg, "import.cjs"), 'exports.tone="orange";');
+      await writeFile(requireFile, `exports.tone="${tone}";`);
+      return requireFile;
+    };
+    const expectedRequire = await install(project, "green");
+    const other = join(project, "other");
+    if (scenario === "different targets") await install(other, "purple");
+
+    // Keep the installed package outside PnP, reachable from both the
+    // source re-export and the emitted server entries.
+    const root = await createFixture({
+      "package.json": '{"name":"server-output-app","type":"module"}',
+      "entry.ts": `import {css} from "@mincho-js/css";
+        import {tone} from "./palette.js";
+        export {tone as host};
+        export const cls=css({color:tone});`
+    });
+    const palette = join(project, "palette.js");
+    await writeFile(palette, `export {tone} from "${name}";`);
+    await symlink(palette, join(root, "palette.js"));
+    const entry = join(root, "entry.ts");
+    const outDir = join(project, "dist");
+    const mixed = scenario === "mixed formats";
+    const secondDir =
+      scenario === "same directory" || mixed ? outDir : join(other, "dist");
+    const building = build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [minchoVitePlugin({ execution: { workers: 0 } })],
+      ssr: { external: [name] },
+      build: {
+        ssr: entry,
+        ssrEmitAssets: true,
+        lib: { entry },
+        cssCodeSplit: true,
+        cssMinify: false,
+        outDir,
+        rollupOptions: {
+          external: [name],
+          output: [
+            mixed
+              ? { format: "es", entryFileNames: "first.mjs" }
+              : { format: "cjs", entryFileNames: "first.cjs" },
+            { format: "cjs", dir: secondDir, entryFileNames: "second.cjs" }
+          ]
+        }
+      }
+    });
+    if (mixed || scenario === "different targets") {
+      await expect(building).rejects.toThrow(
+        `Cannot verify a common require target for CSS dependency ${name}`
+      );
+      return;
+    }
+    await building;
+    for (const file of [
+      join(outDir, "first.cjs"),
+      join(secondDir, "second.cjs")
+    ]) {
+      const run = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `const styles=[];
+           require.extensions[".css"]=(_,file)=>styles.push(file);
+           const {host,cls}=require(process.argv[1]);
+           console.log(JSON.stringify({host,cls,styles,loaded:Object.keys(require.cache)}));`,
+          file
+        ],
+        {
+          cwd: project,
+          encoding: "utf8",
+          env: { ...process.env, NODE_OPTIONS: "" }
+        }
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const { host, cls, styles, loaded } = JSON.parse(run.stdout);
+      expect(loaded).toContain(expectedRequire);
+      expect(styles).toHaveLength(1);
+      expect(host).toBe("green");
+      expect(linkedColor(cls, await readFile(styles[0], "utf8"))).toBe(host);
+    }
+  },
+  40_000
+);
+
+it.each([
   "client build",
   "client main only",
   "client disabled file",
   "SSR build development",
   "SSR build shared entry",
+  "SSR build define",
+  "SSR build define es",
+  "client literal optimized",
+  "client literal null",
+  "client literal alias",
+  "client literal array",
+  "client literal array exclude",
+  "client literal signed",
+  "client literal signed exclude",
+  "client literal numeric",
+  "client literal numeric exclude",
+  "client literal boolean",
+  "client literal boolean exclude",
+  "client literal exclude",
+  "SSR build condition cjs",
+  "SSR build condition array",
+  "SSR build condition es",
   "SSR build node",
   "SSR",
   "client discovery",
@@ -4545,6 +6206,23 @@ it.each([
   async (host) => {
     const name = "vite-host-token";
     const ssrBuild = host.startsWith("SSR build");
+    const defined = host.startsWith("SSR build define");
+    const literal = host.startsWith("client literal");
+    const excluded = host.endsWith("exclude");
+    const sibling =
+      host.includes("array") && literal
+        ? 'export const ramp=["red","green"];'
+        : host.includes("null")
+          ? "export const other=null;"
+          : host.includes("signed")
+            ? "export const offset=-4;"
+            : host.includes("numeric")
+              ? "export const spacing=4;"
+              : host.includes("boolean")
+                ? "export const enabled=true;"
+                : "";
+    const conditional = host.startsWith("SSR build condition");
+    const production = defined || conditional;
     const disabled = host === "client disabled file";
     const shared = host === "SSR build shared entry";
     const wrapper = "vite-external-palette";
@@ -4558,14 +6236,27 @@ it.each([
       await mkdir(external);
       await writeFile(
         join(external, "package.json"),
-        JSON.stringify({ name: wrapper, main: "index.cjs" })
+        JSON.stringify({
+          name: wrapper,
+          main: "index.cjs",
+          ...(conditional && {
+            exports: { import: "./import.cjs", require: "./index.cjs" }
+          })
+        })
       );
       // Node owns every import below the external wrapper, including packages
       // that Vite bundles when reached by an independent application edge.
       await writeFile(
         join(external, "index.cjs"),
-        `exports.required = require("${name}").tone;`
+        defined
+          ? "exports.required=" + toneExpression + ";"
+          : `exports.required = require("${name}").tone;`
       );
+      if (conditional)
+        await writeFile(
+          join(external, "import.cjs"),
+          'exports.required="orange";'
+        );
     }
 
     await Promise.all(
@@ -4595,9 +6286,11 @@ it.each([
           browser: { "./base.js": disabled ? false : "./mapped.js" }
         }),
         "shared.mjs": `export {tone} from "${name}/leaf";`,
-        "browser.js": disabled
-          ? 'import * as palette from "./base.js"; export const tone=palette.tone ?? "gray"'
-          : 'export {tone} from "./base.js"',
+        "browser.js": literal
+          ? 'export const tone="red";' + sibling
+          : disabled
+            ? 'import * as palette from "./base.js"; export const tone=palette.tone ?? "gray"'
+            : 'export {tone} from "./base.js"',
         "base.js": 'export const tone="red"',
         "mapped.js": 'export const tone="blue"',
         "require.cjs": 'exports.tone="green"',
@@ -4610,9 +6303,13 @@ it.each([
     );
     const root = await createFixture({
       "package.json": '{"name":"vite-token-app","type":"module"}',
+      ...(production && {
+        "local.js": "export const local=" + toneExpression + ";"
+      }),
       "entry.ts": `import {css} from "@mincho-js/css";
         import {tone} from "./palette.js";
         ${ssrBuild ? 'import {required} from "./palette.js"; export {required}; export const externalClass=css({color:required});' : ""}
+        ${production ? 'import {local} from "./local.js"; export {local}; export const localClass=css({color:local});' : ""}
         export {tone as host};
         export const cls=css({color:tone});`,
       "index.html": '<script type="module" src="/entry.ts"></script>'
@@ -4624,6 +6321,81 @@ it.each([
       logLevel: "silent" as const,
       plugins: [minchoVitePlugin()]
     };
+    if (production) {
+      const format = host.endsWith(" es") ? "es" : "cjs";
+      const outDir = join(paletteRoot, "server");
+      const outputOptions: Rollup.OutputOptions = {
+        format,
+        entryFileNames: format === "es" ? "app.mjs" : "app.cjs"
+      };
+      const result = await build({
+        ...config,
+        define: { APP_TONE: '"blue"' },
+        ssr: { noExternal: [name], external: [wrapper] },
+        build: {
+          ssr: join(root, "entry.ts"),
+          ssrEmitAssets: true,
+          outDir,
+          minify: false,
+          cssMinify: false,
+          rollupOptions: {
+            external: [wrapper],
+            output: host.endsWith(" array") ? [outputOptions] : outputOptions
+          }
+        }
+      });
+      const files = (Array.isArray(result) ? result : [result]).flatMap((o) =>
+        "output" in o ? o.output : []
+      );
+      const entry = files.find((file) => file.type === "chunk" && file.isEntry);
+      if (entry?.type !== "chunk") throw new Error("Missing SSR entry");
+      const output = join(outDir, entry.fileName);
+      expect(entry.imports).toContain(wrapper);
+      expect(Object.keys(entry.modules)).toContain(join(root, "local.js"));
+      const run = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `const ns=await import(process.argv[1]);
+         const cache=process.getBuiltinModule("node:module").createRequire(process.argv[1]).cache;
+         process.stdout.write(JSON.stringify({app:ns.default??ns, loaded:Object.keys(cache)}))`,
+          pathToFileURL(output).href
+        ],
+        {
+          cwd: paletteRoot,
+          encoding: "utf8",
+          env: { ...process.env, NODE_OPTIONS: "" }
+        }
+      );
+      expect(run.status, run.stderr).toBe(0);
+      const { app, loaded } = JSON.parse(run.stdout);
+      expect(loaded).toContain(
+        join(
+          external,
+          conditional && format === "es" ? "import.cjs" : "index.cjs"
+        )
+      );
+      const styles = files.filter(
+        (file) => file.type === "asset" && file.fileName.endsWith(".css")
+      );
+      expect(styles).toHaveLength(1);
+      const css = await readFile(join(outDir, styles[0]!.fileName), "utf8");
+      const expected = defined ? "red" : format === "es" ? "orange" : "green";
+      const actual = {
+        local: app.local,
+        localCss: linkedColor(app.localClass, css),
+        external: app.required,
+        externalCss: linkedColor(app.externalClass, css)
+      };
+      expect(actual).toEqual({
+        local: "blue",
+        localCss: "blue",
+        external: expected,
+        externalCss: expected
+      });
+      return;
+    }
     if (
       ssrBuild ||
       disabled ||
@@ -4707,7 +6479,31 @@ it.each([
         preTransformRequests: false,
         fs: { allow: [paletteRoot, join(process.cwd(), "../..")] }
       },
-      ...(host === "client exclude" && { optimizeDeps: { exclude: [name] } })
+      ...(excluded && { optimizeDeps: { exclude: [name] } }),
+      ...(literal && {
+        optimizeDeps: {
+          exclude: excluded ? [name] : [],
+          esbuildOptions: {
+            plugins: [
+              {
+                name: "palette-optimizer-only",
+                setup(b) {
+                  b.onLoad({ filter: /browser[.]js$/ }, (args) => {
+                    if (args.path === join(pkg, "browser.js")) {
+                      return {
+                        contents: host.includes("alias")
+                          ? 'const shade="blue"; export {shade as tone};'
+                          : 'export const tone="blue";' + sibling,
+                        loader: "js"
+                      };
+                    }
+                  });
+                }
+              }
+            ]
+          }
+        }
+      })
     });
     servers.push(server);
     if (host === "SSR") {
@@ -4729,7 +6525,7 @@ it.each([
         client.depsOptimizer?.isOptimizedDepFile(m.file!)
     );
     expect(token).toBeDefined();
-    if (host === "client exclude") {
+    if (excluded) {
       expect(token!.file).toBe(join(pkg, "browser.js"));
     } else {
       const optimizer = client.depsOptimizer!;
@@ -4741,12 +6537,45 @@ it.each([
       expect(live?.src).toBe(join(pkg, "browser.js"));
       expect(live?.file).toBe(token!.file);
       expect(live && optimizer.getOptimizedDepId(live)).toBe(token!.id);
+      if (literal) {
+        const transport = await client.transformRequest(token!.url);
+        const exports = await executePublishedClient(token!.url, [
+          [token!.url, transport!.code]
+        ]);
+        expect(exports.tone).toBe("blue");
+        if (host.includes("alias")) {
+          expect(transport?.code).toMatch(/\bshade\s*=\s*["']blue["']/);
+          expect(transport?.code).toMatch(/\bshade as tone\b/);
+        } else expect(transport?.code).toMatch(/\btone\s*=\s*["']blue["']/);
+        if (host.includes("null"))
+          expect(transport?.code).toMatch(/\bother\s*=\s*null/);
+      }
     }
-    expectLinkedColor(
-      await readCssPropOutput(client, "/entry.ts"),
-      "cls",
-      "blue"
-    );
+    const output = await readCssPropOutput(client, "/entry.ts");
+    const expected = literal && excluded ? "red" : "blue";
+    expectLinkedColor(output, "cls", expected);
+    if (literal) {
+      const owner = await client.moduleGraph.getModuleByUrl("/entry.ts");
+      const sidecar = [...owner!.importedModules].find((node) =>
+        node.id?.startsWith("\0mincho-extracted-css:")
+      )!;
+      // The symlink and the versioned /@fs URL share a single node.
+      // Execute the emitted chain so the actual host and CSS must agree.
+      const aliases = [...client.moduleGraph.urlToModuleMap]
+        .filter(([, node]) => node === palette)
+        .map(([url]): [string, string] => [
+          url,
+          palette!.transformResult!.code
+        ]);
+      const app = await executePublishedClient(owner!.url, [
+        [token!.url, (await client.transformRequest(token!.url))!.code],
+        ...aliases,
+        [sidecar.url, output.sidecarCode!],
+        [owner!.url, output.code!]
+      ]);
+      expect(app.host).toBe(expected);
+      expect(linkedColor(app.cls!, output.css)).toBe(app.host);
+    }
   },
   40_000
 );
@@ -5106,4 +6935,256 @@ it("keeps runtime expressions and executable configuration out of the sidecar de
     "development"
   );
   expect(dev["process.env.NODE_ENV"]).toBe('"development"');
+});
+
+it.each(["client", "ssr"] as const)(
+  "links the selected binding after a dev import reorder (%s)",
+  async (host) => {
+    const root = await createFixture({
+      "package.json": '{"name":"reordered","type":"module"}',
+      "a.js": 'export const tone="red";',
+      "b.js": 'export const tone="blue";',
+      "entry.ts": `import {css} from "@mincho-js/css";
+      import {tone as first} from "./a.js";
+      import {tone as second} from "./b.js";
+      export {first,second}; export const cls=css({color:second});`
+    });
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      optimizeDeps: { noDiscovery: true },
+      server: {
+        middlewareMode: true,
+        ws: false,
+        preTransformRequests: false,
+        watch: { usePolling: true, interval: 30 }
+      },
+      plugins: [
+        minchoVitePlugin(),
+        {
+          name: "reorder",
+          enforce: "post",
+          transform(code, id) {
+            if (id === join(root, "entry.ts"))
+              return code.replace(
+                /(import [^;]*? from ["']\.\/a.js["'];)(\s*)(import [^;]*? from ["']\.\/b.js["'];)/,
+                "$3$2$1"
+              );
+          }
+        }
+      ]
+    });
+    servers.push(server);
+    const env = server.environments[host]!;
+    for (const color of ["blue", "green"]) {
+      if (color === "green") {
+        const node = env.moduleGraph.getModuleById(join(root, "b.js"))!;
+        const before = node.lastInvalidationTimestamp;
+        await writeFile(join(root, "b.js"), 'export const tone="green";');
+        await vi.waitFor(
+          () => expect(node.lastInvalidationTimestamp).toBeGreaterThan(before),
+          { timeout: 6000 }
+        );
+      }
+      const ssr =
+        host === "ssr" ? await server.ssrLoadModule("/entry.ts") : undefined;
+      const output = await readCssPropOutput(env, "/entry.ts");
+      expect(output.code).toMatch(/b\.js[\s\S]*a\.js/);
+      const owner = await env.moduleGraph.getModuleByUrl("/entry.ts");
+      const sidecar = [...owner!.importedModules].find((node) =>
+        node.id?.startsWith("\0mincho-extracted-css:")
+      )!;
+      const app =
+        ssr ??
+        (await executePublishedClient(owner!.url, [
+          ["/a.js", (await env.transformRequest("/a.js"))!.code],
+          ["/b.js", (await env.transformRequest("/b.js"))!.code],
+          [sidecar.url, output.sidecarCode!],
+          [owner!.url, output.code!]
+        ]));
+      expect({
+        a: app.first,
+        b: app.second,
+        linked: linkedColor(app.cls!, output.css)
+      }).toEqual({ a: "red", b: color, linked: color });
+    }
+  }
+);
+
+it.each(["client", "ssr", "library", "app", "ssr build"] as const)(
+  "follows the retained CSS read across late import edits (%s)",
+  async (role) => {
+    const root = await createFixture({
+      "package.json": '{"name":"binding-app","type":"module"}',
+      "palette.js": 'export const bright="red", muted="blue";',
+      "other.js": 'export const bright="blue", muted="red";',
+      "entry.js": `import {css} from "@mincho-js/css";
+        import {bright as a, muted as b} from "./palette.js";
+        export const host=a;
+        export const spare=b;
+        export const cls=css({color:a});`
+    });
+    const entry = join(root, "entry.js");
+    const dev = role === "client" || role === "ssr";
+    const ssr = role === "ssr build";
+    for (const edit of ["swap", "redirect", "request"]) {
+      const change: Plugin = {
+        name: "late-import-edit",
+        enforce: "post",
+        transform(code, id) {
+          if (id !== entry) return;
+          // Identical import declarations can serve different retained reads.
+          const swapped = code.replace(/\b[ab]\b/g, (name) =>
+            name === "a" ? "b" : "a"
+          );
+          expect(swapped).not.toBe(code);
+          if (edit === "redirect")
+            return swapped
+              .replace("host = b", "host = a")
+              .replace("spare = a", "spare = b");
+          if (edit === "request")
+            return swapped
+              .replace("./palette.js", "./other.js")
+              .replace(/\bb\b/g, "fresh");
+          return swapped;
+        }
+      };
+      const plugin = minchoVitePlugin({
+        execution: { workers: 0 },
+        cache: false
+      });
+      const expected = edit === "swap" ? "red" : "blue";
+      const check = (app: Record<string, string>, css: string) => {
+        expect([app.host, app.spare, linkedColor(app.cls!, css)], edit).toEqual(
+          [expected, expected === "red" ? "blue" : "red", expected]
+        );
+      };
+      if (dev) {
+        const server = await createFixtureServer(root, [plugin, change]);
+        const env = server.environments[role]!;
+        const app =
+          role === "ssr" ? await server.ssrLoadModule("/entry.js") : undefined;
+        const output = await readCssPropOutput(env, "/entry.js");
+        const owner = (await env.moduleGraph.getModuleByUrl("/entry.js"))!;
+        const sidecar = [...owner.importedModules].find((node) =>
+          node.id?.startsWith("\0mincho-extracted-css:")
+        )!;
+        const url = edit === "request" ? "/other.js" : "/palette.js";
+        check(
+          app ??
+            (await executePublishedClient(owner.url, [
+              [url, (await env.transformRequest(url))!.code],
+              [sidecar.url, output.sidecarCode!],
+              [owner.url, output.code!]
+            ])),
+          output.css
+        );
+      } else {
+        const { app, files } = await packageBuildOutput(
+          build({
+            root,
+            configFile: false,
+            logLevel: "silent",
+            plugins: role === "app" ? [plugin] : [plugin, change],
+            build: {
+              write: false,
+              minify: false,
+              cssMinify: false,
+              cssCodeSplit: true,
+              ssr: ssr && entry,
+              ssrEmitAssets: true,
+              ...(role === "library" && { lib: { entry, formats: ["cjs"] } }),
+              rollupOptions: {
+                input: entry,
+                plugins: role === "app" ? [change] : [],
+                preserveEntrySignatures: "strict",
+                output: { format: "cjs", exports: "named" }
+              }
+            }
+          }),
+          root
+        );
+        check(
+          app,
+          files
+            .map((f) =>
+              f.type === "asset" && f.fileName.endsWith(".css")
+                ? String(f.source)
+                : ""
+            )
+            .join("\n")
+        );
+      }
+    }
+  },
+  60000
+);
+
+it("rejects conflicting selections for one shared CSS read", async () => {
+  const root = await createFixture({
+    "package.json": '{"name":"split-read","type":"module"}',
+    "palette.js": 'export const bright="red", muted="blue";',
+    "entry.js": `import {css} from "@mincho-js/css";
+      import {bright as a, muted as b} from "./palette.js";
+      export const host=a, mirror=a, spare=b;
+      export const cls=css({color:a});`
+  });
+  let split = true;
+  const server = await createFixtureServer(root, [
+    minchoVitePlugin(),
+    {
+      name: "split-reads",
+      enforce: "post",
+      transform(code, id) {
+        if (split && id === join(root, "entry.js"))
+          return code.replace(/mirror\s*=\s*a/, "mirror = b");
+      }
+    }
+  ]);
+  await expect(server.ssrLoadModule("/entry.js")).rejects.toThrow(
+    /Cannot verify changed CSS import bright from .*palette.js in .*entry.js/
+  );
+
+  split = false;
+  const env = server.environments.ssr!;
+  env.moduleGraph.invalidateModule(
+    (await env.moduleGraph.getModuleByUrl("/entry.js"))!
+  );
+  const app = await server.ssrLoadModule("/entry.js");
+  const output = await readCssPropOutput(env, "/entry.js");
+  expect([app.host, app.mirror, linkedColor(app.cls, output.css)]).toEqual([
+    "red",
+    "red",
+    "red"
+  ]);
+});
+
+it("limits stamped sidecar scans to the current owner edge", async () => {
+  const root = await createFixture({
+    "entry.ts":
+      'import {css} from "@mincho-js/css"; export const cls=css({color:"red"});'
+  });
+  const server = await createFixtureServer(root, [minchoVitePlugin()]);
+  const client = server.environments.client!;
+  await readCssPropOutput(client, "/entry.ts");
+  const { moduleGraph, pluginContainer } = client;
+  const owner = (await moduleGraph.getModuleByUrl("/entry.ts"))!;
+  const sidecar = [...owner.importedModules].find((node) =>
+    node.id?.startsWith("\0mincho-extracted-css:")
+  )!;
+  const options = { scan: true, isEntry: false };
+  const scan = (id: string, importer = owner.id!) =>
+    pluginContainer.resolveId(id, importer, options);
+  const stamp = Date.now();
+  const url = `${sidecar.id}?t=${stamp}`;
+  moduleGraph.invalidateModule(sidecar, new Set(), stamp, true);
+  expect((await scan(url))?.id).toBe(sidecar.id);
+  expect(await scan(url, sidecar.id!)).toBeNull();
+  expect(await scan(url + "&raw")).toBeNull();
+  expect(await pluginContainer.resolveId(url, owner.id!)).toBeNull();
+
+  moduleGraph.invalidateModule(sidecar, new Set(), stamp + 1, true);
+  expect(await scan(url)).toBeNull();
+  expect((await scan(`${sidecar.id}?t=${stamp + 1}`))?.id).toBe(sidecar.id);
 });

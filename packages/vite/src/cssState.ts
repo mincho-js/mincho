@@ -1,5 +1,6 @@
 import type { BabelTransformResult } from "@mincho-js/integration";
 
+type RuleInputs = BabelTransformResult["ruleInputs"];
 type SidecarParserPlugins = BabelTransformResult["parserPlugins"];
 
 export const extractedSidecarIdPrefix = "\0mincho-extracted-css:";
@@ -12,6 +13,13 @@ export function customNormalize(path: string): string {
   return path.startsWith("/") ? path.slice(1) : path;
 }
 
+// Retain only binding facts across owner eviction and Rollup watch rebuilds.
+export interface RetainedImport {
+  request: string;
+  name: string | null;
+  references: readonly { consumer: string; path?: string }[];
+}
+
 type CssModuleData =
   | { kind: "owner"; mainFilePath: string }
   | { kind: "sidecar"; mainFilePath: string; path: string }
@@ -22,6 +30,7 @@ type CssModuleData =
       filePath: string;
       originalPath: string;
       parserPlugins?: SidecarParserPlugins;
+      ruleInputs?: RuleInputs;
     };
 
 /** The serializer supplies the real emitter, even when the generated name is opaque. */
@@ -45,7 +54,12 @@ export class ViteCssState {
   private readonly retiredCss = new Set<string>();
   private readonly sidecars = new Map<
     string,
-    { source: string; parserPlugins?: SidecarParserPlugins }
+    {
+      source: string;
+      parserPlugins?: SidecarParserPlugins;
+      ruleInputs?: RuleInputs;
+      retainedImports?: ReadonlyMap<string, RetainedImport>;
+    }
   >();
   private readonly currentSidecars = new Map<string, string>();
   private readonly moduleData = new Map<string, CssModuleData>();
@@ -98,6 +112,10 @@ export class ViteCssState {
     return this.sidecars.get(path)?.parserPlugins;
   }
 
+  getRetainedImports(path: string) {
+    return this.sidecars.get(path)?.retainedImports;
+  }
+
   isCurrentSidecar(ownerId: string, path: string): boolean {
     return this.currentSidecars.get(ownerId) === path;
   }
@@ -122,7 +140,9 @@ export class ViteCssState {
     ownerId: string,
     cssPath: string,
     source: string,
-    parserPlugins?: SidecarParserPlugins
+    parserPlugins?: SidecarParserPlugins,
+    ruleInputs?: RuleInputs,
+    retainedImports?: ReadonlyMap<string, RetainedImport>
   ): void {
     this.currentSidecars.set(ownerId, cssPath);
 
@@ -130,7 +150,12 @@ export class ViteCssState {
     cssPaths.add(cssPath);
     this.ownerToCssPaths.set(ownerId, cssPaths);
 
-    this.sidecars.set(cssPath, { source, parserPlugins });
+    this.sidecars.set(cssPath, {
+      source,
+      parserPlugins,
+      ruleInputs,
+      retainedImports
+    });
     this.resolverCache.delete(ownerId);
 
     this.moduleData.set(ownerId, { kind: "owner", mainFilePath: ownerId });
@@ -154,6 +179,7 @@ export class ViteCssState {
       path: data.path,
       filePath: data.path,
       originalPath: data.mainFilePath,
+      ruleInputs: sidecar.ruleInputs,
       ...(sidecar.parserPlugins ? { parserPlugins: sidecar.parserPlugins } : {})
     });
 

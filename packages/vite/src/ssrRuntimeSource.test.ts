@@ -440,11 +440,18 @@ oracleProperty({
   owns: ["src/ssrRuntimeSource.ts"],
   law: {
     statement:
-      "A replacement SSR publication keeps its own source receipt through completion or failure of the superseded load.",
+      "A replacement SSR publication keeps its source receipt and watch edges through completion or failure of the superseded load. The first owner links CSS for that publication.",
     authority: "Vite dev pending requests and the published SSR graph.",
-    limits: "One watched update of an existing node with two gated loads."
+    limits:
+      "Two gated loads of one node, optionally followed by a watch-only edit."
   },
-  histories: ["late", "failed", "early"] as const,
+  histories: [
+    "late",
+    "failed",
+    "early",
+    "watched late",
+    "watched owner"
+  ] as const,
   label: (order) => order,
   model: () => [true, true],
   driver: async (order, observe) => {
@@ -452,7 +459,18 @@ oracleProperty({
     await mkdir(cache, { recursive: true });
     const root = normalizePath(await mkdtemp(join(cache, "ssr-pending-")));
     const id = join(root, "palette.js");
-    const observer = createSsrRuntimeSourceObserver();
+    const a = join(root, "a.txt");
+    const b = join(root, "b.txt");
+    const owner = join(root, "entry.js");
+    const watched = order === "watched late" || order === "watched owner";
+    const observer =
+      order === "watched owner" ? undefined : createSsrRuntimeSourceObserver();
+    const sheets = new Map<string, string>();
+    // Publish a complete edit in a single watcher event.
+    const replace = async (file: string, contents: string) => {
+      await writeFile(root + ".next", contents);
+      await rename(root + ".next", file);
+    };
     const loads: string[] = [];
     const events: string[] = [];
     let releaseOld!: () => void;
@@ -469,6 +487,23 @@ oracleProperty({
     const blue = 'export const tone="blue";';
     try {
       await writeFile(id, red);
+      if (watched) {
+        await writeFile(a, "red");
+        await writeFile(b, "blue");
+      }
+      if (!observer) {
+        await writeFile(
+          join(root, "package.json"),
+          '{"name":"ssr-app","type":"module"}'
+        );
+        await writeFile(
+          owner,
+          `import {css} from "@mincho-js/css";
+import {tone} from "./palette.js";
+export {tone as host};
+export const cls=css({color:tone});`
+        );
+      }
       server = await createServer({
         root,
         configFile: false,
@@ -482,9 +517,13 @@ oracleProperty({
         },
         optimizeDeps: { noDiscovery: true },
         plugins: [
+          !observer &&
+            minchoVitePlugin({ cache: false, execution: { workers: 0 } }),
           {
             name: "pending-ssr-loader",
+            enforce: "pre",
             configResolved(config) {
+              if (!observer) return;
               (config.plugins as Plugin[]).unshift(observer.input);
               (config.plugins as Plugin[]).push(observer.terminal);
             },
@@ -499,14 +538,22 @@ oracleProperty({
                 events.push(change.event);
             },
             async load(file) {
-              if (file !== id) return;
-              const bytes = await readFile(id, "utf8");
+              if (file !== id || this.environment.name !== "ssr") return;
+              let bytes = await readFile(id, "utf8");
+              if (watched) {
+                const watch = bytes === red ? a : b;
+                this.addWatchFile(watch);
+                bytes = `export const tone="${await readFile(watch, "utf8")}";`;
+              }
               loads.push(bytes);
               if (bytes === red) {
                 await oldGate;
                 if (order === "failed") throw new Error("old load failed");
               } else await newGate;
               return bytes;
+            },
+            transform(code, file) {
+              if (file.endsWith(".vanilla.css")) sheets.set(file, code);
             }
           }
         ]
@@ -520,12 +567,14 @@ oracleProperty({
         (error: Error) => error.message
       );
       await vi.waitFor(() => expect(loads).toEqual([red]), { timeout: 5000 });
-      const node = env.moduleGraph.getModuleById(id)!;
-      await writeFile(id, blue);
+      const graph = env.moduleGraph;
+      const node = graph.getModuleById(id)!;
+      await replace(id, blue);
       await vi.waitFor(
         () => expect(node.lastInvalidationTimestamp).toBeGreaterThan(0),
         { timeout: 5000 }
       );
+      const generation = node.lastInvalidationTimestamp;
       const fresh = env.transformRequest(node.url);
       await vi.waitFor(() => expect(loads).toEqual([red, blue]), {
         timeout: 5000
@@ -538,34 +587,88 @@ oracleProperty({
       releaseNew();
       const published = await fresh;
       expect(published?.code).toContain('"blue"');
-      expect(node.transformResult).toBe(published);
-      const receipt = await observer.read(env, id, new Set());
-      observe("receipt", receipt?.code === blue && receipt.current());
+      const edges = node.importedModules;
+      const checkPublication = () => {
+        expect(node.transformResult).toBe(published);
+        expect(node.lastInvalidationTimestamp).toBe(generation);
+        expect(node.importedModules).toBe(edges);
+        if (watched) {
+          expect([...edges].map((edge) => edge.file)).toEqual([b]);
+          const linked = (file: string) =>
+            [...(graph.getModulesByFile(file) ?? [])].some((edge) =>
+              edge.importers.has(node)
+            );
+          expect([linked(a), linked(b)]).toEqual([false, true]);
+        }
+      };
+      checkPublication();
+      const receipt = await observer?.read(env, id, new Set());
+      observe(
+        "publication",
+        observer
+          ? receipt?.code === blue && receipt.current()
+          : node.transformResult === published
+      );
       releaseOld();
       expect(await old).toContain(
         order === "failed" ? "old load failed" : '"red"'
       );
-      const reread = await observer.read(env, id, new Set());
-      observe(
-        "receipt",
-        receipt?.current() && reread?.code === blue && reread.current()
-      );
-      expect(node.transformResult).toBe(published);
+      if (observer) {
+        const reread = await observer.read(env, id, new Set());
+        observe(
+          "publication",
+          receipt?.current() && reread?.code === blue && reread.current()
+        );
+      } else {
+        // Inspect the first owner's own sheet without re-requesting any link.
+        const app = await server.ssrLoadModule("/entry.js");
+        const sidecar = [...graph.getModuleById(owner)!.importedModules].find(
+          (edge) => edge.id?.startsWith("\0mincho-extracted-css:")
+        )!;
+        const linked = [...sidecar.importedModules].filter((edge) =>
+          edge.id?.endsWith(".vanilla.css")
+        );
+        expect(linked).toHaveLength(1);
+        const css = sheets.get(linked[0]!.id!);
+        expect(css).toBeDefined();
+        observe(
+          "publication",
+          app.host === "blue" &&
+            css?.replace(/\s/g, "") === "." + app.cls + "{color:blue;}"
+        );
+      }
+      checkPublication();
       expect(events).toEqual(["update"]);
       expect(loads).toEqual([red, blue]);
+      if (observer && watched) {
+        await replace(b, "green");
+        await vi.waitFor(
+          () =>
+            expect(node.lastInvalidationTimestamp).toBeGreaterThan(generation),
+          { timeout: 5000 }
+        );
+        expect(node.transformResult).toBeNull();
+        expect(receipt?.current()).toBe(false);
+        const refreshed = await observer.read(env, id, new Set());
+        const green = 'export const tone="green";';
+        expect(refreshed?.code).toBe(green);
+        expect(refreshed?.current()).toBe(true);
+        expect(loads).toEqual([red, blue, green]);
+      }
     } finally {
       releaseOld();
       releaseNew();
       try {
         await server?.close();
       } finally {
+        await rm(root + ".next", { force: true });
         await rm(root, { recursive: true, force: true });
       }
     }
   },
   check: (_order, trace, expected) =>
     differs(
-      "receipt",
+      "publication",
       "published source",
       trace.map((e) => e.value),
       expected
@@ -964,3 +1067,58 @@ export const className = tone === "red" ? red : blue;`
     }
   }
 );
+
+it("refreshes evaluated SSR exports after a sidecar preparation is superseded", async () => {
+  const cache = join(process.cwd(), ".cache");
+  await mkdir(cache, { recursive: true });
+  const root = await mkdtemp(join(cache, "ssr-prepared-"));
+  const palette = normalizePath(join(root, "palette.js"));
+  const observer = createSsrRuntimeSourceObserver();
+  let server: ViteDevServer | undefined;
+  try {
+    await writeFile(palette, 'export const tone = "red";');
+    server = await createServer({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      server: {
+        middlewareMode: true,
+        watch: null,
+        hmr: false,
+        preTransformRequests: false
+      },
+      optimizeDeps: { noDiscovery: true },
+      plugins: [
+        {
+          name: "ssr-prepared",
+          configResolved(config) {
+            (config.plugins as Plugin[]).unshift(observer.input);
+            (config.plugins as Plugin[]).push(observer.terminal);
+          }
+        }
+      ]
+    });
+    const env = server.environments.ssr!;
+    const graph = env.moduleGraph;
+    expect((await server.ssrLoadModule("/palette.js")).tone).toBe("red");
+    const node = graph.getModuleById(palette)!;
+    graph.invalidateModule(node);
+    const prepared = await observer.read(env, palette, new Set(), "sidecar");
+    expect(prepared?.current()).toBe(true);
+
+    // Another request warms the replacement before the runner fetches it.
+    await writeFile(palette, 'export const tone = "blue";');
+    graph.onFileChange(palette);
+    expect(prepared?.current()).toBe(false);
+    const replacement = await env.transformRequest(node.url);
+    expect(replacement?.code).toContain('"blue"');
+    expect((await server.ssrLoadModule(node.url)).tone).toBe("blue");
+    expect(node.transformResult).toBe(replacement);
+  } finally {
+    try {
+      await server?.close();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});

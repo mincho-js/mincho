@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { parseSync } from "@babel/core";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, posix } from "node:path";
@@ -188,6 +189,95 @@ function cssReferences(chunk: Rollup.OutputChunk) {
       posix.normalize(posix.join(posix.dirname(chunk.fileName), specifier!))
   );
 }
+
+it.each([
+  "relative library entry",
+  "string override",
+  "array override",
+  "final named inputs"
+])("preloads the host-selected library roots for %s", async (scenario) => {
+  const root = await fixture({
+    "actual.ts":
+      'import { css } from "@mincho-js/css"; export const swatch = css({ color: "royalblue" });',
+    "nominal.ts": 'export { palette } from "./palette";',
+    "palette.ts": 'export const palette = "tomato";',
+    "companion.ts": 'export const marker = "companion";'
+  });
+  const actual = join(root, "actual.ts");
+  const companion = join(root, "companion.ts");
+  const multiple =
+    scenario === "array override" || scenario === "final named inputs";
+  const transformed = new Set<string>();
+  const observe: Plugin = {
+    name: "observe-library-roots",
+    options(options) {
+      if (scenario === "final named inputs")
+        return { ...options, input: { selected: "entry-alias", companion } };
+    },
+    resolveId(id, importer, options) {
+      if (id === "entry-alias" && !importer && options.isEntry) return actual;
+    },
+    transform(_code, id) {
+      transformed.add(id);
+    }
+  };
+  const output = await build({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    plugins: [observe, minchoVitePlugin()],
+    build: {
+      write: false,
+      cssMinify: false,
+      minify: false,
+      cssCodeSplit: true,
+      lib: {
+        entry:
+          scenario === "relative library entry"
+            ? "actual.ts"
+            : scenario === "string override"
+              ? "missing.ts"
+              : "nominal.ts",
+        formats: ["cjs"]
+      },
+      rollupOptions:
+        scenario === "array override"
+          ? { input: [actual, companion] }
+          : scenario === "string override"
+            ? { input: actual }
+            : {}
+    }
+  });
+  const files = (Array.isArray(output) ? output : [output]).flatMap((result) =>
+    "output" in result ? result.output : []
+  );
+  const entries = chunks({ output: files }).filter((chunk) => chunk.isEntry);
+  expect(entries.map((chunk) => chunk.facadeModuleId).sort()).toEqual(
+    multiple ? [actual, companion] : [actual]
+  );
+  expect(transformed.has(actual)).toBe(true);
+  expect(transformed.has(join(root, "nominal.ts"))).toBe(false);
+  expect(transformed.has(join(root, "palette.ts"))).toBe(false);
+  const entry = entries.find((chunk) => chunk.facadeModuleId === actual)!;
+  if (scenario === "final named inputs") expect(entry.name).toBe("selected");
+  const app = { swatch: "" };
+  const css: string[] = [];
+  runInNewContext(entry.code, {
+    exports: app,
+    require(specifier: string) {
+      const name = posix.join(posix.dirname(entry.fileName), specifier);
+      const asset = cssAssets({ output: files }).find(
+        (asset) => asset.fileName === name
+      );
+      expect(asset).toBeDefined();
+      css.push(String(asset!.source));
+    }
+  });
+  expect(app.swatch).toMatch(/^[\w-]+$/);
+  expect(css.join("\n")).toMatch(
+    new RegExp("\\." + app.swatch + "\\s*\\{\\s*color: royalblue;")
+  );
+});
 
 function diamondArtifacts() {
   const artifacts: DefineRulesPresetArtifactV5[] = [];
@@ -1365,6 +1455,305 @@ it.each([
   }
 );
 
+it.each([false, true, "producer", "executable"] as const)(
+  "keeps CommonJS initialization and default interop for a CSS-only named read (replaced proxy: %s)",
+  async (replace) => {
+    const producer = `${publishedPackageDirectory}/index.cjs`;
+    const root = await fixture({
+      [`${publishedPackageDirectory}/package.json`]:
+        '{"name":"published","type":"commonjs"}',
+      [producer]: `
+      globalThis.starts = (globalThis.starts || 0) + 1;
+      Object.defineProperty(exports, "__esModule", {value:true});
+      exports.default = "default-sentinel";
+      exports.tone = "teal";`,
+      "host.js": `import label, {tone} from "./${producer}";
+      export {label, tone as host};`,
+      "entry.js": `import {css} from "@mincho-js/css";
+      import {tone} from "./${producer}";
+      export {label, host} from "./host.js";
+      export const cls = css({color:tone});`
+    });
+    let replaced = false;
+    let facade: string | undefined;
+    const building = build({
+      root,
+      configFile: false,
+      logLevel: "silent",
+      plugins: [
+        minchoVitePlugin({ appCss: { mode: "native" } }),
+        {
+          name: "replace-published-facade",
+          enforce: "post",
+          transform(code, id) {
+            if (
+              this.getModuleInfo(id)?.meta.commonjs?.resolved?.id ===
+              join(root, producer)
+            ) {
+              facade = code;
+              if (replace !== true) return;
+              replaced = true;
+              return code + "\nexport const tone='red';";
+            }
+            if (typeof replace === "string" && id === join(root, producer)) {
+              expect(this.getModuleInfo(id)?.meta.commonjs?.isCommonJS).toBe(
+                "withRequireFunction"
+              );
+              const changed = code.replace(
+                '"teal"',
+                replace === "producer" ? '"purple"' : "unknownColor()"
+              );
+              expect(changed).not.toBe(code);
+              replaced = true;
+              return changed;
+            }
+          },
+          moduleParsed(info) {
+            if (
+              replace !== true &&
+              info.meta.commonjs?.resolved?.id === join(root, producer)
+            )
+              expect(info.code).toBe(facade);
+          }
+        }
+      ],
+      build: {
+        write: false,
+        minify: false,
+        cssMinify: false,
+        rollupOptions: {
+          input: join(root, "entry.js"),
+          preserveEntrySignatures: "strict",
+          output: { format: "cjs" }
+        }
+      }
+    });
+    if (replace === true || replace === "executable") {
+      await expect(building).rejects.toThrow(
+        "Cannot evaluate virtual CSS dependency"
+      );
+      expect(replaced).toBe(true);
+      return;
+    }
+    const result = await building;
+    const outputs = (Array.isArray(result) ? result : [result]).flatMap((o) =>
+      "output" in o ? o.output : []
+    );
+    const entry = outputs.find((o) => o.type === "chunk" && o.isEntry);
+    if (entry?.type !== "chunk") throw new Error("Missing entry");
+    const app = {} as { cls: string; host: string; label: string };
+    const context = { exports: app, starts: 0 };
+    runInNewContext(entry.code, context);
+    expect(context.starts).toBe(1);
+    expect(app.label).toBe("default-sentinel");
+    expect(facade).toBeDefined();
+    expect(replaced).toBe(replace === "producer");
+    expect(app.host).toBe(replace === "producer" ? "purple" : "teal");
+    const sheet = outputs.find(
+      (o) => o.type === "asset" && o.fileName.endsWith(".css")
+    );
+    if (sheet?.type !== "asset") throw new Error("Missing CSS");
+    expect(String(sheet.source)).toContain(
+      `.${app.cls} {\n  color: ${app.host};`
+    );
+  }
+);
+
+it.each([
+  ["unchanged", "cjs"],
+  ["unchanged", "es"],
+  ["single", "cjs"],
+  ["single", "es"],
+  ["purple", "cjs"],
+  ["blue", "es"],
+  ["border last", "cjs"],
+  ["one unchanged", "cjs"],
+  ["one unchanged", "es"],
+  ["two unchanged", "cjs"],
+  ["two unchanged", "es"],
+  ["missing", "cjs"],
+  ["executable sibling", "cjs"],
+  ["overwritten", "cjs"],
+  ["escaped", "cjs"],
+  ["intervening effect", "cjs"],
+  ["executable edit", "es"],
+  ["two edits", "cjs"],
+  ["replaced facade", "cjs"]
+] as const)("links SSR CommonJS CSS-only bindings %s %s", async (mode, fmt) => {
+  const producer = `${publishedPackageDirectory}/index.cjs`;
+  const single = mode === "single" || mode === "one unchanged";
+  const editAccent = mode === "one unchanged" || mode === "two unchanged";
+  const hostNames = editAccent ? "tone, border, accent" : "tone, border";
+  const tone = 'exports.tone = "teal";';
+  const rejected = new Map([
+    ["missing", ""],
+    ["executable sibling", "exports.border = unknownColor();"],
+    ["overwritten", 'exports.border = "red"; exports.border = "gold";'],
+    ["escaped", 'const alias = exports; exports.border = "gold";'],
+    ["intervening effect", 'exports.border = "gold"; update(exports);']
+  ]);
+  const border = rejected.get(mode) ?? 'exports.border = "gold";';
+  const root = await fixture({
+    [`${publishedPackageDirectory}/package.json`]:
+      '{"name":"published","type":"commonjs"}',
+    [producer]: `
+      globalThis.starts = (globalThis.starts || 0) + 1;
+      Object.defineProperty(exports, "__esModule", {value:true});
+      exports.default = "default-sentinel";
+      ${mode === "border last" ? tone + border : border + tone}
+      ${editAccent ? 'exports.accent = "navy";' : ""}`,
+    "host.js": `import label, {${hostNames}} from "./${producer}";
+      export {label, ${hostNames}};`,
+    "entry.js": `import {css} from "@mincho-js/css";
+      import {tone${single ? "" : ", border as edge"}} from "./${producer}";
+      export {label, ${hostNames}} from "./host.js";
+      export const cls = css({color:tone${single ? "" : ", borderColor:edge"}});`
+  });
+  const expectedTone =
+    editAccent || mode === "unchanged" || mode === "border last"
+      ? "teal"
+      : mode === "blue"
+        ? "blue"
+        : "purple";
+  const expectedBorder = mode === "border last" ? "red" : "gold";
+  const target = join(root, producer);
+  let sidecar = "";
+  let facade: string | undefined;
+  let wrapper: string | undefined;
+  let parsedFacade: Rollup.ModuleInfo | undefined;
+  let parsedWrapper: Rollup.ModuleInfo | undefined;
+  let edited = false;
+  const building = build({
+    root,
+    configFile: false,
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "observe-extracted-sidecar",
+        enforce: "pre",
+        transform(code, id) {
+          if (id.startsWith("\0mincho-extracted-css:")) sidecar = code;
+        }
+      },
+      minchoVitePlugin({ appCss: { mode: "native" } }),
+      {
+        name: "edit-ssr-commonjs-literal",
+        enforce: "post",
+        transform(code, id) {
+          const meta = this.getModuleInfo(id)?.meta.commonjs;
+          if (meta?.resolved?.id === target) {
+            facade = code;
+            if (mode === "replaced facade")
+              return code + "\nexport const border='red';";
+          }
+          if (id !== target) return;
+          expect(this.environment.name).toBe("ssr");
+          expect(meta?.isCommonJS).toBe("withRequireFunction");
+          const changed = code
+            .replace('"navy"', '"coral"')
+            .replace(
+              '"teal"',
+              mode === "executable edit"
+                ? "unknownColor()"
+                : JSON.stringify(expectedTone)
+            )
+            .replace(
+              '"gold"',
+              JSON.stringify(mode === "two edits" ? "red" : expectedBorder)
+            );
+          wrapper = changed;
+          edited = changed !== code;
+          return changed;
+        },
+        moduleParsed(info) {
+          if (info.id === target) parsedWrapper = info;
+          if (info.meta.commonjs?.resolved?.id === target) parsedFacade = info;
+        }
+      }
+    ],
+    build: {
+      ssr: join(root, "entry.js"),
+      ssrEmitAssets: true,
+      write: false,
+      minify: false,
+      cssMinify: false,
+      rollupOptions: { output: { format: fmt } }
+    }
+  });
+  let result: Awaited<typeof building> | undefined;
+  if (
+    rejected.has(mode) ||
+    mode === "executable edit" ||
+    mode === "two edits" ||
+    mode === "replaced facade"
+  ) {
+    await expect(building).rejects.toThrow(
+      "Cannot evaluate virtual CSS dependency"
+    );
+  } else result = await building;
+
+  expect(parsedWrapper?.exports).toContain("__require");
+  expect(parsedWrapper?.code).toBe(wrapper);
+  expect(edited).toBe(mode !== "unchanged");
+  expect(facade).toBeDefined();
+  expect(parsedFacade?.syntheticNamedExports).toBe("__moduleExports");
+  expect(parsedFacade?.importedIdResolutions).toContainEqual(
+    expect.objectContaining({ id: target, resolvedBy: "commonjs--resolver" })
+  );
+  if (mode === "replaced facade") expect(parsedFacade?.code).not.toBe(facade);
+  else expect(parsedFacade?.code).toBe(facade);
+  if (!result) return;
+
+  expect(sidecar).toContain("color: tone");
+  expect(sidecar).not.toContain("accent");
+  if (!single) {
+    expect(sidecar).toContain("border as edge");
+    expect(sidecar).toContain("borderColor: edge");
+  }
+  const outputs = (Array.isArray(result) ? result : [result]).flatMap((o) =>
+    "output" in o ? o.output : []
+  );
+  const entry = outputs.find((o) => o.type === "chunk" && o.isEntry);
+  if (entry?.type !== "chunk") throw new Error("Missing entry");
+  const script =
+    fmt === "es"
+      ? `const app = await import("data:text/javascript;base64,${Buffer.from(entry.code).toString("base64")}");`
+      : entry.code + "\nconst app = exports;";
+  const app = JSON.parse(
+    execFileSync(
+      process.execPath,
+      [
+        "--input-type=" + (fmt === "es" ? "module" : "commonjs"),
+        "-e",
+        script +
+          "\nconsole.log(JSON.stringify({...app, starts: globalThis.starts}))"
+      ],
+      { encoding: "utf8", env: { ...process.env, NODE_OPTIONS: "" } }
+    )
+  );
+  expect(app).toMatchObject({
+    cls: expect.stringMatching(/\S/),
+    ...(editAccent ? { accent: "coral" } : {}),
+    tone: expectedTone,
+    border: expectedBorder,
+    label: "default-sentinel",
+    starts: 1
+  });
+  const css = outputs
+    .flatMap((o) =>
+      o.type === "asset" && o.fileName.endsWith(".css")
+        ? [String(o.source)]
+        : []
+    )
+    .join("\n");
+  const rules = css.split(`.${app.cls} {`).slice(1);
+  expect(rules).toHaveLength(1);
+  const rule = rules[0]?.split("}")[0]?.trim();
+  expect(rule).toBe(
+    `color: ${app.tone};` + (single ? "" : `\n  border-color: ${app.border};`)
+  );
+});
+
 it("preserves physical assets in native fallback for an unsupported adapter without granting IR authority", async () => {
   vi.resetModules();
   vi.doMock("node:fs", async () => {
@@ -1451,6 +1840,18 @@ it("preserves physical assets in native fallback for an unsupported adapter with
         expect(match![0]).not.toContain(other.fileName);
     }
     expect(selectors.size).toBe(2);
+    const entry = outputs.find((item) => item.type === "chunk" && item.isEntry);
+    if (entry?.type !== "chunk") throw new Error("Missing asset owner");
+    const app = {} as { value: string[] };
+    const { code } = await transformWithEsbuild(entry.code, entry.fileName, {
+      format: "cjs",
+      loader: "js"
+    });
+    const module = { exports: app };
+    runInNewContext(code, { module, exports: app });
+    expect(module.exports.value.map((token) => "." + token)).toEqual([
+      ...selectors
+    ]);
     await expect(
       build({
         ...config,

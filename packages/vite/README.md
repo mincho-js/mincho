@@ -28,6 +28,23 @@ See [compilation performance](../../docs/compilation-performance.md),
 [vanilla-extract support](../../docs/vanilla-extract.md), and
 [additional extraction calls](../../docs/extract-calls.md) for other options.
 
+## Imported style values
+
+In a client production build, a Vite plugin can resolve a plain static import
+such as `./palette.js` to `palette.js?flavor=blue`. When the application keeps
+that import, Mincho reads the final JavaScript Vite published for the full ID.
+The physical file can contain different values.
+
+For a plugin-selected script with a custom query or fragment, use direct
+`export const` or default literal exports without further imports. Mincho
+reports the request, importer and selected ID if it cannot verify the data,
+including re-exports whose dependencies depend on the variant. Plain scripts
+and Vite's single `?v=…` transport suffix keep their existing behavior.
+
+If TypeScript removes a relative named import used only in a style object,
+Mincho follows the build transform and its watch files for direct property
+values such as `color: tone` and member reads such as `color: palette.tone`.
+
 ## Application CSS
 
 Choose CSS distribution and optional route-aware sharing independently:

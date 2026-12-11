@@ -1,3 +1,4 @@
+import type { WrapperInputs } from "./wrapperInputs.js";
 export { internalEffectiveLoader as effectiveLoader } from "@mincho-js/integration";
 
 import {
@@ -142,6 +143,9 @@ export class BuildInputSnapshot {
 }
 
 export interface BuildTransaction {
+  wrapperInputs?: WrapperInputs;
+  /** Both native phases have only the paired Mincho plugins and the snapshot observer. */
+  readonly onlyMinchoPlugins?: true;
   cssSharingDiagnostics?: {
     record(detail: unknown): void;
 
@@ -231,7 +235,12 @@ export const getBuildTransaction = (
 ): BuildTransaction | undefined => transactions.get(options);
 
 export function inputKey(args: OnLoadArgs): string {
-  return JSON.stringify([args.namespace, args.path, args.suffix, args.with]);
+  return JSON.stringify([
+    args.namespace,
+    args.path,
+    args.suffix,
+    Object.entries(args.with).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  ]);
 }
 
 export function observeLoad(
