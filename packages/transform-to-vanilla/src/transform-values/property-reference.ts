@@ -8,15 +8,21 @@ import type {
 const LITERAL_PROPERTY_REFERENCE_REGEX = /^@[\w\-_]+$/;
 const PROPERTY_REFERENCE_REGEX = /\B@[\w\-_]+/g;
 
+export type ReferenceValue = CSSRuleExistValue | ReferenceValue[];
+
 export function replacePropertyReference(
-  valueStr: string,
+  value: ReferenceValue,
   context: TransformContext
-): string | CSSRuleExistValue | (string | CSSRuleExistValue)[] {
-  if (LITERAL_PROPERTY_REFERENCE_REGEX.test(valueStr)) {
-    return getReplacement(valueStr, context);
+): ReferenceValue {
+  if (Array.isArray(value)) {
+    return value.map((item) => replacePropertyReference(item, context));
+  }
+  if (typeof value !== "string") return value;
+  if (LITERAL_PROPERTY_REFERENCE_REGEX.test(value)) {
+    return getReplacement(value, context);
   }
 
-  return valueStr.replace(PROPERTY_REFERENCE_REGEX, (matched: string) => {
+  return value.replace(PROPERTY_REFERENCE_REGEX, (matched: string) => {
     const result = getReplacement(matched, context);
     if (typeof result === "object") return JSON.stringify(result);
     return String(result);
@@ -26,18 +32,11 @@ export function replacePropertyReference(
 function getReplacement(
   reference: string,
   context: TransformContext
-): string | CSSRuleExistValue | (string | CSSRuleExistValue)[] {
+): ReferenceValue {
   const withoutPrefix = reference.substring(1);
   if (isPropertyKeyExist(withoutPrefix, context)) {
     const target = context.propertyReference[withoutPrefix];
-    if (Array.isArray(target)) {
-      return target.map((v) =>
-        typeof v === "string" ? replacePropertyReference(v, context) : v
-      );
-    }
-    return typeof target === "string"
-      ? replacePropertyReference(target, context)
-      : (target as CSSRuleExistValue);
+    return replacePropertyReference(target as CSSRuleExistValue, context);
   } else {
     throw new Error(`Property reference not found: ${reference}`);
   }
