@@ -851,7 +851,13 @@ describe("sidecar compilation cache", () => {
       const dep = join(root, "dependency");
       await mkdir(dep);
       const config = join(dep, "tsconfig.json");
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"h"}}');
+      const parent = join(dep, "base.json");
+      const unrelated = join(dep, "unused.json");
+      const factory = (name: string) =>
+        JSON.stringify({ compilerOptions: { jsxFactory: name } });
+      await writeFile(config, '{"extends":"./base.json"}');
+      await writeFile(parent, factory("h"));
+      await writeFile(unrelated, factory("paint"));
       await writeFile(
         join(dep, "view.tsx"),
         `function h(tag: string){return "jsx:" + tag}
@@ -880,14 +886,104 @@ describe("sidecar compilation cache", () => {
       expect(await evaluate(warm)).toBe(await evaluate(uncached));
       expect(build).toHaveBeenCalledTimes(2);
 
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"paint"}}');
+      await writeFile(unrelated, factory("h"));
+      expect(await evaluate(await compile(options))).toBe(await evaluate(cold));
+      expect(build).toHaveBeenCalledTimes(2);
+
+      await writeFile(parent, factory("paint"));
+      const fresh = await evaluate(await compile(base));
+      expect(fresh).toContain("paint:tomato");
       const changed = await compile(options);
-      expect(await evaluate(changed)).toContain("paint:tomato");
-      expect(build).toHaveBeenCalledTimes(3);
+      expect(await evaluate(changed)).toBe(fresh);
+      expect(
+        changed.watchFiles
+          .filter((path) => [config, parent, unrelated].includes(path))
+          .sort()
+      ).toEqual([parent, config].sort());
+      expect(await evaluate(await compile(options))).toBe(fresh);
+      expect(build).toHaveBeenCalledTimes(4);
+
+      await writeFile(config, factory("h"));
+      const direct = await compile(options);
+      expect(await evaluate(direct)).toContain("jsx:tomato");
+      expect(direct.watchFiles).not.toContain(parent);
+      expect(build).toHaveBeenCalledTimes(5);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it.each(["file", "symlink"])(
+    "revalidates the selected standalone jsconfig (%s) on a warm compile",
+    async (layout) => {
+      const load = createRequire(join(process.cwd(), "package.json"));
+      const root = await realpath(
+        await mkdtemp(join(tmpdir(), "native-jsconfig-"))
+      );
+      onTestFinished(() => rm(root, { recursive: true, force: true }));
+      useCacheFixtureCwd(root);
+      const views = join(root, "views");
+      await mkdir(views);
+      const filePath = join(root, "index.ts");
+      const contents = 'export {color} from "./views/palette";';
+      const jsconfig = join(views, "jsconfig.json");
+      const backing = layout === "file" ? jsconfig : join(root, "factory.json");
+      const factory = (name: string) =>
+        JSON.stringify({ compilerOptions: { jsxFactory: name } });
+      await writeFile(join(root, "package.json"), '{"name":"native-jsconfig"}');
+      await writeFile(filePath, contents);
+      await writeFile(
+        join(views, "palette.tsx"),
+        'function h(){return "blue"} function paint(){return "green"} export const color=<swatch/>;'
+      );
+      await writeFile(join(root, "tsconfig.json"), factory("paint"));
+      await writeFile(backing, factory("h"));
+      if (backing !== jsconfig) await symlink(backing, jsconfig);
+
+      const cache = new CompilationCache();
+      const options = { cwd: root, filePath, originalPath: filePath, contents };
+      const run = (store?: CompilationCache) =>
+        compile({ ...options, cache: store, resolverCache: new Map() });
+      const color = (source: string) => {
+        const mod = { exports: { color: "" } };
+        new Function("module", "exports", "require", source)(
+          mod,
+          mod.exports,
+          load
+        );
+        return mod.exports.color;
+      };
+      const build = countNativeBuilds();
+      expect(color((await run(cache)).source)).toBe("blue");
+      expect(color((await run(cache)).source)).toBe("blue");
+      expect(build).toHaveBeenCalledTimes(1);
+
+      await writeFile(backing, factory("paint"));
+      expect(color((await run()).source)).toBe("green");
+      const edited = await run(cache);
+      expect(color(edited.source)).toBe("green");
+      expect(edited.watchFiles).toEqual(
+        expect.arrayContaining([jsconfig, backing])
+      );
+      expect(build).toHaveBeenCalledTimes(3);
+      cache.begin();
+      expect(color((await run(cache)).source)).toBe("green");
+      expect(build).toHaveBeenCalledTimes(3);
+      await writeFile(backing, factory("h"));
+      await expect(cache.end()).rejects.toThrow(jsconfig);
+
+      const tsconfig = join(views, "tsconfig.json");
+      await writeFile(tsconfig, factory("paint"));
+      const shadowed = await run(cache);
+      expect(color(shadowed.source)).toBe("green");
+      expect(shadowed.watchFiles).toContain(tsconfig);
+      expect(shadowed.watchFiles).not.toContain(jsconfig);
+      expect(shadowed.watchFiles).not.toContain(backing);
+      await writeFile(backing, factory("unused"));
+      expect(color((await run(cache)).source)).toBe("green");
+      expect(build).toHaveBeenCalledTimes(4);
+    }
+  );
 
   it("invalidates when a workspace symlink is retargeted", async () => {
     const root = await mkdtemp(join(tmpdir(), "cache-retarget-"));
@@ -3325,6 +3421,25 @@ it.each([
         join(root, "tsconfig.json")
       ])
         expect(inline.watchFiles).not.toContain(config);
+      for (const raw of [
+        { extends: "./base.json" },
+        '{"extends":"./base.json"}'
+      ]) {
+        const inherited = await run([
+          caller,
+          {
+            name: "inherit-inline-config",
+            setup(b) {
+              b.initialOptions.absWorkingDir = work;
+              delete b.initialOptions.tsconfig;
+              b.initialOptions.tsconfigRaw =
+                raw as esbuild.BuildOptions["tsconfigRaw"];
+            }
+          }
+        ]);
+        expect(css(inherited.source)).toBe(".swatch{color:blue}");
+        expect(inherited.watchFiles).toContain(join(work, "base.json"));
+      }
     }
   }
 );

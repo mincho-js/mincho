@@ -267,6 +267,95 @@ describe("buildWithMincho transaction", () => {
     }
   );
 
+  it.each(["direct", "wrapper"])(
+    "preserves native guarded require selection in an extracted package (%s)",
+    async (host) => {
+      const packageName = "optional-palette-proof";
+      const pkg = join("node_modules", packageName);
+      const source = (
+        load: string
+      ) => `const { style } = require("@vanilla-extract/css");
+        let color = "red"; ${load}
+        exports.make = () => style({color}); exports.marker = color;`;
+      const load = 'color = require("./optional.cjs").color;';
+      const root = await fixture({
+        [join(pkg, "package.json")]: JSON.stringify({
+          name: packageName,
+          main: "index.cjs"
+        }),
+        [join(pkg, "index.cjs")]: source(`try { ${load} } catch {}`),
+        "plain.ts": `export {marker} from "${packageName}";`,
+        "app.ts": `import {make, marker} from "${packageName}";
+          export const className = make(); export {marker};`
+      });
+      const options = {
+        absWorkingDir: root,
+        alias: { [packageName]: join(root, pkg, "index.cjs") },
+        entryPoints: ["app.ts"],
+        outdir: "out",
+        write: false,
+        bundle: true,
+        platform: "browser" as const,
+        format: "cjs" as const,
+        logLevel: "silent" as const
+      };
+      const mincho = { extractCalls: { [packageName]: ["make"] } };
+      const build = (plugins: Plugin[] = []) =>
+        host === "wrapper"
+          ? buildWithMincho({ ...options, mincho, plugins: () => plugins })
+          : nativeBuild({
+              ...options,
+              plugins: [...plugins, ...minchoEsbuildPlugins(mincho)]
+            });
+      const evaluate = (js: string) => {
+        const module = { exports: {} as { marker: string; className: string } };
+        runInNewContext(js, { module, exports: module.exports });
+        return module.exports;
+      };
+      const optional = join(root, pkg, "optional.cjs");
+      for (const expected of ["red", "blue"]) {
+        if (expected === "blue")
+          await fs.writeFile(optional, 'exports.color="blue"');
+        const stock = await nativeBuild({
+          ...options,
+          entryPoints: ["plain.ts"]
+        });
+        expect(evaluate(stock.outputFiles![0]!.text).marker).toBe(expected);
+        const result = await build();
+        const { marker, className } = evaluate(
+          result.outputFiles!.find((f) => f.path.endsWith(".js"))!.text
+        );
+        const css = result.outputFiles!.find((f) =>
+          f.path.endsWith(".css")
+        )!.text;
+        expect(marker).toBe(expected);
+        expect(
+          [...css.matchAll(/\.([^\s{]+)\s*\{\s*color:\s*([^;]+);\s*\}/g)].map(
+            (m) => [m[1], m[2]]
+          )
+        ).toContainEqual([className, expected]);
+      }
+      await fs.unlink(optional);
+      await expect(
+        build([
+          {
+            name: "caller-resolver",
+            setup(b) {
+              b.onResolve({ filter: /^\.\/optional\.cjs$/ }, () => {
+                throw new Error("caller rejected the palette");
+              });
+            }
+          }
+        ])
+      ).rejects.toThrow("caller rejected the palette");
+      await fs.writeFile(join(root, pkg, "index.cjs"), source(load));
+      await expect(build()).rejects.toThrow(
+        /Could not resolve .*optional\.cjs/
+      );
+    },
+    30_000
+  );
+
   it("leaves map parsing to esbuild when no prelude is required", async () => {
     const root = await fixture({
       "entry.js": "export default 42;\n//# sourceMappingURL=entry.js.map",
