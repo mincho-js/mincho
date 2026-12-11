@@ -333,6 +333,15 @@ export function sidecarDefines(
   }
   if (completeNamespace) publishObject("import.meta.env", namespace);
   return {
+    // A skipped runtime expression cannot be reconstructed from the child
+    // definitions, even when Vite was the only producer of the final JS.
+    canReplayBuildDefines:
+      build &&
+      !types.isProxy(definitions) &&
+      completeNamespace &&
+      Object.keys(user).every(
+        (key) => user[key] !== undefined && Object.hasOwn(defined, key)
+      ),
     define: defined,
     defineSource: bindings.length ? bindings.join("\n") : undefined
   };

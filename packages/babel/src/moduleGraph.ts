@@ -81,12 +81,15 @@ export type ModuleGraphRequest =
       runtimeOnly?: true;
       /** Request direct lexical binding declarations, never value provenance. */
       bindingSlotsOnly?: true;
+      /** Exact executable input. The caller verifies every dependency it uses. */
       registrationOrder?: true;
     }
   | { kind: "token-reference"; id: string; name?: string; value?: string };
 
 /** Actual host-transformed bytes, never an inference from a filename. */
 export interface RuntimeModuleSource {
+  /** Exact native JS input for this closed provider root and loader configuration. */
+  readonly nativeProviderInput?: true;
   readonly source: string;
   readonly sourceHash: string;
   readonly watchFiles: readonly string[];
@@ -107,6 +110,7 @@ export type ModuleGraphFlow<T> = Generator<
 >;
 
 export interface SourceModule {
+  readonly source?: string;
   readonly id: string;
   readonly program: NodePath<t.Program>;
   readonly runtimeSource?: RuntimeModuleSource;
@@ -131,6 +135,7 @@ type Module = SourceModule;
 type Target = ModuleTarget;
 
 type Flow<T> = ModuleGraphFlow<T>;
+type LoadForwardedModule = (id: string, star: boolean) => Flow<Module | null>;
 
 export function parseModuleProgram(
   id: string,
@@ -380,6 +385,7 @@ export function createModuleGraph(
 
     const record = {
       id,
+      source,
       program: parseProgram(id, source),
       ...(runtimeSource ? { runtimeSource } : {})
     };
@@ -429,7 +435,9 @@ export function createModuleGraph(
     name: string | null,
     seen: Set<string>,
     mode: "import" | "require" = "import",
-    interop: ModuleReference["interop"] = false
+    interop: ModuleReference["interop"] = false,
+    loadForwarded?: LoadForwardedModule,
+    star = false
   ): Flow<Target | null> {
     const id = yield* resolveImport(module.id, source, mode);
 
@@ -442,7 +450,9 @@ export function createModuleGraph(
       );
     }
 
-    const imported = yield* loadDependency(id);
+    const imported = loadForwarded
+      ? yield* loadForwarded(id, star)
+      : yield* loadDependency(id);
     if (!imported) return { external: true, source, name, mode };
 
     if (name === "default" && (mode === "import" || interop)) {
@@ -459,13 +469,14 @@ export function createModuleGraph(
         return yield* resolveExport(imported, null, seen);
     }
 
-    return yield* resolveExport(imported, name, seen);
+    return yield* resolveExport(imported, name, seen, loadForwarded);
   }
 
   function* bindingTarget(
     module: Module,
     binding: Binding,
-    seen: Set<string>
+    seen: Set<string>,
+    loadForwarded?: LoadForwardedModule
   ): Flow<Target | null> {
     const path = binding.path;
     // Babel treats ESM imports as live bindings even without any local
@@ -488,7 +499,10 @@ export function createModuleGraph(
         path.isImportDefaultSpecifier()
           ? "default"
           : exportedName(path.node.imported),
-        seen
+        seen,
+        "import",
+        false,
+        loadForwarded
       );
     }
 
@@ -703,10 +717,11 @@ export function createModuleGraph(
   function* resolveExport(
     module: Module,
     name: string | null,
-    seen: Set<string>
+    seen: Set<string>,
+    loadForwarded?: LoadForwardedModule
   ): Flow<Target | null> {
     return withInitializationPath(
-      yield* resolveExportValue(module, name, seen),
+      yield* resolveExportValue(module, name, seen, loadForwarded),
       [module]
     );
   }
@@ -714,7 +729,8 @@ export function createModuleGraph(
   function* resolveExportValue(
     module: Module,
     name: string | null,
-    seen: Set<string>
+    seen: Set<string>,
+    loadForwarded?: LoadForwardedModule
   ): Flow<Target | null> {
     const key = `${module.id}:export:${name}`;
     const demanded = exportDemands.get(module.id) ?? new Set<string | null>();
@@ -789,12 +805,17 @@ export function createModuleGraph(
             module,
             statement.node.source.value,
             local,
-            next
+            next,
+            "import",
+            false,
+            loadForwarded
           );
 
         const binding = module.program.scope.getBinding(local);
 
-        return binding ? yield* bindingTarget(module, binding, next) : null;
+        return binding
+          ? yield* bindingTarget(module, binding, next, loadForwarded)
+          : null;
       }
     }
 
@@ -850,7 +871,16 @@ export function createModuleGraph(
       ...stars.map((source) => [source, "import"] as const),
       ...commonjs.stars.map((star) => [star.source, "require"] as const)
     ]) {
-      const candidate = yield* importTarget(module, source, name, next, mode);
+      const candidate = yield* importTarget(
+        module,
+        source,
+        name,
+        next,
+        mode,
+        false,
+        mode === "import" ? loadForwarded : undefined,
+        true
+      );
       if (!candidate) continue;
       if (
         found &&
@@ -2423,8 +2453,8 @@ export function createModuleGraph(
     dependencies,
     resolutions,
     exportDemands,
-    objectExportOrigins,
     authoringCallContract,
+    objectExportOrigins,
     load,
     resolveImport,
     importTarget,

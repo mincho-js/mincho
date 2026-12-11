@@ -140,6 +140,63 @@ intermediate CSS files, fails before publication because native CSS import
 ordering can override the JavaScript prelude. Imports of a package's own CSS
 fragments remain supported.
 
+## Plugins that select stylesheet inputs
+
+An import used by both application code and extracted CSS must select the
+same module in both places. For retained imports, esbuild's scanner runs the
+resolvers and owns the winner's `watchFiles` and `watchDirs`. To observe the
+selection, Mincho temporarily wraps the next plugin's writable own `setup`
+method, restores it before calling it and waits for registration to finish
+before moving to the next plugin. Plain, distinct plugin objects in a stable
+list can use synchronous or asynchronous setup. Earlier callbacks that
+decline the request are fine.
+
+An earlier winner, an opaque registration (such as frozen `setup`), or a
+pathless result can hide the selection. Mincho reports the affected shared
+import and issuer before linking. Unrelated imports still use native
+resolution. Use `buildWithMincho` when the selected input needs to be captured
+across phases. Imports erased from the application have no scanner dispatch.
+Private reads and undeclared dependencies do not acquire watches.
+
+If another plugin supplies the contents, use `buildWithMincho` to capture the
+winning load in each phase. This includes literal data behind a physical
+re-export and files selected by a query suffix. A direct plugin cannot see
+the bytes returned by an earlier loader or by a later loader after Mincho
+declines a file. For a shared CSS dependency whose bytes cannot be verified,
+the diagnostic identifies the import, issuer and selected file.
+
+A resolver that explicitly returns the native path bypasses esbuild's
+implicit per-file tsconfig. Mincho distinguishes that result from a chain
+of declines. When the parser settings cannot be verified, specify the JSX
+settings explicitly or use a verifiable resolver chain.
+
+For Node CommonJS output, deploy relative external `.cjs` files where the
+emitted `require` will find them. Mincho resolves preserved requests from
+`outfile` or the output directory of a single flat entry. A context watches
+the CommonJS dependencies it loads for CSS and refreshes changed modules and
+their importing parents, including changes to required JSON files. Modules
+already cached by other code stay under that code's ownership.
+
+For editable palettes and tokens, bundle the palette with esbuild or keep its
+external dependencies in CommonJS or JSON. Node keeps a separate cache for
+ES modules loaded by `require()`. **Start the build in a fresh Node process
+with stable inputs and no preloaded ESM dependencies.** An earlier `import()`
+can leave a stale namespace outside the CommonJS cache. Mincho cannot verify
+freshness on first use in that situation.
+
+An external `.cjs` file can require a synchronous ESM data leaf (`.mjs` or
+module-format `.js`) with named `export const` literal values. Unchanged
+rebuilds reuse it. Mincho reports an error if the leaf changes, disappears,
+was already cached without a verified load, or has imports or executable
+initializers whose dependencies it cannot track. ESM that exports a custom
+`"module.exports"` value hides the namespace and is unsupported, including
+in `.js` files where Node detects ESM from syntax.
+
+Watch stays active after an error. Restore the original bytes of a verified
+leaf or switch the CommonJS parent to a supported dependency to recover in
+place. To use edited ESM bytes, restart the Node process. Creating another
+esbuild context in the same process retains Node's ESM cache.
+
 ## Experimental CSS sharing
 
 `buildWithMincho` can emit a shared stylesheet for an identical prefix of whole

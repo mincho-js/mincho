@@ -27,6 +27,11 @@ const steps = [
   "edit selected",
   "return to first"
 ] as const;
+const implicitSteps = [
+  "initial",
+  "create nearer config",
+  "remove nearer config"
+] as const;
 function exported(source: string, load: NodeJS.Require) {
   const mod = { exports: {} as { value: string } };
   new Function("module", "exports", "require", source)(mod, mod.exports, load);
@@ -41,33 +46,56 @@ oracleProperty({
       "A watch rebuild evaluates the same chosen module and JSX config as a clean build and publishes the inputs needed for the next edit.",
     authority:
       "Mincho compile watchFiles and esbuild onStart/onLoad and tsconfig contracts.",
-    limits: "One watcher, two file modules and a local extended tsconfig."
+    limits:
+      "One watcher with either an explicit inherited config or competing implicit projects."
   },
-  histories: [steps],
-  model: () =>
-    ["h/1", "paint/1", "paint/2", "paint/" + edited, "paint/1"].map(
-      (value, i) => ({
-        warm: value,
-        cold: value,
-        files: [
-          "base.json",
-          i === 2 || i === 3 ? "second.js" : "first.js",
-          "selected.json",
-          "selection.txt"
-        ]
-      })
-    ),
+  histories: [
+    steps,
+    implicitSteps,
+    ["sibling", ...implicitSteps.slice(1)],
+    ["ancestor", ...implicitSteps.slice(1)],
+    ["uncached ancestor", ...implicitSteps.slice(1)]
+  ],
+  model: (history) =>
+    history[1] === "create nearer config"
+      ? ["red", "blue", "red"].map((value, i) => ({
+          warm: value,
+          cold: value,
+          files: [i === 1 ? join("views", "jsconfig.json") : "tsconfig.json"]
+        }))
+      : ["h/1", "paint/1", "paint/2", "paint/" + edited, "paint/1"].map(
+          (value, i) => ({
+            warm: value,
+            cold: value,
+            files: [
+              "base.json",
+              i === 2 || i === 3 ? "second.js" : "first.js",
+              "selected.json",
+              "selection.txt"
+            ]
+          })
+        ),
   driver: async (history, observe) => {
     const load = createRequire(join(process.cwd(), "package.json"));
     const root = await mkdtemp(join(tmpdir(), "mincho-selected-watch-"));
     const path = (file: string) => join(root, file);
-    const config = (factory: string) =>
+    const implicit = history[1] === "create nearer config";
+    const config = (factory: string, file = "base.json") =>
       writeFile(
-        path("base.json"),
+        path(file),
         JSON.stringify({ compilerOptions: { jsxFactory: factory } })
       );
-    const entry = path("owner.ts"),
-      source = 'export {value} from "./view.tsx";';
+    const sibling = history[0] === "sibling";
+    const ancestor = history[0].endsWith("ancestor");
+    const cwd = ancestor ? path("views/app") : sibling ? path("app") : root;
+    const entry = join(cwd, "owner.ts"),
+      source = ancestor
+        ? 'export {value} from "./view.tsx";'
+        : implicit
+          ? sibling
+            ? 'export {value} from "../views/inner/view.tsx";'
+            : 'export {value} from "./views/inner/view.tsx";'
+          : 'export {value} from "./view.tsx";';
     const caller: Plugin = {
       name: "consumer-view",
       setup(b) {
@@ -87,25 +115,39 @@ oracleProperty({
         }));
       }
     };
+    const plugins = implicit ? [] : [caller];
     const cache = new InternalCompilationCache();
     const resolverCache = new Map<string, string>();
     let ctx: esbuild.BuildContext | undefined;
     try {
-      await Promise.all([
-        config("h"),
-        writeFile(path("selected.json"), '{"extends":"./base.json"}'),
-        writeFile(path("package.json"), '{"name":"selected-child"}'),
-        writeFile(path("first.js"), "export const n=1"),
-        writeFile(path("second.js"), "export const n=2"),
-        writeFile(path("selection.txt"), "first"),
-        writeFile(entry, source),
-        writeFile(path("view.tsx"), "export const value='unselected disk view'")
-      ]);
+      await writeFile(path("package.json"), '{"name":"selected-child"}');
+      if (sibling || ancestor) await mkdir(cwd, { recursive: true });
+      await writeFile(entry, source);
+      if (implicit) {
+        await mkdir(path("views/inner"), { recursive: true });
+        await config("h", "tsconfig.json");
+        await writeFile(
+          ancestor ? join(cwd, "view.tsx") : path("views/inner/view.tsx"),
+          'function h(){return "red"} function paint(){return "blue"} export const value=<swatch/>;'
+        );
+      } else
+        await Promise.all([
+          config("h"),
+          writeFile(path("selected.json"), '{"extends":"./base.json"}'),
+          writeFile(path("first.js"), "export const n=1"),
+          writeFile(path("second.js"), "export const n=2"),
+          writeFile(path("selection.txt"), "first"),
+          writeFile(
+            path("view.tsx"),
+            "export const value='unselected disk view'"
+          )
+        ]);
       const builds: { warm: string; files: string[] }[] = [];
       const errors: string[] = [];
       ctx = await esbuild.context({
         absWorkingDir: root,
         entryPoints: ["watch:entry"],
+        tsconfigRaw: {},
         outfile: "out.cjs",
         format: "cjs",
         platform: "node",
@@ -125,12 +167,12 @@ oracleProperty({
               b.onLoad({ filter: /.*/, namespace: "watch" }, async () => {
                 cache.begin();
                 const result = await compile({
-                  cwd: root,
+                  cwd,
                   filePath: entry,
                   originalPath: entry,
                   contents: source,
-                  plugins: [caller],
-                  cache,
+                  plugins,
+                  cache: history[0] === "uncached ancestor" ? undefined : cache,
                   resolverCache
                 });
                 await cache.end();
@@ -138,6 +180,8 @@ oracleProperty({
                   .map((f) => relative(root, f))
                   .filter((f) =>
                     [
+                      "tsconfig.json",
+                      join("views", "jsconfig.json"),
                       "selected.json",
                       "base.json",
                       "first.js",
@@ -167,7 +211,11 @@ oracleProperty({
       });
       for (const step of history) {
         const previous = builds.length;
-        if (step === "initial") await ctx.watch();
+        if (step === history[0]) await ctx.watch();
+        if (step === "create nearer config")
+          await config("paint", "views/jsconfig.json");
+        if (step === "remove nearer config")
+          await rm(path("views/jsconfig.json"));
         if (step === "edit parent") await config("paint");
         if (step === "select second" || step === "return to first")
           await writeFile(
@@ -192,7 +240,7 @@ oracleProperty({
           format: "cjs",
           bundle: true,
           write: false,
-          plugins: [caller]
+          plugins
         });
         observe(step, {
           ...builds.at(-1),
@@ -224,6 +272,104 @@ oracleProperty({
     }
   ]
 });
+
+it(
+  "watches creation and removal of a higher priority native winner",
+  () => watchNativeWinner(false),
+  30000
+);
+it(
+  "watches a higher priority index selected only by the compiled child",
+  () => watchNativeWinner(true),
+  30000
+);
+
+async function watchNativeWinner(directory: boolean) {
+  const root = await mkdtemp(join(tmpdir(), "child-winner-"));
+  const entry = join(root, "owner.js");
+  const base = directory
+    ? join(root, "palette", "index")
+    : join(root, "palette");
+  const winner = base + ".ts";
+  const contents = 'export { value } from "./palette";';
+  const load = createRequire(join(process.cwd(), "package.json"));
+  const values: string[] = [];
+  const errors: string[] = [];
+  const options: esbuild.BuildOptions = {
+    absWorkingDir: root,
+    entryPoints: [entry],
+    outfile: "out.cjs",
+    platform: "node",
+    format: "cjs",
+    bundle: true,
+    write: false,
+    logLevel: "silent",
+    external: ["@vanilla-extract/css/fileScope"]
+  };
+  let ctx: esbuild.BuildContext | undefined;
+  try {
+    await writeFile(join(root, "package.json"), '{"name":"native-selection"}');
+    await writeFile(join(root, "tsconfig.json"), "{}");
+    if (directory) {
+      await mkdir(dirname(base));
+      // An existing config avoids incidental watches for missing configs.
+      await writeFile(join(dirname(base), "tsconfig.json"), "{}");
+    }
+    await writeFile(base + ".js", 'export const value="red";');
+    await writeFile(entry, contents);
+    ctx = await esbuild.context({
+      ...options,
+      plugins: [
+        {
+          name: "watch-child-selection",
+          setup(b) {
+            b.onLoad({ filter: /owner[.]js$/ }, async () => {
+              const result = await compile({
+                cwd: root,
+                filePath: entry,
+                originalPath: entry,
+                contents,
+                resolverCache: new Map()
+              });
+              return {
+                contents: result.source,
+                resolveDir: root,
+                watchFiles: result.watchFiles,
+                watchDirs: result.watchDirs
+              };
+            });
+            b.onEnd((r) => {
+              errors.push(...r.errors.map((e) => e.text));
+              if (r.outputFiles)
+                values.push(exported(r.outputFiles[0]!.text, load));
+            });
+          }
+        }
+      ]
+    });
+    await ctx.watch();
+    const check = async (expected: string) => {
+      const stock = await esbuild.build(options);
+      expect(exported(stock.outputFiles![0]!.text, load)).toBe(expected);
+      await vi.waitFor(
+        () =>
+          expect({ last: values.at(-1), errors }).toEqual({
+            last: expected,
+            errors: []
+          }),
+        { timeout: 5000 }
+      );
+    };
+    await check("red");
+    await writeFile(winner, 'export const value="blue";');
+    await check("blue");
+    await rm(winner);
+    await check("red");
+  } finally {
+    await ctx?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+}
 
 it.each(["file", "directory", "declined"])(
   "publishes internal resolver watches for an automatic %s edit",

@@ -45,6 +45,15 @@ const canonical = (node: unknown): string =>
 
 let helperFingerprints: Map<string, string> | undefined;
 let fileScopeFingerprint: string | undefined;
+let emptyEsmFingerprint: string | undefined;
+const esmInitializer = `(fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
+}`;
 let commonJsFingerprint: string | undefined;
 const commonJsSource = `(cb, mod) => function __require() {
   try {
@@ -108,7 +117,9 @@ type Binding =
     }
   | { kind: "helper" }
   | { kind: "scope-loader"; origin?: string }
-  | { kind: "scope-bootstrap" };
+  | { kind: "scope-bootstrap" }
+  | { kind: "esm-bootstrap" }
+  | { kind: "empty-initializer" };
 
 /** A deliberately closed language. Failure always means fresh upstream evaluation. */
 export function proveReusableEvaluation(
@@ -216,6 +227,12 @@ function analyzeReusableEvaluation(
       commonJsFingerprint = canonical(helper.expression);
     }
 
+    if (ownership && emptyEsmFingerprint === undefined) {
+      const helper = parse(`(${esmInitializer});`).program.body[0];
+      if (!t.isExpressionStatement(helper)) return undefined;
+      emptyEsmFingerprint = canonical(helper.expression);
+    }
+
     const program = parse(source).program;
     const bindings = new Map<string, Binding>();
     const helpers = new Set<string>();
@@ -239,6 +256,20 @@ function analyzeReusableEvaluation(
       if (value === undefined || forbiddenProperties.has(value)) return fail();
 
       return value;
+    };
+
+    // Object-valued esbuild defines can leave an empty ESM initializer even
+    // when their value is unused. Only the upstream CSS-text ownership proof
+    // needs this form. Verify the helper, the empty closure and each invocation.
+    const emptyInitializer = (statement: t.Statement) => {
+      const call = t.isExpressionStatement(statement) && statement.expression;
+      return call &&
+        t.isCallExpression(call) &&
+        !call.arguments.length &&
+        t.isIdentifier(call.callee) &&
+        bindings.get(call.callee.name)?.kind === "empty-initializer"
+        ? call.callee.name
+        : undefined;
     };
 
     // This is only the exact compiler-emitted CJS facade acquisition. The
@@ -269,7 +300,13 @@ function analyzeReusableEvaluation(
         !registration.origins.has(id)
       )
         return false;
-      const first = method.body.body[0];
+      const prefix: string[] = [];
+      for (const statement of method.body.body) {
+        const init = emptyInitializer(statement);
+        if (!init) break;
+        prefix.push(init);
+      }
+      const first = method.body.body[prefix.length];
       if (
         !t.isVariableDeclaration(first) ||
         first.declarations.length !== 1 ||
@@ -281,6 +318,7 @@ function analyzeReusableEvaluation(
       const locals = [exportsName.name, moduleName.name, original];
       if (
         new Set(locals).size !== locals.length ||
+        prefix.some((init) => locals.includes(init) || init === "arguments") ||
         locals.some(
           (name) => name === "require" || name === registration.factoryName
         )
@@ -288,6 +326,7 @@ function analyzeReusableEvaluation(
         return false;
       const expected = parse(`(${node.callee.name}({
         ${JSON.stringify(method.key.value)}(${exportsName.name}, ${moduleName.name}) {
+          ${prefix.map((name) => `${name}();`).join("\n")}
           var ${original} = require("@vanilla-extract/css/fileScope");
           ${moduleName.name}.exports = typeof ${registration.factoryName} === "function"
             ? ${registration.factoryName}(${JSON.stringify(id)}) : ${original};
@@ -610,6 +649,40 @@ function analyzeReusableEvaluation(
             canonical(declaration.init) === commonJsFingerprint
           ) {
             bindings.set(name, { kind: "scope-bootstrap" });
+          } else if (
+            ownership &&
+            name === "__esm" &&
+            bindings.get("__getOwnPropNames")?.kind === "helper" &&
+            canonical(declaration.init) === emptyEsmFingerprint
+          ) {
+            bindings.set(name, { kind: "esm-bootstrap" });
+          } else if (
+            ownership &&
+            t.isCallExpression(declaration.init) &&
+            t.isIdentifier(declaration.init.callee) &&
+            bindings.get(declaration.init.callee.name)?.kind === "esm-bootstrap"
+          ) {
+            const [object] = declaration.init.arguments;
+            const method = t.isObjectExpression(object) && object.properties[0];
+            if (
+              declaration.init.arguments.length !== 1 ||
+              !t.isObjectExpression(object) ||
+              object.properties.length !== 1 ||
+              !method ||
+              !t.isObjectMethod(method, {
+                kind: "method",
+                computed: false,
+                async: false,
+                generator: false
+              }) ||
+              !t.isStringLiteral(method.key) ||
+              !/^<define:[^>]+>$/.test(method.key.value) ||
+              method.params.length ||
+              method.body.directives.length ||
+              method.body.body.length
+            )
+              return fail();
+            bindings.set(name, { kind: "empty-initializer" });
           } else if (isRuntimeProxy(declaration.init)) {
             // isRuntimeProxy authenticated this exact AST and registration ID.
             const call = declaration.init as t.CallExpression;
@@ -634,6 +707,7 @@ function analyzeReusableEvaluation(
           }
         }
       } else if (t.isExpressionStatement(statement)) {
+        if (emptyInitializer(statement)) continue;
         const node = statement.expression;
         if (
           t.isLogicalExpression(node, { operator: "&&" }) &&

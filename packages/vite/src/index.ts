@@ -1,4 +1,10 @@
-import { parseSync } from "@babel/core";
+import {
+  parseSync,
+  template,
+  traverse,
+  types as t,
+  type NodePath
+} from "@babel/core";
 import {
   parse as parseCss,
   walk as walkCss,
@@ -20,6 +26,9 @@ import {
   InternalCompilationCache,
   InternalSourceAstCache,
   internalCanSkipMinchoTransform,
+  internalLiteralData,
+  internalGetCurrentPackageInfo,
+  internalLocalGraphResolver,
   internalRecordCompilationDiagnostic,
   InternalCompilationExecution,
   type MinchoExecutionOptions,
@@ -58,12 +67,19 @@ import MagicString from "magic-string";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import {
+  createIdResolver,
+  defaultClientConditions,
+  transformWithEsbuild
+} from "vite";
 import type {
   Alias,
   DevEnvironment,
+  Environment,
   EnvironmentModuleNode,
   Plugin,
   ResolvedConfig,
@@ -73,6 +89,7 @@ import type {
 } from "vite";
 import {
   type PublishedStylesheet,
+  type RetainedImport,
   ViteCssState,
   customNormalize,
   extractedSidecarIdPrefix,
@@ -486,6 +503,901 @@ function getEagerModuleRequests(source: string): string[] {
       ? [statement.source.value]
       : []
   );
+}
+
+type ImportSyntax = Parameters<typeof compile>[0]["parserPlugins"];
+interface ImportBinding {
+  request: string;
+  specifier?: t.ImportDeclaration["specifiers"][number];
+  name?: string | null;
+  references?: RetainedImport["references"];
+  readsData?: boolean;
+}
+
+function exportName(node: t.Identifier | t.StringLiteral) {
+  return t.isIdentifier(node) ? node.name : node.value;
+}
+
+// A local spelling identifies a binding within one program only. Across
+// transforms, follow its reads at the same exported or lexical sites.
+function referenceSite(path: NodePath) {
+  const parts: (string | number)[] = [];
+  let jsx = false;
+  const site = (...consumer: (string | number)[]) => ({
+    consumer: JSON.stringify(consumer),
+    path: jsx ? undefined : JSON.stringify(parts)
+  });
+  for (let current = path; current.parentPath; current = current.parentPath) {
+    const parent = current.parentPath;
+    if (parent.isExportSpecifier())
+      return site("export", exportName(parent.node.exported));
+    if (parent.isExportDefaultDeclaration()) return site("export", "default");
+    if (
+      parent.isVariableDeclarator() &&
+      t.isIdentifier(parent.node.id) &&
+      parent.scope.path.isProgram()
+    ) {
+      return site(
+        parent.parentPath.parentPath?.isExportNamedDeclaration()
+          ? "export"
+          : "binding",
+        parent.node.id.name
+      );
+    }
+    if (
+      parent.isFunctionDeclaration() &&
+      parent.node.id &&
+      parent.parentPath.scope.path.isProgram()
+    )
+      return site("function", parent.node.id.name);
+    if (parent.isProgram())
+      return site(
+        current.type,
+        parent.node.body
+          .slice(0, Number(current.key))
+          .filter((node) => !t.isImportDeclaration(node)).length
+      );
+    if (parent.isJSXElement() || parent.isJSXFragment()) jsx = true;
+    if (
+      parent.isMemberExpression() &&
+      !parent.node.computed &&
+      t.isIdentifier(parent.node.property)
+    )
+      parts.push(parent.node.property.name);
+    parts.push(parent.type, current.listKey ?? "", current.key!);
+  }
+  return site("program");
+}
+
+function importBindings(code: string, plugins?: ImportSyntax, reads = false) {
+  const bindings = new Map<string, ImportBinding>();
+  const ast = parseSync(code, {
+    configFile: false,
+    babelrc: false,
+    sourceType: "module",
+    parserOpts: { plugins }
+  });
+  for (const node of ast?.program.body ?? []) {
+    if (node.type === "ImportDeclaration") {
+      for (const specifier of node.specifiers)
+        bindings.set("import:" + specifier.local.name, {
+          request: node.source.value,
+          specifier,
+          name: t.isImportSpecifier(specifier)
+            ? exportName(specifier.imported)
+            : t.isImportDefaultSpecifier(specifier)
+              ? "default"
+              : null
+        });
+    } else if (node.type === "ExportNamedDeclaration" && node.source) {
+      for (const { exported } of node.specifiers)
+        bindings.set("export:" + exportName(exported), {
+          request: node.source.value
+        });
+    }
+  }
+  if (reads && ast)
+    traverse(ast, {
+      Program(path) {
+        for (const entry of bindings.values()) {
+          if (!entry.specifier) continue;
+          const binding = path.scope.getBinding(entry.specifier.local.name);
+          if (!binding) continue;
+          // A forwarding local can be renamed together with the import.
+          // Follow immutable aliases to their actual consumers.
+          const paths = new Set(binding.referencePaths);
+          const references = [];
+          for (const ref of paths) {
+            const alias = ref.parentPath;
+            if (
+              alias?.isVariableDeclarator() &&
+              t.isIdentifier(alias.node.id) &&
+              alias.scope.path.isProgram() &&
+              !alias.parentPath.parentPath?.isExportNamedDeclaration()
+            ) {
+              const next = alias.scope.getBinding(alias.node.id.name);
+              if (next?.constant && next.referenced) {
+                for (const use of next.referencePaths) paths.add(use);
+                continue;
+              }
+            }
+            references.push(referenceSite(ref));
+          }
+          entry.references = references;
+          entry.readsData = binding.referencePaths.some(
+            (ref) =>
+              (ref.key === "object" && ref.parentPath?.isMemberExpression()) ||
+              (ref.key === "value" && ref.parentPath?.isObjectProperty())
+          );
+        }
+        path.stop();
+      }
+    });
+  return bindings;
+}
+
+// Babel can copy an entire declaration for one CSS read. Unused sibling
+// specifiers and CSS-only imports have no shared application read.
+function retainedImports(owner: string, code: string, plugins: ImportSyntax) {
+  const retained = new Map<string, RetainedImport>();
+  const before = importBindings(owner, plugins, true);
+  if (![...before.values()].some((entry) => entry.references?.length)) return;
+  for (const [local, read] of importBindings(code, plugins, true)) {
+    if (!read.references?.length) continue;
+    const original = before.get(local);
+    if (
+      original?.references?.length &&
+      original.request === read.request &&
+      original.name !== undefined &&
+      original.name === read.name
+    )
+      retained.set(local, {
+        request: original.request,
+        name: original.name,
+        references: original.references
+      });
+  }
+  return retained.size ? retained : undefined;
+}
+
+// A retained CommonJS import may run solely for its side effects. Let
+// Rollup own that initialization and interop. Only an independent named
+// CSS read can use the native scoped compiler for the same producer.
+function cssOnlyNamedImports(owner: string, sidecar: string, request: string) {
+  const ast = parseSync(owner, {
+    babelrc: false,
+    configFile: false,
+    sourceType: "module"
+  });
+  if (!ast) return;
+  const reads = new Set<string>();
+  const required = new Set<string>();
+  for (const entry of importBindings(sidecar, undefined, true).values()) {
+    if (entry.request !== request) continue;
+    if (
+      !entry.specifier ||
+      !t.isImportSpecifier(entry.specifier) ||
+      !entry.name ||
+      entry.name === "default" ||
+      entry.name === "__moduleExports"
+    )
+      return;
+    reads.add(entry.name);
+    // Extraction may copy unused specifiers along with a CSS read.
+    if (entry.references?.length) required.add(entry.name);
+  }
+  if (!reads.size) return;
+  let safe = true;
+  traverse(ast, {
+    Program(path) {
+      for (const item of path.node.body) {
+        if (
+          !(
+            t.isImportDeclaration(item) ||
+            t.isExportNamedDeclaration(item) ||
+            t.isExportAllDeclaration(item)
+          ) ||
+          item.source?.value !== request
+        )
+          continue;
+        if (!t.isImportDeclaration(item)) {
+          safe = false;
+          break;
+        }
+        for (const spec of item.specifiers) {
+          const binding = path.scope.getBinding(spec.local.name);
+          if (
+            !binding ||
+            binding.referenced ||
+            binding.constantViolations.length
+          ) {
+            safe = false;
+            break;
+          }
+          if (t.isImportSpecifier(spec))
+            reads.delete(
+              t.isIdentifier(spec.imported)
+                ? spec.imported.name
+                : spec.imported.value
+            );
+        }
+      }
+      path.stop();
+    }
+  });
+  return safe && !reads.size ? required : undefined;
+}
+
+// A later plugin may replace the literal assigned to a named export. Accept
+// only that edit, at the last write before the generated require returns its
+// exports object. Leave initialization and default interop to Rollup.
+function changedCommonJsLiteral(
+  original: string,
+  published: string,
+  required?: ReadonlySet<string>
+) {
+  const body = parseSync(published, {
+    babelrc: false,
+    configFile: false,
+    sourceType: "module"
+  })?.program.body;
+  if (!body) return;
+  const exported = body
+    .flatMap((item) =>
+      t.isExportNamedDeclaration(item) ? item.specifiers : []
+    )
+    .find(
+      (item) =>
+        t.isExportSpecifier(item) &&
+        t.isIdentifier(item.exported, { name: "__require" })
+    );
+  if (!t.isExportSpecifier(exported)) return;
+  const fn = body.find(
+    (item) =>
+      t.isFunctionDeclaration(item) && item.id?.name === exported.local.name
+  );
+  if (!t.isFunctionDeclaration(fn)) return;
+  const last = fn.body.body.at(-1);
+  const statement = fn.body.body.at(-2);
+  if (
+    !t.isReturnStatement(last) ||
+    !t.isIdentifier(last.argument) ||
+    !t.isExpressionStatement(statement) ||
+    !t.isAssignmentExpression(statement.expression, { operator: "=" })
+  )
+    return;
+  const { left, right } = statement.expression;
+  const name = last.argument.name;
+  if (
+    !t.isMemberExpression(left, { computed: false }) ||
+    !t.isIdentifier(left.object, { name }) ||
+    !t.isIdentifier(left.property) ||
+    !t.isValidIdentifier(left.property.name) ||
+    !t.isStringLiteral(right) ||
+    right.start == null ||
+    right.end == null ||
+    !body.some(
+      (item) =>
+        t.isImportDeclaration(item) &&
+        item.specifiers.some(
+          (spec) =>
+            t.isImportSpecifier(spec) &&
+            t.isIdentifier(spec.imported, { name: "__exports" }) &&
+            spec.local.name === name
+        )
+    )
+  )
+    return;
+  const prefix = published.slice(0, right.start);
+  const suffix = published.slice(right.end);
+  if (!original.startsWith(prefix) || !original.endsWith(suffix)) return;
+  const prior = original.slice(prefix.length, original.length - suffix.length);
+  // Require one literal on both sides, never an elided expression or effect.
+  if (!/^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/.test(prior)) return;
+  if (!required?.size)
+    return `export const ${left.property.name} = ${JSON.stringify(right.value)};`;
+
+  // The final edit may be unrelated to CSS. Prove every requested binding
+  // on the same returned object before replacing the compiler input.
+  return commonJsSidecarLiterals(fn, name, required);
+}
+
+const esModuleMarker = template.statement(
+  'Object.defineProperty(%%receiver%%, "__esModule", { value: true });'
+);
+
+function commonJsSidecarLiterals(
+  fn: t.FunctionDeclaration,
+  name: string,
+  required: ReadonlySet<string>
+) {
+  const [guard, ...statements] = fn.body.body;
+  if (
+    fn.params.length ||
+    !t.isIfStatement(guard) ||
+    !t.isIdentifier(guard.test) ||
+    guard.alternate ||
+    !t.isReturnStatement(guard.consequent) ||
+    !t.isIdentifier(guard.consequent.argument, { name })
+  )
+    return;
+
+  const marker = esModuleMarker({ receiver: t.identifier(name) });
+  const values = new Map<string, string>();
+  for (const item of statements.slice(0, -1)) {
+    if (!values.size && t.isNodesEquivalent(item, marker)) continue;
+    if (!t.isExpressionStatement(item)) return;
+    const expr = item.expression;
+    if (!t.isAssignmentExpression(expr, { operator: "=" })) return;
+    if (
+      t.isMemberExpression(expr.left, { computed: false }) &&
+      t.isIdentifier(expr.left.object, { name }) &&
+      t.isIdentifier(expr.left.property) &&
+      t.isStringLiteral(expr.right)
+    ) {
+      const key = expr.left.property.name;
+      if (key === "__proto__" || values.has(key)) return;
+      values.set(key, expr.right.value);
+      continue;
+    }
+    // Only an uninterrupted tail of literal writes is projectable. Earlier
+    // initialization must leave the exports object private to the wrapper.
+    if (values.size) return;
+    let unsafe = false;
+    t.traverseFast(expr, (node) => {
+      if (
+        t.isIdentifier(node, { name }) ||
+        t.isIdentifier(node, { name: "Object" }) ||
+        t.isCallExpression(node) ||
+        t.isFunction(node)
+      )
+        unsafe = true;
+    });
+    if (unsafe) return;
+  }
+  const declarations: string[] = [];
+  for (const key of required) {
+    const value = values.get(key);
+    if (value === undefined || !t.isValidIdentifier(key)) return;
+    declarations.push(`export const ${key} = ${JSON.stringify(value)};`);
+  }
+  return declarations.join("\n");
+}
+
+class UnverifiedCssImport extends Error {}
+
+// Use the same correspondence for changing a named import and selecting
+// its host edge. A permutation can leave the set of producers unchanged.
+function publishedSidecar(
+  code: string,
+  retained: ReadonlyMap<string, RetainedImport> | undefined,
+  published: string | undefined,
+  inputs: Parameters<typeof compile>[0]["ruleInputs"],
+  plugins: ImportSyntax,
+  owner: string,
+  dev: DevEnvironment | undefined
+) {
+  const requests = new Map<string, string>();
+  if (!retained) return { code, requests };
+  if (published === undefined)
+    throw new UnverifiedCssImport(
+      "[mincho] Cannot verify published CSS imports in " + owner
+    );
+  const after = [...importBindings(published, undefined, true).values()];
+  let sidecar: ReturnType<typeof importBindings> | undefined;
+  let edited: MagicString | undefined;
+  for (const [local, original] of retained) {
+    const invalid = () =>
+      new UnverifiedCssImport(
+        `[mincho] Cannot verify changed CSS import ${original.name} from ${original.request} in ${owner}`
+      );
+    // JSX lowering changes the path below its enclosing declaration. In
+    // that case require the same export and a unique read in that consumer.
+    const [final, ambiguous] = after.filter((entry) =>
+      original.references.every((site) =>
+        entry.references?.some(
+          (candidate) =>
+            candidate.consumer === site.consumer &&
+            (site.path === undefined
+              ? entry.name === original.name
+              : candidate.path === site.path)
+        )
+      )
+    );
+    if (
+      !final?.specifier ||
+      ambiguous ||
+      (requests.has(original.request) &&
+        requests.get(original.request) !== final.request)
+    )
+      throw invalid();
+    // Relative authoring requests with a suffix bypass the compiler's
+    // application resolver. They cannot be verified by matching Vite's
+    // generated import marker, even when the bare file is in the graph.
+    if (
+      dev?.config.consumer === "client" &&
+      /^\.{1,2}\/[^?#]+\.c[jt]s[?#]/.test(original.request) &&
+      /\?import(?:&|$)/.test(final.request)
+    )
+      throw invalid();
+    requests.set(original.request, final.request);
+    if (
+      final.name === original.name &&
+      (dev || final.request === original.request)
+    )
+      continue;
+    const match = (sidecar ??= importBindings(code, plugins)).get(local);
+    const spec = match?.specifier;
+    // A projection proof is specific to the producer and export.
+    if (
+      !t.isImportSpecifier(spec) ||
+      match?.request !== original.request ||
+      match.name !== original.name ||
+      !t.isImportSpecifier(final.specifier) ||
+      !t.isIdentifier(final.specifier.imported) ||
+      inputs?.some(
+        (input) =>
+          input.source === original.request && input.name === original.name
+      )
+    )
+      throw invalid();
+    if (final.name !== original.name)
+      (edited ??= new MagicString(code)).update(
+        spec.start!,
+        spec.end!,
+        final.specifier.imported.name + " as " + spec.local.name
+      );
+  }
+  return { code: edited?.toString() ?? code, requests };
+}
+
+function publishedImports(
+  env: DevEnvironment,
+  issuer: EnvironmentModuleNode,
+  source?: string,
+  ssrSource?: string,
+  plugins?: ImportSyntax,
+  selected?: ReadonlyMap<string, string>
+) {
+  const imports = new Map<string, string>();
+  const result = issuer.transformResult;
+  if (
+    (!source && !selected?.size) ||
+    !("staticImportedUrls" in issuer) ||
+    !(issuer.staticImportedUrls instanceof Set)
+  )
+    return imports;
+
+  try {
+    // SSR deps reflect the order after user transforms, which can differ
+    // from the retained owner. Match the last ESM before runner lowering.
+    // A second invalidation can clear the running SSR issuer while its
+    // sidecar compiles. Only a current imports receipt supplies ssrSource.
+    const code = result && !result.deps ? result.code : ssrSource;
+    if (!code) return imports;
+    const published = importBindings(code);
+    const pairs = [...(selected ?? [])];
+    if (source)
+      for (const [name, { request }] of importBindings(source, plugins)) {
+        // Shared owner reads already selected their edge. A CSS-only import
+        // has no application reference, so resolve its authoring request.
+        if (selected && (name.startsWith("import:") || selected.has(request)))
+          continue;
+        const raw = published.get(name)?.request;
+        if (raw) pairs.push([request, raw]);
+      }
+    for (const [request, raw] of pairs) {
+      // Vite injects the HMR timestamp before the existing query, then
+      // client import analysis can prepend its own bare import marker.
+      const client = env.config.consumer === "client";
+      const url = issuer.staticImportedUrls.has(raw)
+        ? raw
+        : client && /^[^?#]+\.c[jt]s\?import&t=\d{13}(?:&v=[^&#?]+)?$/.test(raw)
+          ? raw.replace(/\?import&t=\d{13}/, "?import")
+          : raw.replace(/\?t=\d+&/, "?").replace(/\?t=\d+$/, "");
+      if (!issuer.staticImportedUrls.has(url)) continue;
+      // The issuer owns the marked URL. The graph indexes the local CJS
+      // script without the marker, retaining any version. Never turn a
+      // loader request into a physical file or resolve it from another edge.
+      const marked =
+        client && /^([^?#]+\.c[jt]s)\?import(?:&(v=[^&#?]+))?$/.exec(url);
+      const key = marked
+        ? marked[1]! + (marked[2] ? "?" + marked[2] : "")
+        : url;
+      // A symlink can be requested first by its short URL. Vite keeps
+      // both URLs in the graph while the node retains only its first URL.
+      const child = env.moduleGraph.urlToModuleMap.get(key);
+      if (child?.id && issuer.importedModules.has(child)) {
+        const id = child.id;
+        if (imports.has(request) && imports.get(request) !== id)
+          throw new Error("Conflicting published imports for " + request);
+        imports.set(request, id);
+      }
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError) return new Map<string, string>();
+    throw error;
+  }
+  return imports;
+}
+
+// Prebundling can turn a literal ESM export into a private variable and an
+// export list. Only forward closed literal bindings. Never evaluate optimizer
+// helpers, imports or arbitrary transport code in the CSS compiler.
+function optimizedLiterals(code: string) {
+  const body = parseSync(code, {
+    babelrc: false,
+    configFile: false,
+    sourceType: "module"
+  })?.program.body;
+  if (!body) return;
+  // Preserve the exact closed initializer, including signed numbers and
+  // object/array data. Never execute a transport helper to recover a value.
+  const values = new Map<string, string>();
+  const exports: string[] = [];
+  for (const node of body) {
+    if (node.type === "ImportDeclaration" && !node.specifiers.length) continue;
+    if (node.type === "VariableDeclaration") {
+      for (const { id, init } of node.declarations) {
+        if (id.type !== "Identifier" || values.has(id.name)) return;
+        if (
+          !init ||
+          init.start == null ||
+          init.end == null ||
+          !internalLiteralData(init, true)
+        )
+          return;
+        values.set(id.name, code.slice(init.start, init.end));
+      }
+    } else if (
+      node.type === "ExportNamedDeclaration" &&
+      !node.declaration &&
+      !node.source
+    ) {
+      for (const specifier of node.specifiers) {
+        if (
+          specifier.type !== "ExportSpecifier" ||
+          specifier.exported.type !== "Identifier" ||
+          !t.isValidIdentifier(specifier.exported.name)
+        )
+          return;
+        const value = values.get(specifier.local.name);
+        if (value === undefined) return;
+        exports.push(`export const ${specifier.exported.name}=${value};`);
+      }
+    } else return;
+  }
+  return exports.length ? exports.join("\n") : undefined;
+}
+
+function isStaticImport(
+  issuer: EnvironmentModuleNode | undefined,
+  node: EnvironmentModuleNode
+) {
+  return (
+    !!issuer?.importedModules.has(node) &&
+    "staticImportedUrls" in issuer &&
+    issuer.staticImportedUrls instanceof Set &&
+    issuer.staticImportedUrls.has(node.url)
+  );
+}
+
+// The scanner may name the source even when the client consumed a prebundle.
+// Require the live optimizer entry and the actual issuer's static edge.
+function publishedOptimizerInput(
+  dev: DevEnvironment,
+  importer: string,
+  specifier: string,
+  source: string,
+  retainedId?: string
+) {
+  const optimizer = dev.depsOptimizer;
+  // A published barrel already contains the optimizer URL. Use its
+  // exact live entry, never another specifier sharing the same source.
+  const info = retainedId
+    ? optimizer?.metadata.depInfoList.find(
+        (entry) => optimizer.getOptimizedDepId(entry) === retainedId
+      )
+    : optimizer?.metadata.optimized[specifier];
+  if (!optimizer || !info || info.src !== source) return;
+  const id = optimizer.getOptimizedDepId(info);
+  const target = dev.moduleGraph.getModuleById(id);
+  const issuer = dev.moduleGraph.getModuleById(importer);
+  const candidates = issuer
+    ? [issuer]
+    : [...(dev.moduleGraph.getModulesByFile(importer) ?? [])].filter(
+        (m) =>
+          m.id?.startsWith(importer + "?v=") &&
+          /^\?v=[^&#?]+$/.test(m.id.slice(importer.length))
+      );
+  const owner = candidates.length === 1 ? candidates[0] : undefined;
+  const generation = owner?.transformResult;
+  if (!target || !owner || !generation) return;
+  const current = () =>
+    !!viteOptimizerRequest(optimizer, id)?.published &&
+    optimizer.metadata.optimized[info.id] === info &&
+    info.src === source &&
+    owner.transformResult === generation &&
+    isStaticImport(owner, target);
+  if (current()) return { id, current };
+}
+
+// Vite has expanded lib.formats (and any format defaults) by the time it
+// calls Rollup's options hook. Each output shares the same CSS evaluation.
+function clientLibraryDirectories(
+  config: ResolvedConfig,
+  input: Rollup.RollupOptions
+) {
+  const lib = config.build.lib;
+  const outputs = input.output;
+  if (!lib || !Array.isArray(outputs) || !outputs.length) return;
+  // Vite supplies its own entry naming callback even for flat default
+  // filenames. Do not run a user callback or infer nested chunk locations.
+  const custom = [config.build.rollupOptions.output].flat();
+  if (
+    typeof lib.fileName === "function" ||
+    (lib.fileName && /[/\\]/.test(lib.fileName)) ||
+    custom.some((output) => typeof output?.entryFileNames === "function") ||
+    (input.input &&
+      typeof input.input === "object" &&
+      !Array.isArray(input.input) &&
+      Object.keys(input.input).some((name) => /[/\\]/.test(name)))
+  )
+    return;
+  const dirs = new Set<string>();
+  for (const output of outputs) {
+    if (
+      (output.format !== "cjs" && output.format !== "commonjs") ||
+      !output.dir ||
+      output.paths ||
+      output.preserveModules ||
+      typeof output.chunkFileNames === "function" ||
+      [output.entryFileNames, output.chunkFileNames].some(
+        (pattern) => typeof pattern === "string" && /[/\\]/.test(pattern)
+      )
+    )
+      return;
+    dirs.add(resolve(output.dir));
+  }
+  return dirs;
+}
+
+// Authoring inputs restored across Vite's define pass must be data leaves.
+// Recognize the expressions here, leaving evaluation to the existing child.
+function isBuildDefineData(source: string, define: Record<string, string>) {
+  let body;
+  try {
+    body = parseSync(source, {
+      babelrc: false,
+      configFile: false,
+      sourceType: "module",
+      parserOpts: { plugins: ["typescript"] }
+    })?.program.body;
+  } catch {
+    return false;
+  }
+  const locals = new Set<string>();
+  let usesDefine = false;
+  function data(node: t.Node): boolean {
+    if (internalLiteralData(node, true)) return true;
+    if (t.isIdentifier(node)) {
+      if (locals.has(node.name) || node.name === "undefined") return true;
+      if (!Object.hasOwn(define, node.name)) return false;
+      usesDefine = true;
+      return true;
+    }
+    if (t.isMemberExpression(node) || t.isOptionalMemberExpression(node)) {
+      if (node.computed || !t.isIdentifier(node.property)) return false;
+      if (t.isMetaProperty(node.object) && node.property.name === "env") {
+        usesDefine = true;
+        return true;
+      }
+      if (t.matchesPattern(node.object, "process.env")) return true;
+      return data(node.object);
+    }
+    if (
+      t.isLogicalExpression(node) ||
+      (t.isBinaryExpression(node) && ["===", "!=="].includes(node.operator))
+    )
+      return data(node.left) && data(node.right);
+    if (t.isConditionalExpression(node)) {
+      const { test, consequent, alternate } = node;
+      // A missing build constant can supply a literal default.
+      if (
+        t.isBinaryExpression(test, { operator: "===" }) &&
+        t.isUnaryExpression(test.left, { operator: "typeof" }) &&
+        t.isIdentifier(test.left.argument) &&
+        t.isStringLiteral(test.right, { value: "undefined" }) &&
+        t.isIdentifier(alternate, { name: test.left.argument.name }) &&
+        internalLiteralData(consequent, true)
+      ) {
+        usesDefine = true;
+        return true;
+      }
+      return data(test) && data(consequent) && data(alternate);
+    }
+    return (
+      t.isCallExpression(node) &&
+      t.matchesPattern(node.callee, "Object.hasOwn") &&
+      node.arguments.length === 2 &&
+      t.isIdentifier(node.arguments[0]) &&
+      locals.has(node.arguments[0].name) &&
+      t.isStringLiteral(node.arguments[1])
+    );
+  }
+  return (
+    body?.every((node) => {
+      const declaration = t.isExportNamedDeclaration(node)
+        ? node.declaration
+        : node;
+      return (
+        t.isVariableDeclaration(declaration, { kind: "const" }) &&
+        declaration.declarations.every(({ id, init }) => {
+          if (
+            !t.isIdentifier(id) ||
+            ["Object", "process", "undefined"].includes(id.name) ||
+            !init ||
+            !data(init)
+          )
+            return false;
+          locals.add(id.name);
+          return true;
+        })
+      );
+    }) && usesDefine
+  );
+}
+
+// The child loader keys data by path and suffix, but receives only a path
+// for the issuer of a further import. A selected variant must be a leaf.
+function isLiteralVariantSource(source: string) {
+  const body = parseSync(source, {
+    babelrc: false,
+    configFile: false,
+    sourceType: "module"
+  })?.program.body;
+  if (!body?.length) return false;
+  return body.every((node) => {
+    if (t.isExportDefaultDeclaration(node))
+      return internalLiteralData(node.declaration, true);
+    return (
+      t.isExportNamedDeclaration(node) &&
+      t.isVariableDeclaration(node.declaration, { kind: "const" }) &&
+      node.declaration.declarations.every(
+        ({ id, init }) => t.isIdentifier(id) && internalLiteralData(init, true)
+      )
+    );
+  });
+}
+
+// Only a closed data export can be evaluated without also establishing the
+// downstream bundler's selections for imports inside the external package.
+function literalLibraryExport(file: string) {
+  if (!/\.[cm]?js$/.test(file)) return false;
+  const body = parseSync(fs.readFileSync(file, "utf8"), {
+    babelrc: false,
+    configFile: false,
+    sourceType: "unambiguous"
+  })?.program.body;
+  return (
+    body?.length &&
+    body.every((node) => {
+      if (
+        t.isExportNamedDeclaration(node) &&
+        t.isVariableDeclaration(node.declaration)
+      )
+        return node.declaration.declarations.every(
+          ({ id, init }) =>
+            t.isIdentifier(id) && internalLiteralData(init, true)
+        );
+      if (
+        !t.isExpressionStatement(node) ||
+        !t.isAssignmentExpression(node.expression, { operator: "=" })
+      )
+        return false;
+      const { left, right } = node.expression;
+      return (
+        t.isMemberExpression(left, { computed: false }) &&
+        t.isIdentifier(left.object, { name: "exports" }) &&
+        t.isIdentifier(left.property) &&
+        left.property.name !== "__proto__" &&
+        internalLiteralData(right, true)
+      );
+    })
+  );
+}
+
+async function clientLibraryRequire(
+  config: ResolvedConfig,
+  environment: Environment,
+  directories: Set<string>,
+  request: string,
+  watches: Set<string>
+) {
+  // Node's require conditions do not describe a browser consuming CommonJS.
+  // Use fresh package data on each evaluation, including watch rebuilds.
+  const vite = createIdResolver(config, {
+    isRequire: true,
+    conditions: [...defaultClientConditions],
+    isProduction: true,
+    packageCache: new Map()
+  });
+  const browser = internalLocalGraphResolver({
+    platform: "browser",
+    bundle: true,
+    tsconfigRaw: {}
+  });
+  let target: string | undefined;
+  try {
+    for (const dir of directories) {
+      // esbuild needs an existing resolveDir. Missing output directories
+      // cannot contain a nearer package. Vite uses '*' for directory lookups.
+      let base = dir;
+      while (!fs.existsSync(base) && dirname(base) !== base)
+        base = dirname(base);
+      const result = await browser.select(
+        request,
+        join(base, "*"),
+        "require-call"
+      );
+      if (
+        result.errors.length ||
+        result.external ||
+        result.namespace !== "file" ||
+        result.suffix ||
+        !isAbsolute(result.path) ||
+        (target && result.path !== target)
+      )
+        return;
+      target = result.path;
+      const owner = internalGetCurrentPackageInfo(dirname(target), watches);
+      if (owner.name !== request && !request.startsWith(owner.name + "/"))
+        return;
+      let selected = await vite(environment, request, join(dir, "*"));
+      // A PnP host can fail to locate an ordinary installation outside its
+      // project. Verify that package's own explicit exports with Vite too.
+      if (
+        !selected &&
+        process.versions.pnp &&
+        hasNodeModulesSegment(target) &&
+        JSON.parse(fs.readFileSync(owner.path, "utf8")).exports
+      )
+        selected = await vite(environment, request, target);
+      if (!selected || normalizePath(selected) !== normalizePath(target))
+        return;
+    }
+    if (target && literalLibraryExport(target)) {
+      watches.add(target);
+      return target;
+    }
+  } finally {
+    await browser.dispose();
+  }
+}
+
+function serverRequire(config: ResolvedConfig) {
+  const outputs = [config.build.rollupOptions?.output].flat();
+  if (!outputs.some((output) => output?.format === "cjs")) return;
+
+  const requires = outputs.map((output) => {
+    if (output?.format !== "cjs") return;
+    const base = output.file
+      ? resolve(config.root, output.file)
+      : join(resolve(config.root, output.dir ?? config.build.outDir), "/");
+    return createRequire(base);
+  });
+
+  // All outputs share one CSS evaluation. Only a common require target
+  // can supply a static import for every server entry.
+  return (specifier: string) => {
+    const targets = new Set(requires.map((req) => req?.resolve(specifier)));
+    const [target] = targets;
+    if (!target || targets.size !== 1)
+      throw new Error(
+        `[mincho] Cannot verify a common require target for CSS dependency ${specifier} across server outputs.`
+      );
+    return target;
+  };
 }
 
 function createSsrDevPackageResolver(
@@ -942,6 +1854,74 @@ function createMinchoViteEnvironmentPlugin(
 
   // Keep our serialized imports before Vite rewrites them for the dev server.
   const runtimeModules = new Map<string, string>();
+  // Tie a producer's input to this exact Mincho transform, including
+  // both sides of any user plugin that runs before or after extraction.
+  const commonJsFacades = new WeakMap<object, string>();
+  const commonJsProducers = new WeakMap<
+    Rollup.ModuleInfo,
+    { input: string; output?: string }
+  >();
+  let commonJsOrder = false;
+  let clientLibraryDirs: Set<string> | undefined;
+  const beforeCommonJs: Rollup.Plugin = {
+    name: "mincho-commonjs-input",
+    transform(code, id) {
+      if (!commonJsOrder || observedTransformInputs.get(id) !== code) return;
+      const info = this.getModuleInfo(id);
+      if (info) commonJsProducers.set(info, { input: code });
+    }
+  };
+  const afterCommonJs: Rollup.Plugin = {
+    name: "mincho-commonjs-output",
+    transform(code, id) {
+      const info = this.getModuleInfo(id);
+      if (info?.meta.commonjs?.isCommonJS !== "withRequireFunction") return;
+      const record = commonJsProducers.get(info);
+      if (record) record.output = code;
+    }
+  };
+  const extractedProducers = new WeakMap<
+    object,
+    { id: string; input: string; output: string }
+  >();
+  // ModuleInfo changes on a watch rebuild. Rollup carries the metadata of
+  // the actual cached transform forward, including our opaque receipt.
+  const defineInputs = new WeakMap<Rollup.ModuleInfo, string>();
+  const defineProducers = new WeakMap<
+    object,
+    { id: string; input: string; before: string; output: string }
+  >();
+  let definePlugin: Rollup.Plugin | undefined;
+  let defineOrder = false;
+  const beforeDefine: Rollup.Plugin = {
+    name: "mincho-define-input",
+    transform(code, id) {
+      if (
+        !observedTransformInputs.has(id) ||
+        !isAbsolute(id) ||
+        /[?#]/.test(id) ||
+        hasNodeModulesSegment(id) ||
+        !getScriptLoader(id)
+      )
+        return;
+      const info = this.getModuleInfo(id);
+      if (info) defineInputs.set(info, code);
+    }
+  };
+  const afterDefine: Rollup.Plugin = {
+    name: "mincho-define-output",
+    transform(code, id) {
+      const info = this.getModuleInfo(id);
+      if (!info) return;
+      const before = defineInputs.get(info);
+      defineInputs.delete(info);
+      const input = observedTransformInputs.get(id);
+      if (!before || !input || input === code) return;
+      const token = {};
+      defineProducers.set(token, { id, input, before, output: code });
+      return { meta: { minchoDefineInput: token } };
+    }
+  };
   const runtimeTokens = new Map<string, InternalSymbolicTokenArtifact>();
   let runtimeModuleBytes = 0;
 
@@ -1188,7 +2168,6 @@ function createMinchoViteEnvironmentPlugin(
   };
 
   const staticCssEvalProjectEngine = new internalMinchoProjectEngine();
-  const preloadedLibraryEntries = new Set<string>();
   const libraryCssSidecarContracts = new Map<
     string,
     LibraryCssSidecarContract
@@ -1569,7 +2548,20 @@ function createMinchoViteEnvironmentPlugin(
 
   const observedProviderSources = new Map<string, string>();
   const observedTransformInputs = new Map<string, string>();
-  const publishedSharedSources = new Map<string, Map<string, string>>();
+  const cachedImports = new Map<
+    string,
+    {
+      resolvedSources: Record<string, Rollup.ResolvedId>;
+      code: string;
+    }
+  >();
+  type BuildInput = {
+    code: string;
+    imports?: string[];
+    owner?: Map<string, string>;
+    cssOnly?: boolean;
+  };
+  const publishedBuildInputs = new Map<string, Map<string, BuildInput>>();
   const ownerVersions = new Map<string, number>();
   const ownerRequests = new Map<string, symbol>();
   type CssPublication = {
@@ -1818,6 +2810,8 @@ function createMinchoViteEnvironmentPlugin(
     const publication = cssState.publication(request.cacheId);
     return publication?.origin === null ? publication : undefined;
   }
+
+  const preloadedLibraryEntries = new Set<string>();
 
   // Vite's direct CSS flag. Unlike style JavaScript, ?direct remains CSS
   // through every later Vite transform and supplies the native HTTP response.
@@ -2163,6 +3157,8 @@ function createMinchoViteEnvironmentPlugin(
       order: "post",
       handler(input) {
         if (config.command !== "build" || !Array.isArray(input.plugins)) return;
+        if (consumer === "client" && config.build.lib)
+          clientLibraryDirs = clientLibraryDirectories(config, input);
         // Vite 7 passes a flat Rollup plugin list. Work on a copy, without
         // mutating another plugin or configuring global transform ordering.
         if (
@@ -2175,14 +3171,31 @@ function createMinchoViteEnvironmentPlugin(
         if (effective.includes(processedCssGuard)) return;
         const capture = cssCaptureIndex(effective);
         if (capture < 0) return;
-        return {
-          ...input,
-          plugins: [
-            ...effective.slice(0, capture),
-            processedCssGuard,
-            ...effective.slice(capture)
-          ]
-        };
+        const plugins = [...effective];
+        plugins.splice(capture, 0, processedCssGuard);
+        const defines = plugins.filter((item) => item.name === "vite:define");
+        if (consumer === "client" && defines.length === 1) {
+          definePlugin = defines[0]!;
+          plugins.splice(
+            plugins.indexOf(definePlugin),
+            1,
+            beforeDefine,
+            definePlugin,
+            afterDefine
+          );
+        }
+        const commonJs = plugins.filter((item) => item.name === "commonjs");
+        if (commonJs.length === 1) {
+          const host = commonJs[0]!;
+          plugins.splice(
+            plugins.indexOf(host),
+            1,
+            beforeCommonJs,
+            host,
+            afterCommonJs
+          );
+        }
+        return { ...input, plugins };
       }
     },
     buildStart: {
@@ -2199,6 +3212,16 @@ function createMinchoViteEnvironmentPlugin(
           buildProcessedCssGuardReady = verifiesProcessedCssGuard(
             input?.plugins ?? []
           );
+        const order = actualTransformOrder(input?.plugins ?? []);
+        const defineIndex = definePlugin ? order.indexOf(definePlugin) : -1;
+        defineOrder =
+          defineIndex > 0 &&
+          order[defineIndex - 1] === beforeDefine &&
+          order[defineIndex + 1] === afterDefine;
+        const host = order.findIndex((item) => item.name === "commonjs");
+        commonJsOrder =
+          order[host - 1] === beforeCommonJs &&
+          order[host + 1] === afterCommonJs;
         // Drain scheduled and queued writes before begin replaces the report.
         if (diagnosticsFlushTimer !== undefined) {
           cancelDiagnosticsFlush();
@@ -2254,32 +3277,27 @@ function createMinchoViteEnvironmentPlugin(
 
         abortOutputLinkers(new Error("Vite started a new build generation"));
         validatedUnsplitCssByDirectory.clear();
-
         preloadedLibraryEntries.clear();
-        if (config.command === "build" && config.build.lib && this.load) {
-          const entry = config.build.lib.entry;
-          if (entry === undefined) return;
+        cachedImports.clear();
 
-          const entryIds =
-            typeof entry === "string"
-              ? [entry]
-              : Array.isArray(entry)
-                ? entry
-                : Object.values(entry);
-
-          // Preloading can run transform before Rollup sets isEntry. Only
-          // resolved final inputs can establish the entry boundary.
-          if (
-            input &&
-            (_options?.extractCalls || _options?.babel?.extractCalls)
-          )
-            for (const id of Object.values(input.input)) {
-              const root = await this.resolve(id, undefined, {
-                isEntry: true,
-                skipSelf: false
-              });
-              if (root && !root.external) preloadedLibraryEntries.add(root.id);
-            }
+        if (
+          config.command === "build" &&
+          config.build.lib &&
+          this.load &&
+          input
+        ) {
+          // Rollup supplies the final inputs after options hooks. Resolve them
+          // as entries and mark every root before walking shared dependencies.
+          const entries = (
+            await Promise.all(
+              Object.values(input.input).map((id) =>
+                this.resolve(id, undefined, { isEntry: true, skipSelf: false })
+              )
+            )
+          ).filter(
+            (entry): entry is Rollup.ResolvedId => !!entry && !entry.external
+          );
+          for (const entry of entries) preloadedLibraryEntries.add(entry.id);
 
           // Resolving imports does not finish their transforms. Load the full
           // graph before another entry can serialize a shared preset.
@@ -2305,25 +3323,74 @@ function createMinchoViteEnvironmentPlugin(
             }
           };
 
-          for (const id of entryIds) {
-            await preload({ id: normalizePath(resolve(config.root, id)) });
-          }
+          for (const entry of entries) await preload(entry);
         }
       }
     },
 
     shouldTransformCachedModule: {
       order: "pre",
-      async handler({ id }) {
-        const sources = publishedSharedSources.get(id);
-        if (!sources) return null;
-        // Rollup watches the producer's inputs. Its transform may still be
-        // pending when Rollup asks whether it can reuse the CSS sidecar.
-        for (const [target, previous] of sources) {
-          const code =
-            this.getModuleInfo(target)?.code ??
-            (await this.load({ id: target, resolveDependencies: false })).code;
-          if (code !== previous) return true;
+      async handler({ id, resolvedSources, code }) {
+        // A later cache hook may load a sidecar before the cached owner
+        // has a ModuleInfo AST. Use Rollup's own request-to-resolution map.
+        if (config.build.watch) {
+          cachedImports.set(id, { resolvedSources, code });
+          // A failed compilation withdraws its sidecar. A cached owner would
+          // otherwise request the retired virtual ID without registering it.
+          if (
+            Object.values(resolvedSources).some(
+              (edge) =>
+                edge.id.startsWith(extractedSidecarIdPrefix) &&
+                !ownedExtractedSidecarPath(edge.id)
+            )
+          )
+            return true;
+          // Let Rollup apply each producer's own transform dependencies. Its
+          // getWatchFiles() is build-wide and cannot be attributed to a
+          // sidecar. Reuse CSS only if its published inputs are still current.
+          const inputs = publishedBuildInputs.get(id);
+          if (inputs)
+            for (const [target, previous] of inputs) {
+              // An erased import has no owner resolution in Rollup's cache.
+              // Resolve it again before loading any previously selected ID.
+              if (previous.cssOnly) return true;
+              // A cached owner may be waiting for this sidecar. Compare
+              // only consumed requests, without loading the issuer again.
+              if (previous.owner) {
+                const cached = cachedImports.get(target);
+                if (
+                  !cached ||
+                  [...previous.owner].some(
+                    ([request, selected]) =>
+                      cached.resolvedSources[request]?.id !== selected
+                  ) ||
+                  // A reference edit alone can select another export.
+                  previous.code !== cached.code
+                )
+                  return true;
+                continue;
+              }
+              // Rollup may expose a ModuleInfo before its producer has
+              // finished transforming. Wait for code even on a known id.
+              const code =
+                this.getModuleInfo(target)?.code ??
+                (await this.load({ id: target, resolveDependencies: false }))
+                  .code;
+              if (code !== previous.code) return true;
+              if (!previous.imports) continue;
+              const info = await this.load({
+                id: target,
+                resolveDependencies: true
+              });
+              if (
+                info.importedIdResolutions.length !== previous.imports.length ||
+                previous.imports.some(
+                  (selected, i) =>
+                    info.importedIdResolutions[i]?.id !== selected
+                )
+              )
+                return true;
+            }
         }
         return null;
       }
@@ -2523,7 +3590,36 @@ function createMinchoViteEnvironmentPlugin(
       }
 
       if (id.startsWith(extractedSidecarIdPrefix)) {
-        return ownedExtractedSidecarPath(id) === undefined ? undefined : id;
+        if (ownedExtractedSidecarPath(id) !== undefined) return id;
+
+        // Client import analysis stamps a reused sidecar after HMR. Vite's
+        // graph strips the timestamp on lookup. Only follow the exact URL
+        // for the current owner edge when scanning published JavaScript.
+        if (
+          !options?.scan ||
+          !importer ||
+          this.environment?.mode !== "dev" ||
+          this.environment.config.consumer !== "client"
+        )
+          return;
+        const graph = this.environment.moduleGraph;
+        const sidecar = graph.getModuleById(id);
+        if (
+          !sidecar?.id ||
+          !sidecar.lastHMRTimestamp ||
+          id !== `${sidecar.id}?t=${sidecar.lastHMRTimestamp}`
+        )
+          return;
+        const owner = graph.getModuleById(importer);
+        const path = ownedExtractedSidecarPath(sidecar.id);
+        if (
+          path &&
+          owner?.id &&
+          owner.importedModules.has(sidecar) &&
+          cssState.isCurrentSidecar(owner.id, path)
+        )
+          return sidecar.id;
+        return;
       }
 
       if (id.startsWith(virtualCssImportPrefix)) {
@@ -2816,8 +3912,16 @@ function createMinchoViteEnvironmentPlugin(
       if (generatedCss) return;
 
       const sidecarPath = ownedExtractedSidecarPath(id);
-      if (id.startsWith("\0") && sidecarPath === undefined) return;
+      if (id.startsWith("\0") && sidecarPath === undefined) {
+        if (config.command === "build") {
+          const resolved = this.getModuleInfo?.(id)?.meta.commonjs?.resolved;
+          if (resolved && typeof resolved === "object")
+            commonJsFacades.set(resolved, code);
+        }
+        return;
+      }
 
+      cachedImports.delete(id);
       const epoch = transformEpoch;
       const fileId = normalizeStaticCssEvalFileId(
         sidecarPath ?? id,
@@ -2831,6 +3935,11 @@ function createMinchoViteEnvironmentPlugin(
       const refreshProviderSource =
         observedProviderSources.has(fileId) &&
         !isVirtualStaticCssEvalId(fileId);
+      const devProducer =
+        this.environment?.mode === "dev"
+          ? this.environment.moduleGraph?.getModuleById(id)
+          : undefined;
+      if (devProducer) extractedProducers.delete(devProducer);
       observeStaticCssEvalSource(fileId, code, true);
 
       const moduleInfo = cssState.getModuleData(id);
@@ -2898,6 +4007,7 @@ function createMinchoViteEnvironmentPlugin(
         )
           return null;
 
+        let unverifiedDependency: Error | undefined;
         let pendingPackageScope: PackageScopeWatch | undefined;
         const lastSuccessfulPackageScope =
           packageScopeWatches.get(requestOwner);
@@ -3041,12 +4151,13 @@ function createMinchoViteEnvironmentPlugin(
           let entryCssSource:
             ReturnType<typeof resolveEntryCssSource> | undefined;
 
-          const { define, defineSource } = (compileDefines ??= sidecarDefines(
-            this.environment?.getTopLevelConfig?.() ?? config,
-            this.environment?.config,
-            consumer === "server",
-            nodeEnv
-          ));
+          const { define, defineSource, canReplayBuildDefines } =
+            (compileDefines ??= sidecarDefines(
+              this.environment?.getTopLevelConfig?.() ?? config,
+              this.environment?.config,
+              consumer === "server",
+              nodeEnv
+            ));
           const ssrDev =
             consumer === "server" && this.environment?.mode === "dev"
               ? createSsrDevPackageResolver(
@@ -3055,35 +4166,400 @@ function createMinchoViteEnvironmentPlugin(
                   moduleInfo.originalPath
                 )
               : undefined;
+          const dev =
+            this.environment?.mode === "dev" ? this.environment : undefined;
+          const resolveServerRequire =
+            !dev && consumer === "server" && config.ssr?.target !== "webworker"
+              ? serverRequire(config)
+              : undefined;
           const hostWatches = new Set<string>();
-          const sharedSources = new Map<string, string>();
+          const buildInputs = new Map<string, BuildInput>();
+          const devImports = new Map<string, Map<string, string>>();
+          const publishedIds = new Map<string, string>();
+          // Rollup's resolution array omits unfinished requests. Only pair a
+          // complete array with the distinct static requests in source order.
+          const buildEdge = async (issuer: string, specifier: string) => {
+            if (runtimeOwners.has(issuer)) return;
+            const retain = (edge: Rollup.ResolvedId | undefined) => {
+              if (edge && issuer === requestOwner && config.build.watch) {
+                const owner =
+                  buildInputs.get(issuer)?.owner ?? new Map<string, string>();
+                owner.set(specifier, edge.id);
+                buildInputs.set(issuer, { code: finalOwner ?? "", owner });
+              }
+              return edge;
+            };
+            let info = this.getModuleInfo?.(issuer);
+            if (!info?.ast) {
+              const cached = cachedImports.get(issuer)?.resolvedSources;
+              if (cached && Object.hasOwn(cached, specifier))
+                return retain(cached[specifier]);
+              return;
+            }
+            const requests = [
+              ...new Set(
+                info.ast.body.flatMap((node) =>
+                  (node.type === "ImportDeclaration" ||
+                    node.type === "ExportNamedDeclaration" ||
+                    node.type === "ExportAllDeclaration") &&
+                  node.source
+                    ? [node.source.value]
+                    : []
+                )
+              )
+            ];
+            const index = requests.indexOf(specifier);
+            if (index < 0) return;
+            if (info.importedIdResolutions.length !== requests.length)
+              info = await this.load({ id: issuer, resolveDependencies: true });
+            if (info.importedIdResolutions.length !== requests.length)
+              throw new Error(
+                "[mincho] Incomplete import resolutions for " + issuer
+              );
+            // A re-transformed barrel can keep identical code and change
+            // its selected child. Snapshot only complete Rollup resolutions.
+            const input = buildInputs.get(issuer);
+            if (input && !input.owner)
+              input.imports = info.importedIdResolutions.map((edge) => edge.id);
+            return retain(info.importedIdResolutions[index]);
+          };
+          const retainedEdge = async (
+            importer: string,
+            request: string,
+            source?: string
+          ): Promise<Rollup.PartialResolvedId | undefined> => {
+            const selected =
+              importer === requestOwner ? sidecar.requests : undefined;
+            const final = selected?.get(request);
+            const missing = () => {
+              // esbuild wraps resolver errors. Preserve the diagnostic even
+              // when the dev transform would otherwise fall back to raw JS.
+              unverifiedDependency = new UnverifiedCssImport(
+                `[mincho] Cannot verify changed CSS import ${request} in ${importer}`
+              );
+              return unverifiedDependency;
+            };
+            if (!dev) {
+              const edge = await buildEdge(importer, final ?? request);
+              if (final && final !== request && !edge) throw missing();
+              return edge;
+            }
+            importer = publishedIds.get(importer) ?? importer;
+            const issuer = dev.moduleGraph.getModuleById(importer);
+            if (!issuer) {
+              if (final) throw missing();
+              return;
+            }
+            let imports = devImports.get(importer);
+            if (!imports) {
+              const capture =
+                importer === requestOwner
+                  ? publishedOwner
+                  : issuer.transformResult?.deps
+                    ? await ssrRuntime?.read(
+                        dev,
+                        importer,
+                        hostWatches,
+                        "imports"
+                      )
+                    : undefined;
+              const published = capture?.current() ? capture : undefined;
+              if (published && published !== publishedOwner)
+                hostChecks.push(published.current);
+              imports = publishedImports(
+                dev,
+                issuer,
+                source ?? runtimeModules.get(importer),
+                published?.code,
+                importer === requestOwner
+                  ? moduleInfo.parserPlugins
+                  : undefined,
+                selected
+              );
+              devImports.set(importer, imports);
+            }
+            const id = imports.get(request);
+            if (id) return { id };
+            if (final && final !== request) throw missing();
+          };
+          // Vite rewrites static imports to graph URLs and reformats JS in
+          // TypeScript modules. Check the actual executing module, including
+          // each rewritten edge, before returning an authoring program.
+          const devSource = async (
+            env: DevEnvironment,
+            target: string,
+            published: string
+          ) => {
+            const node = env.moduleGraph.getModuleById(target);
+            const input = observedTransformInputs.get(target);
+            if (
+              !node ||
+              !input ||
+              input === published ||
+              /[?#]/.test(target) ||
+              input !== fs.readFileSync(target, "utf8")
+            )
+              return published;
+            const producer = extractedProducers.get(node);
+            const expected =
+              producer?.id === target && producer.input === input
+                ? producer.output
+                : input;
+            const parse = (source: string) =>
+              parseSync(source, {
+                babelrc: false,
+                configFile: false,
+                sourceType: "module"
+              })?.program;
+            let before, after;
+            try {
+              before = parse(expected);
+              after = parse(published);
+            } catch {
+              return published;
+            }
+            if (!before || !after) return published;
+            // A TS transform can reprint a plain function without changing
+            // any executable node. Other producers must match byte for byte
+            // outside the host's static import URL literals.
+            if (
+              before.body.length &&
+              before.body.every(
+                (item) =>
+                  t.isExportNamedDeclaration(item) &&
+                  t.isFunctionDeclaration(item.declaration)
+              )
+            )
+              return t.isNodesEquivalent(before, after) ? input : published;
+            const restored = new MagicString(published);
+            for (const [i, item] of before.body.entries()) {
+              if (!t.isImportDeclaration(item)) continue;
+              const actual = after.body[i];
+              if (!t.isImportDeclaration(actual)) return published;
+              const request = item.source.value;
+              if (request === actual.source.value) continue;
+              const url = actual.source.value.replace(/\?t=\d+$/, "");
+              const child = env.moduleGraph.urlToModuleMap.get(url);
+              if (
+                !child?.id ||
+                !node.importedModules.has(child) ||
+                item.source.start == null ||
+                item.source.end == null ||
+                actual.source.start == null ||
+                actual.source.end == null
+              )
+                return published;
+              const resolved = await this.resolve(request, target, {
+                skipSelf: true
+              });
+              if (!resolved || resolved.external || resolved.id !== child.id)
+                return published;
+              restored.update(
+                actual.source.start,
+                actual.source.end,
+                expected.slice(item.source.start, item.source.end)
+              );
+            }
+            return restored.toString() === expected ? input : published;
+          };
+          const readPublished = async (
+            target: string,
+            cssOnly?: Rollup.PartialResolvedId
+          ) => {
+            const key = (moduleId: string) =>
+              JSON.stringify([environment, consumer, moduleId]);
+            if (
+              target === requestOwner ||
+              runtimeOwners.has(target) ||
+              staticCssEvalOwnerStack.getStore()?.has(target)
+            )
+              throw new Error("[mincho] Circular CSS input " + target);
+            const owners = new Set(staticCssEvalOwnerStack.getStore());
+            owners.add(requestOwner);
+            return staticCssEvalOwnerStack.run(owners, () =>
+              preparationGraph.wait(key(id), key(target), async () => {
+                if (!dev) {
+                  const info = this.getModuleInfo(target);
+                  const code =
+                    info?.code ??
+                    (
+                      await this.load({
+                        ...cssOnly,
+                        id: target,
+                        resolveDependencies: false
+                      })
+                    ).code;
+                  if (config.build.watch && typeof code === "string")
+                    buildInputs.set(target, { code, cssOnly: !!cssOnly });
+                  if (typeof code === "string") {
+                    const meta = this.getModuleInfo(target)?.meta;
+                    const producer = extractedProducers.get(
+                      meta?.minchoOrderedStyleInputs
+                    );
+                    // The scoped compiler needs the authoring program, not
+                    // the generated sidecar import. Integration compares this
+                    // input to its own file read before granting scope.
+                    if (
+                      producer?.id === target &&
+                      producer.output === code &&
+                      producer.input === fs.readFileSync(target, "utf8")
+                    )
+                      return producer.input;
+                    const receipt = defineProducers.get(
+                      meta?.minchoDefineInput
+                    );
+                    if (
+                      cssOnly &&
+                      defineOrder &&
+                      canReplayBuildDefines &&
+                      receipt?.id === target &&
+                      receipt.output === code &&
+                      fs
+                        .statSync(target, { throwIfNoEntry: false })
+                        ?.isFile() &&
+                      receipt.input === fs.readFileSync(target, "utf8") &&
+                      isBuildDefineData(receipt.input, define)
+                    ) {
+                      if (receipt.before === receipt.input)
+                        return receipt.input;
+                      // Only the neutral TypeScript reprint may precede
+                      // vite:define. Never replay a host plugin callback.
+                      if (getScriptLoader(target) === "ts") {
+                        const neutral = await transformWithEsbuild(
+                          receipt.input,
+                          target,
+                          {
+                            target: "esnext",
+                            treeShaking: false,
+                            keepNames: false
+                          }
+                        ).catch(() => undefined);
+                        if (receipt.before === neutral?.code)
+                          return receipt.input;
+                      }
+                    }
+                    return code;
+                  }
+                } else if (consumer === "server") {
+                  const published = await ssrRuntime?.read(
+                    dev,
+                    target,
+                    hostWatches,
+                    "sidecar"
+                  );
+                  if (published?.current()) {
+                    hostChecks.push(published.current);
+                    return devSource(dev, target, published.code);
+                  }
+                } else {
+                  const node = dev.moduleGraph.getModuleById(target);
+                  if (node) {
+                    const result =
+                      node.transformResult ??
+                      (await dev.transformRequest(node.url));
+                    if (result && node.transformResult === result) {
+                      collectRuntimeGraphWatches(
+                        node,
+                        hostWatches,
+                        false,
+                        dev.depsOptimizer,
+                        () => this.getWatchFiles()
+                      );
+                      hostChecks.push(() => node.transformResult === result);
+                      return devSource(dev, target, result.code);
+                    }
+                  }
+                }
+                const error = new Error(
+                  "[mincho] Cannot verify published CSS dependency " + target
+                );
+                if (dev && consumer === "server") unverifiedDependency = error;
+                throw error;
+              })
+            );
+          };
+          const retained = cssState.getRetainedImports(moduleInfo.filePath);
+          const ownerNode = dev?.moduleGraph.getModuleById(requestOwner);
+          // Client import analysis may warm the sidecar while it is still
+          // publishing this owner. Join that transform before matching reads.
+          if (
+            ownerNode &&
+            retained &&
+            !ownerNode.transformResult &&
+            dev?.config.dev.preTransformRequests &&
+            !runtimeOwners.has(requestOwner)
+          )
+            await dev.transformRequest(ownerNode.url);
+          const ownerResult = ownerNode?.transformResult;
+          const ownerCapture =
+            dev &&
+            ownerNode &&
+            (ownerResult?.deps || (!ownerResult && retained))
+              ? await ssrRuntime?.ownerImports(
+                  dev,
+                  ownerNode,
+                  devProducer,
+                  hostWatches
+                )
+              : undefined;
+          const publishedOwner = ownerCapture?.current()
+            ? ownerCapture
+            : undefined;
+          if (publishedOwner) hostChecks.push(publishedOwner.current);
+          const finalOwner = dev
+            ? ownerResult && !ownerResult.deps
+              ? ownerResult.code
+              : publishedOwner?.code
+            : (this.getModuleInfo?.(requestOwner)?.code ??
+              cachedImports.get(requestOwner)?.code);
+          const sidecar = publishedSidecar(
+            code,
+            retained,
+            finalOwner,
+            moduleInfo.ruleInputs,
+            moduleInfo.parserPlugins,
+            requestOwner,
+            dev
+          );
+          let sidecarImports: ReturnType<typeof importBindings> | undefined;
+          const readsSidecarData = (request: string) => {
+            sidecarImports ??= importBindings(
+              sidecar.code,
+              moduleInfo.parserPlugins,
+              true
+            );
+            for (const entry of sidecarImports.values())
+              if (
+                entry.request === request &&
+                t.isImportSpecifier(entry.specifier) &&
+                entry.readsData
+              )
+                return true;
+            return false;
+          };
           const { source, watchFiles, cssScopeOrigins } = await tracedCompile({
             filePath: moduleInfo.filePath,
             cwd: config.root,
             originalPath: moduleInfo.originalPath,
-            contents: code,
+            contents: sidecar.code,
             define,
             defineSource,
             parserPlugins: moduleInfo.parserPlugins,
+            ruleInputs: moduleInfo.ruleInputs,
             resolverCache,
+            resolveApplicationImports: true,
             ...((consumer === "client" ||
+              dev ||
               config.command === "build" ||
               ssrDev) && {
               ...(consumer === "server" && {
-                resolveOnlyBundled: true,
+                resolveOnlyBundled: dev ? true : ("build" as const),
                 readBundledSource: async (id: string) => {
-                  if (ssrDev) {
+                  if (dev) {
                     // Shared bundled/external instances require published host bytes.
-                    if (
-                      !ssrDev.environment.moduleGraph.getModuleById(id)
-                        ?.transformResult
-                    )
+                    if (!dev.moduleGraph.getModuleById(id)?.transformResult)
                       return null;
-                    const loaded = await ssrRuntime?.read(
-                      ssrDev.environment,
-                      id,
-                      hostWatches
-                    );
+                    const loaded = await ssrRuntime?.read(dev, id, hostWatches);
                     if (!loaded?.current()) return null;
                     // The equality check depends on these bytes through commit.
                     hostChecks.push(loaded.current);
@@ -3106,12 +4582,22 @@ function createMinchoViteEnvironmentPlugin(
                   const code =
                     info?.code ??
                     (await this.load({ id, resolveDependencies: false })).code;
-                  if (config.build.watch && typeof code === "string")
-                    sharedSources.set(id, code);
+                  // Rollup owns the producer's watches. Recheck its bytes on
+                  // reuse without replacing a more detailed import receipt.
+                  if (
+                    config.build.watch &&
+                    typeof code === "string" &&
+                    !buildInputs.has(id)
+                  )
+                    buildInputs.set(id, { code });
                   return code;
                 }
               }),
-              resolveHostPackage: async (args) => {
+              resolveHostPackage: async (
+                args,
+                _browserDisable,
+                publishedIssuer
+              ) => {
                 // Rollup resolves from the importer. A child loader may have
                 // deliberately assigned a different resolveDir to its source.
                 if (
@@ -3131,19 +4617,125 @@ function createMinchoViteEnvironmentPlugin(
                     },
                     true
                   );
-                const selected = ssrDev
-                  ? await ssrDev.resolvePackage(
-                      args.path,
+                const application =
+                  args.kind === "import-statement" &&
+                  (args.importer === moduleInfo.originalPath ||
+                    publishedIssuer !== undefined);
+                const issuerId =
+                  publishedIds.get(args.importer) ?? args.importer;
+                const issuer = dev?.moduleGraph.getModuleById(issuerId);
+                const retained = application
+                  ? await retainedEdge(
                       args.importer,
-                      args.kind,
-                      resolve
+                      args.path,
+                      publishedIssuer
                     )
-                  : await resolve();
+                  : undefined;
+                // An absolute URL in published client ESM is meaningful only
+                // as the actual static edge of that generation.
+                if (
+                  dev &&
+                  consumer === "client" &&
+                  publishedIssuer !== undefined &&
+                  isAbsolute(args.path) &&
+                  !retained
+                )
+                  throw new Error(
+                    "[mincho] Cannot verify published CSS dependency " +
+                      args.path
+                  );
+                if (
+                  dev &&
+                  consumer === "server" &&
+                  !ssrDev &&
+                  !retained &&
+                  (!application ||
+                    issuer?.transformResult?.deps?.includes(args.path))
+                )
+                  return;
+                // Vite can erase an unused TypeScript import after extraction.
+                // A relative data read in the sidecar still needs the build
+                // loader's final bytes, even without a surviving owner edge.
+                const cssOnly =
+                  !dev &&
+                  config.command === "build" &&
+                  finalOwner !== undefined &&
+                  !retained &&
+                  application &&
+                  args.importer === requestOwner &&
+                  /^\.{1,2}\//.test(args.path) &&
+                  !Object.keys(args.with).length &&
+                  readsSidecarData(args.path);
+                const selected =
+                  retained ??
+                  (ssrDev
+                    ? await ssrDev.resolvePackage(
+                        args.path,
+                        args.importer,
+                        args.kind,
+                        resolve
+                      )
+                    : await resolve());
+                if (cssOnly && (!selected || selected.external))
+                  throw new Error(
+                    "[mincho] Cannot verify CSS-only producer " + args.path
+                  );
                 if (!selected) return;
-                if (selected.external)
-                  return consumer === "server"
-                    ? { path: selected.id, external: true as const }
-                    : undefined;
+                if (selected.external) {
+                  if (consumer !== "server") {
+                    if (
+                      clientLibraryDirs &&
+                      args.kind === "import-statement" &&
+                      selected.id === args.path &&
+                      !Object.keys(args.with).length &&
+                      !isAbsolute(args.path) &&
+                      !/^[.#\0]|[?:]/.test(args.path) &&
+                      !isBuiltin(args.path)
+                    ) {
+                      // A bare package re-export remains a compiler input,
+                      // outside the published data graph. Require the actual
+                      // Rollup edge from that issuer before changing its role.
+                      const edge =
+                        retained ?? (await buildEdge(args.importer, args.path));
+                      if (!edge?.external || edge.id !== args.path) return;
+                      const requireTarget = await clientLibraryRequire(
+                        config,
+                        this.environment,
+                        clientLibraryDirs,
+                        args.path,
+                        hostWatches
+                      );
+                      if (requireTarget)
+                        return {
+                          path: selected.id,
+                          external: true as const,
+                          requireTarget
+                        };
+                    }
+                    return;
+                  }
+                  const external = {
+                    path: selected.id,
+                    external: true as const
+                  };
+                  // Static imports become require calls in a CommonJS server
+                  // entry. Resolve from the directory of the emitted bundle.
+                  if (
+                    resolveServerRequire &&
+                    args.kind === "import-statement" &&
+                    selected.id === args.path &&
+                    !Object.keys(args.with).length &&
+                    !isAbsolute(args.path) &&
+                    !args.path.startsWith(".") &&
+                    !isBuiltin(args.path)
+                  ) {
+                    return {
+                      ...external,
+                      requireTarget: resolveServerRequire(selected.id)
+                    };
+                  }
+                  return external;
+                }
                 if (
                   consumer === "client" &&
                   config.command === "build" &&
@@ -3166,6 +4758,73 @@ function createMinchoViteEnvironmentPlugin(
                     body[0].declaration.properties.length === 0
                   )
                     return { path: selected.id, empty: "default" as const };
+                }
+                if (
+                  !dev &&
+                  retained &&
+                  retained.id === selected.id &&
+                  selected.id.startsWith("\0") &&
+                  retained.resolvedBy === "commonjs--resolver" &&
+                  args.importer === requestOwner &&
+                  finalOwner &&
+                  !Object.keys(args.with).length
+                ) {
+                  const reads = cssOnlyNamedImports(
+                    finalOwner,
+                    sidecar.code,
+                    args.path
+                  );
+                  const resolved = retained.meta?.commonjs?.resolved as
+                    Rollup.ResolvedId | undefined;
+                  if (
+                    reads &&
+                    resolved &&
+                    !resolved.external &&
+                    isAbsolute(resolved.id) &&
+                    !/[?#]/.test(resolved.id)
+                  ) {
+                    const facade = await this.load({
+                      id: selected.id,
+                      resolveDependencies: true
+                    });
+                    const wrapped = this.getModuleInfo(resolved.id);
+                    const producer = wrapped && commonJsProducers.get(wrapped);
+                    if (
+                      facade.code &&
+                      commonJsFacades.get(resolved) === facade.code &&
+                      facade.syntheticNamedExports === "__moduleExports" &&
+                      facade.importedIdResolutions.some(
+                        (edge) =>
+                          !edge.external &&
+                          edge.id === resolved.id &&
+                          edge.resolvedBy === "commonjs--resolver"
+                      ) &&
+                      wrapped?.meta.commonjs?.isCommonJS ===
+                        "withRequireFunction" &&
+                      wrapped.exports?.includes("__require") &&
+                      commonJsOrder &&
+                      producer?.output &&
+                      wrapped.code &&
+                      producer.input === fs.readFileSync(resolved.id, "utf8")
+                    ) {
+                      const source =
+                        producer.output === wrapped.code
+                          ? producer.input
+                          : changedCommonJsLiteral(
+                              producer.output,
+                              wrapped.code,
+                              consumer === "server" ? reads : undefined
+                            );
+                      if (source !== undefined) {
+                        if (config.build.watch)
+                          buildInputs.set(resolved.id, { code: wrapped.code });
+                        return {
+                          path: resolved.id,
+                          readSource: async () => source
+                        };
+                      }
+                    }
+                  }
                 }
                 if (selected.id.includes("\0"))
                   throw new Error(
@@ -3193,12 +4852,85 @@ function createMinchoViteEnvironmentPlugin(
                     `[mincho] CSS dependency ${args.path} from ${args.importer} resolved to ${selected.id} without a physical source.`
                   );
                 const suffix = !dep && selected.id.match(/[?#].*$/)?.[0];
-                return {
+                // The optimizer publishes application data and its re-exports.
+                // A compiler dependency can also appear in the dev graph,
+                // but its executable CommonJS facade is not a data module.
+                if (
+                  application &&
+                  optimizer &&
+                  dev &&
+                  consumer === "client" &&
+                  args.kind === "import-statement" &&
+                  !suffix &&
+                  !Object.keys(args.with).length
+                ) {
+                  const input = publishedOptimizerInput(
+                    dev,
+                    issuerId,
+                    args.path,
+                    path,
+                    dep && retained ? selected.id : undefined
+                  );
+                  if (input) {
+                    const data = optimizedLiterals(
+                      await readPublished(input.id)
+                    );
+                    if (!data)
+                      throw new Error(
+                        "[mincho] Cannot evaluate optimized CSS data dependency " +
+                          input.id +
+                          " from " +
+                          args.importer
+                      );
+                    hostChecks.push(input.current);
+                    return { path, readSource: async () => data };
+                  }
+                }
+                const file = {
                   path,
-                  ...(suffix && { suffix }),
                   ...(selected.moduleSideEffects === false && {
-                    sideEffects: false
+                    sideEffects: false as const
                   })
+                };
+                const script =
+                  !Object.keys(args.with).length &&
+                  getScriptLoader(path) &&
+                  !cssFileFilter.test(path);
+                const transport = !suffix || /^\?v=[^&#?]+$/.test(suffix);
+                // A retained Rollup ID can have loader semantics even when
+                // the authored request was a plain relative script import.
+                if (retained && !dev && consumer === "client" && !transport) {
+                  const source = script && (await readPublished(selected.id));
+                  if (!source || !isLiteralVariantSource(source))
+                    throw new Error(
+                      `[mincho] Cannot verify selected CSS data dependency ${args.path} from ${args.importer} resolved to ${selected.id}. Loader variants require literal exports without imports.`
+                    );
+                  return { ...file, suffix, readSource: async () => source };
+                }
+                const node = dev?.moduleGraph.getModuleById(selected.id);
+                const published =
+                  retained || (node && isStaticImport(issuer, node));
+                const readSource =
+                  (published || (cssOnly && !suffix)) &&
+                  application &&
+                  !dep &&
+                  transport &&
+                  script;
+                if (readSource && dev) {
+                  const previous = publishedIds.get(path);
+                  if (previous && previous !== selected.id)
+                    throw new Error(
+                      "[mincho] Conflicting published inputs for " + path
+                    );
+                  publishedIds.set(path, selected.id);
+                }
+                return {
+                  ...file,
+                  ...(readSource && {
+                    readSource: () =>
+                      readPublished(selected.id, cssOnly ? selected : undefined)
+                  }),
+                  ...(suffix && !(readSource && dev) && { suffix })
                 };
               }
             }),
@@ -3230,6 +4962,18 @@ function createMinchoViteEnvironmentPlugin(
                             );
 
                           if (!matches) return;
+                          // A retained script import must reach the host selector,
+                          // which owns the actual published bytes and watches.
+                          if (
+                            isEntry &&
+                            !isEntryCssSource &&
+                            args.kind === "import-statement" &&
+                            (await retainedEdge(
+                              moduleInfo.originalPath,
+                              args.path
+                            ))
+                          )
+                            return;
 
                           // Only entry imports share the JSX source's import
                           // target. A require of that source keeps its conditions.
@@ -3298,6 +5042,20 @@ function createMinchoViteEnvironmentPlugin(
               sidecar: id,
               files: new Set()
             };
+            // A post-transform can change the export without changing our
+            // generated code. Invalidate the pair on the host watch event,
+            // before either module starts its next transform.
+            if (sidecar.requests.size && dev) {
+              const owner = dev.moduleGraph.getModuleById(requestOwner);
+              if (owner?.file) pendingPackageScope.files.add(owner.file);
+              if (owner) {
+                const watched = new Set(this.getWatchFiles());
+                for (const child of owner.importedModules) {
+                  if (child.file && watched.has(child.file))
+                    pendingPackageScope.files.add(child.file);
+                }
+              }
+            }
             pendingPackageScopeWatches.add(pendingPackageScope);
           }
           for (const file of new Set([...watchFiles, ...hostWatches])) {
@@ -3547,9 +5305,16 @@ function createMinchoViteEnvironmentPlugin(
               deleteLibraryCssContract(moduleInfo.originalPath);
             }
             if (config.build.watch) {
-              if (sharedSources.size)
-                publishedSharedSources.set(id, sharedSources);
-              else publishedSharedSources.delete(id);
+              if (buildInputs.size) {
+                // Observe actual producer transforms before comparing the
+                // owner. They may invalidate the sidecar themselves.
+                const owner = buildInputs.get(requestOwner);
+                if (owner) {
+                  buildInputs.delete(requestOwner);
+                  buildInputs.set(requestOwner, owner);
+                }
+                publishedBuildInputs.set(id, buildInputs);
+              } else publishedBuildInputs.delete(id);
             }
           };
 
@@ -3587,6 +5352,10 @@ function createMinchoViteEnvironmentPlugin(
             clearGeneratedCssForOwner(moduleInfo.originalPath, true);
           }
 
+          // Executing the uncompiled sidecar would hide the missing
+          // receipt behind a vanilla-extract file-scope error.
+          if (unverifiedDependency) throw unverifiedDependency;
+          if (error instanceof UnverifiedCssImport) throw error;
           if (config.command === "build") {
             throw error;
           }
@@ -3671,6 +5440,7 @@ function createMinchoViteEnvironmentPlugin(
               (this.environment.config?.consumer ?? "unknown")
             : "legacy",
           staticCssEvalProjectEngine,
+          // This transform has no complete inventory of client or SSR entry roots.
           ...(babelOptions?.extractCalls && {
             providerRoot:
               config.command === "build" &&
@@ -4063,6 +5833,7 @@ function createMinchoViteEnvironmentPlugin(
               return { watchFiles: collectWatches(), authoringId };
             }
           },
+          deferRuleInputs: true,
           staticCssEvalSourceProvider: {
             ...sourceProvider,
 
@@ -4146,11 +5917,25 @@ function createMinchoViteEnvironmentPlugin(
           }
 
           const resolvedCssPath = normalizePath(join(fileId, "..", file));
+          // Direct transform hooks without a host graph have no later owner
+          // to reconcile. Keep their original compiler path.
+          const retained =
+            devProducer || this.getModuleInfo?.(id)
+              ? retainedImports(
+                  transformResult.code,
+                  cssExtract,
+                  transformResult.parserPlugins
+                )
+              : undefined;
 
           if (
             server &&
             cssState.hasSidecar(resolvedCssPath) &&
             (cssState.getSidecar(resolvedCssPath) !== cssExtract ||
+              !isDeepStrictEqual(
+                cssState.getRetainedImports(resolvedCssPath),
+                retained
+              ) ||
               !isDeepStrictEqual(
                 cssState.getSidecarParserPlugins(resolvedCssPath),
                 transformResult.parserPlugins
@@ -4164,7 +5949,9 @@ function createMinchoViteEnvironmentPlugin(
             fileId,
             resolvedCssPath,
             cssExtract,
-            transformResult.parserPlugins
+            transformResult.parserPlugins,
+            transformResult.ruleInputs,
+            retained
           );
         }
 
@@ -4251,6 +6038,17 @@ function createMinchoViteEnvironmentPlugin(
                     },
 
                     load: async (moduleId) => {
+                      // A shared read needs the owner's final host transform.
+                      // Loading its sidecar from this optimization pass would
+                      // ask for that proof before we have returned the owner.
+                      const sidecar = ownedExtractedSidecarPath(moduleId);
+                      if (
+                        sidecar &&
+                        cssState.isCurrentSidecar(fileId, sidecar) &&
+                        cssState.getRetainedImports(sidecar)
+                      )
+                        return null;
+
                       if (runtimeOwners.has(moduleId)) {
                         const source = runtimeModules.get(moduleId);
 
@@ -4302,26 +6100,29 @@ function createMinchoViteEnvironmentPlugin(
         );
         addStaticCssEvalWatchFilesForOwner(this, fileId);
 
-        if (!cssExtract || !file) {
-          clearGeneratedCssForOwner(fileId);
-
+        const extracted = cssExtract && file;
+        if (!extracted) clearGeneratedCssForOwner(fileId);
+        // A registered CommonJS callback may only emit CSS in its caller.
+        // Its own Mincho conversion still needs an input/output receipt.
+        if (!extracted && !commonJsTransformed) {
           if (
-            commonJsTransformed ||
             transformResult.runtimeOptimized ||
             (babelOptions?.jsxCssProp && jsxCssPropTransformed === true)
-          ) {
-            return {
-              code: transformedCode,
-              map: map ?? null
-            };
-          }
-
+          )
+            return { code: transformedCode, map: map ?? null };
           return null;
         }
 
+        const styleInputs = [...(transformResult.orderedStyleInputs ?? [])];
+        extractedProducers.set(devProducer ?? styleInputs, {
+          id,
+          input: code,
+          output: transformedCode
+        });
         return {
           code: transformedCode,
-          map: map ?? null
+          map: map ?? null,
+          meta: { minchoOrderedStyleInputs: styleInputs }
         };
       }
 
@@ -4513,6 +6314,30 @@ function createMinchoViteEnvironmentPlugin(
         // Watch transforms may reuse cached owners or leave old files unreachable.
         // Only the completed build graph can distinguish those two cases.
         if (config.command === "build") {
+          for (const owner of this.getModuleIds()) {
+            const info = this.getModuleInfo?.(owner);
+            const inputs: string[] | undefined =
+              info?.meta?.minchoOrderedStyleInputs;
+            if (!inputs?.length) continue;
+            if (!info?.isEntry)
+              throw new Error(
+                `Cannot safely extract ordered style in ${owner}: host did not select the proved entry.`
+              );
+            const allowed = new Set([owner, ...inputs]);
+            for (const id of allowed) {
+              const module = this.getModuleInfo(id);
+              if (
+                !module ||
+                (id !== owner && module.isEntry) ||
+                module.dynamicImporters.length ||
+                module.importers.some((importer) => !allowed.has(importer))
+              ) {
+                throw new Error(
+                  `Cannot safely extract ordered style in ${owner}: additional or unknown importer of ${id}.`
+                );
+              }
+            }
+          }
           const liveOwners = new Set(
             Array.from(this.getModuleIds(), (id) =>
               normalizeStaticCssEvalFileId(id, rootRealpath)
@@ -4643,7 +6468,8 @@ function createMinchoViteEnvironmentPlugin(
       releaseAnalysis();
       observedProviderSources.clear();
       observedTransformInputs.clear();
-      publishedSharedSources.clear();
+      cachedImports.clear();
+      publishedBuildInputs.clear();
       ownerVersions.clear();
       ownerRequests.clear();
       runtimeOptimizations.clear();
