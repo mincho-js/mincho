@@ -14,7 +14,8 @@ import {
 } from "@vanilla-extract/css/adapter";
 import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
 
-import { themeSpec, scaleProperties } from "./index.js";
+import type { Breakpoints, Scale, Theme } from "./index.js";
+import { normalizeTheme, themeSpec, scaleProperties } from "./index.js";
 
 const tokens = {
   colors: { primary: "blue", secondary: "purple", muted: "gray" },
@@ -88,6 +89,27 @@ describe("Theme Spec bindings", () => {
     expect(bind({ main: vars.colors.primary })["brand.main"]).toBe(
       vars.colors.primary
     );
+  });
+
+  it("keeps the positions of sparse source scales and breakpoint tuples", () => {
+    const points = ["40em", undefined, "64em"] as const satisfies Breakpoints;
+    const space = [0, undefined, 8] as const satisfies Scale<number>;
+    const source = { space, breakpoints: points } satisfies Theme;
+    expect(normalizeTheme(source).tokens.space).toEqual({ 0: "0px", 2: "8px" });
+    const spec = themeSpec({}, points);
+    expect(spec.conditions).toEqual({
+      sm: { "@media": "screen and (min-width: 40em)" },
+      lg: { "@media": "screen and (min-width: 64em)" }
+    });
+    expectTypeOf<keyof typeof spec.conditions>().toEqualTypeOf<"sm" | "lg">();
+    const definition = defineRules(spec);
+    expect(definition.css.raw({ _lg: { width: 12 } })).toEqual({
+      "@media": { "screen and (min-width: 64em)": { width: 12 } }
+    });
+    const invalid = () =>
+      // @ts-expect-error No condition exists at the missing position.
+      definition.css({ _md: { width: 12 } });
+    void invalid;
   });
 
   it("exposes optional breakpoint tuple positions only when present", () => {
