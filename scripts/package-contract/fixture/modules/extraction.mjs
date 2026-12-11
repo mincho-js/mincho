@@ -24,7 +24,7 @@ function assertClasses(css, classNames, label) {
   }
 }
 
-// These layout fixtures emit unconditional class selectors only.
+// Used for fixtures with unconditional class selectors.
 function classRules(css, classNames) {
   const classes = new Set(
     classNames
@@ -178,9 +178,16 @@ for (const mode of ["import", "require"]) {
         );
       } else if (conditions) {
         assert.notEqual(runtime.imported, runtime.required, label);
-        assertClasses(css, `${runtime.imported} ${runtime.required}`, label);
-        assert.match(css, /color:\s*red/, label);
-        assert.match(css, /color:\s*blue/, label);
+        assert.match(
+          classRules(css, runtime.imported),
+          /color:\s*red\b/,
+          label
+        );
+        assert.match(
+          classRules(css, runtime.required),
+          /color:\s*blue\b/,
+          label
+        );
       } else if (name === "extract-calls" || commonjs) {
         const quiet = runtime.render("quiet");
         const loud = runtime.render("loud");

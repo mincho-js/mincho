@@ -1,0 +1,9 @@
+<!doctype html>
+<link rel="icon" href="data:," />
+<p id="imported">Import</p>
+<p id="required">Require</p>
+<script type="module">
+  import { imported, required } from "./entry.js";
+  document.querySelector("#imported").className = imported;
+  document.querySelector("#required").className = required;
+</script>

@@ -173,44 +173,38 @@ export function createViteStaticCssEvalSourceProvider(
             hasNodeModulesSegment(file) || /(^|[\\/])\.yarn[\\/]/.test(file)
         );
 
-      const packageRequire =
-        options?.kind === "require" &&
-        metadata.sourceKind === "package-source" &&
-        !localSource;
-      const clientPackage =
-        packageRequire &&
-        devEnvironment?.config?.consumer === "client" &&
-        typeof devEnvironment.pluginContainer?.resolveId === "function" &&
-        /^[\w@][^\\:?#\0]*$/.test(importPath);
-
-      return {
+      const resolution: StaticCssEvalSourceResolution = {
         id: metadata.resolvedFile,
         ...metadata,
-        consumerRuntimeId: resolved.id,
-        ...(clientPackage
-          ? {
-              commonJsEsmImport: {
-                exact: commonJsRuntimeId(resolved.id, importPath, "esm"),
-                // Vite keys an explicit file include by the file, even when
-                // both package conditions select it.
-                ...(importerId === runtimeOwnerId &&
-                !devEnvironment.config.optimizeDeps?.include?.includes(
-                  resolved.id
-                )
-                  ? { bareTarget: resolved.id }
-                  : {})
-              }
-            }
-          : {}),
-        ...(packageRequire
-          ? {
-              commonJsRuntimeId: commonJsRuntimeId(
-                metadata.resolvedFile,
-                importPath
-              )
-            }
-          : {})
+        consumerRuntimeId: resolved.id
       };
+      if (
+        options?.kind !== "require" ||
+        metadata.sourceKind !== "package-source" ||
+        localSource
+      )
+        return resolution;
+
+      if (
+        devEnvironment?.config?.consumer === "client" &&
+        typeof devEnvironment.pluginContainer?.resolveId === "function" &&
+        /^[\w@][^\\:?#\0]*$/.test(importPath)
+      ) {
+        resolution.commonJsEsmImport = {
+          exact: commonJsRuntimeId(resolved.id, importPath, "esm")
+        };
+        // Vite keys explicit file includes by file even when both conditions select it.
+        if (
+          importerId === runtimeOwnerId &&
+          !devEnvironment.config.optimizeDeps?.include?.includes(resolved.id)
+        )
+          resolution.commonJsEsmImport.bareTarget = resolved.id;
+      }
+      resolution.commonJsRuntimeId = commonJsRuntimeId(
+        metadata.resolvedFile,
+        importPath
+      );
+      return resolution;
     },
 
     async load(id: string) {

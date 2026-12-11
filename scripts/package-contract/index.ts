@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertThemeUiBrowser } from "./browser.js";
+import { assertConsumerBrowser } from "./browser.js";
 import { assertBuildArtifacts } from "./artifacts.js";
 import { installedPackageDirectory } from "./artifact-sources.js";
 import { reportCssSizes } from "./css-sizes.js";
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
         join(consumerRoot, "fixture", "theme-ui-react"),
         true
       );
-      await assertThemeUiBrowser(consumerRoot);
+      await assertConsumerBrowser(consumerRoot, linker);
       await runNode(
         ["fixture/modules/tailwind.mjs"],
         join(consumerRoot, "fixture", "tailwind"),
