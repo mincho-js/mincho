@@ -2720,6 +2720,106 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "esbuild-linked-disabled-package-fixture",
+    "file": "packages/esbuild/src/linkedStyles.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "? join(packageRoot, \"node_modules\", \"linked-host\")",
+    "count": 1,
+    "reason": "The disabled-file case links a real installed package into the app so stock esbuild’s browser mapping and the emitted class can be compared across browser and Node builds.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-browser-selection-probe-empty-loader",
+    "file": "packages/esbuild/src/plugin.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "b.onLoad({ filter: /.*/ }, () => ({ contents: \"\", loader: \"empty\" }));",
+    "count": 1,
+    "reason": "The native resolution probe uses esbuild’s built-in empty loader to record the selected edge in its metafile without reading the target source.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-disabled-file-loader-ownership",
+    "file": "packages/esbuild/src/plugin.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "(selected.path.includes(\"node_modules\") ||",
+    "count": 1,
+    "reason": "The host has already resolved this file. Its installation path and the include filter determine whether Mincho’s script loader handles it or esbuild supplies the native empty module.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-owned-installed-entry",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "originalPath.split(sep).includes(\"node_modules\");",
+    "count": 1,
+    "reason": "The compiler checks the segments of the supplied entry path to give the host ownership of installed inputs and their source selection.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-default-empty-module-js-loader",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { contents: \"export default {}\", loader: \"js\" }",
+    "count": 1,
+    "reason": "The child compiler uses esbuild’s JavaScript loader for the default-export stub selected by Vite for a disabled browser module.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-native-empty-module-loader",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": ": { contents: \"\", loader: \"empty\" };",
+    "count": 1,
+    "reason": "The child compiler uses esbuild’s built-in empty loader to reproduce the native disabled module’s exports.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-dual-condition-lexer-fixture",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"lexer\");",
+    "count": 1,
+    "reason": "The standalone compiler test installs one package with distinct import and require files and verifies both module identities and both watched inputs.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-selected-palette-fixture",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(cwd, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "The fixture installs palette with package imports and a browser mapping to compare the native host’s selected source and watch files with the child compiler’s.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-linked-conditional-token-fixture",
+    "file": "packages/vite/src/viteRuntime.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(paletteRoot, \"node_modules\", name);",
+    "count": 1,
+    "reason": "The linked palette imports a physical package with browser and Node entries to compare the host-selected value with the color in emitted CSS.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-linked-ssr-external-wrapper-fixture",
+    "file": "packages/vite/src/viteRuntime.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const external = join(paletteRoot, \"node_modules\", wrapper);",
+    "count": 1,
+    "reason": "The SSR fixture installs a sibling external CommonJS wrapper so Node resolves its token dependency independently of Vite’s bundled edge.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "babel-priority-return-jsx-loader",
     "file": "packages/babel/src/jsxCssPropDynamic.test.ts",
     "type": "warning",
@@ -2727,6 +2827,56 @@
     "source": "transformJsx(code, { loader: \"jsx\", jsx: \"automatic\" }).code,",
     "count": 1,
     "reason": "The test runs the generated application with esbuild’s built-in JSX parser and checks its class and variable values against the sidecar’s important declaration.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-linked-bare-disabled-dependency",
+    "file": "packages/esbuild/src/linkedStyles.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const dependency = join(packageRoot, \"node_modules\", \"bare-tone\");",
+    "count": 1,
+    "reason": "The fixture creates the bare-tone package beside linked-host so stock esbuild and the emitted class can exercise the disabled browser mapping and the Node fallback.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-linked-trace-replacement-loader",
+    "file": "packages/esbuild/src/linkedStyles.property.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "The caller’s onLoad hook supplies replacement JavaScript with esbuild’s built-in js loader so the test can compare native execution with Mincho’s host-loader diagnostic.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-injected-host-defines-loader",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "return { contents: defineSource, loader: \"js\" };",
+    "count": 1,
+    "reason": "The child compiler injects a virtual module in its host-defines namespace and parses its generated bindings with esbuild’s built-in JavaScript loader.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-suffix-relative-palette-fixture",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const leaf = \"./node_modules/palette/base.mjs\";",
+    "count": 1,
+    "reason": "The caller emits this relative import into a temporary installed package to verify that both suffix orders read the local red module without consulting the host for its blue alternative.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-suffix-view-js-loader",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\",",
+    "count": 1,
+    "reason": "The caller’s esbuild onLoad hook returns different JavaScript for two suffixes of the same file so the test can check nested resolution and execution order.",
     "expires": "2026-12-31"
   },
   {

@@ -1830,12 +1830,13 @@ export const css = (rule) => nativeCss([first, second, rule]);`
   );
 
   it.each(
-    ["raw", "url", "custom-loader", "import&raw"].flatMap((query) =>
-      [
-        "authoring source",
-        "transitive JSON alias",
-        ...(query === "raw" ? ["registered call"] : [])
-      ].map((target) => ({ query, target }))
+    ["raw", "url", "custom-loader", "import&raw", "commonjs-es-import"].flatMap(
+      (query) =>
+        [
+          "authoring source",
+          "transitive JSON alias",
+          ...(query === "raw" ? ["registered call"] : [])
+        ].map((target) => ({ query, target }))
     )
   )(
     "rejects a $query loader query on the $target",
