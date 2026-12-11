@@ -1,6 +1,10 @@
+export const unitlessPropertiesMissingFromVanilla: ReadonlySet<string> =
+  new Set(["aspectRatio", "fontSizeAdjust"]);
+
 // These properties accept bare numbers when passed through dynamic CSS variables.
 // Compilers use this lookup to emit unit hints for runtime helpers.
 const unitlessProperties = new Set([
+  ...unitlessPropertiesMissingFromVanilla,
   "animationIterationCount",
   "borderImage",
   "borderImageOutset",
@@ -14,7 +18,6 @@ const unitlessProperties = new Set([
   "flex",
   "flexGrow",
   "flexShrink",
-  "fontSizeAdjust",
   "fontWeight",
   "gridArea",
   "gridColumn",
