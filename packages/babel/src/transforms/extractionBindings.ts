@@ -4,7 +4,10 @@ import {
   requireExtractionPublication,
   requiresExtractionPublication
 } from "./extractionPublication.js";
-import { getModuleReference } from "../commonjs/bindings.js";
+import {
+  getModuleReference,
+  type ModuleReference
+} from "../commonjs/bindings.js";
 import {
   selectObjectLiteralMember,
   staticPropertyName
@@ -29,6 +32,7 @@ import type { ProgramScope } from "../types.js";
 import { isSupportedStaticCssPrimitiveLiteral } from "../staticCssEval/sameFile/primitives.js";
 import { patternSelectionEnvironment } from "../jsxCssProp/patternExpressions.js";
 import { hasRuntimeBinding } from "../optimizations/runtimeSourceReference.js";
+import { hasDynamicScope } from "../optimizations/dynamicScope.js";
 
 interface ExtractionBindings {
   applicationRoots?: ReadonlySet<t.Node>;
@@ -37,6 +41,7 @@ interface ExtractionBindings {
   owners: Map<string, Binding>;
   references: WeakMap<t.Identifier, Binding>;
   extractedReferences: WeakSet<t.Node>;
+  publishedRuleReads: WeakSet<t.Node>;
   executedBranches: WeakMap<t.Node, readonly string[]>;
   selectedRoots: WeakSet<t.VariableDeclaration>;
   writeStatements: WeakSet<t.Node>;
@@ -59,6 +64,7 @@ function getState(program: ProgramScope): ExtractionBindings {
       owners: new Map(),
       references: new WeakMap(),
       extractedReferences: new WeakSet(),
+      publishedRuleReads: new WeakSet(),
       executedBranches: new WeakMap(),
       selectedRoots: new WeakSet(),
       writeStatements: new WeakSet(),
@@ -179,6 +185,165 @@ function literalDataFields(object: t.ObjectExpression) {
   return fields;
 }
 
+function isStockCss(reference: ModuleReference | null | undefined) {
+  return (
+    reference?.source === "@mincho-js/css" &&
+    !reference.unsafe &&
+    reference.members.length === 1 &&
+    reference.members[0] === "css"
+  );
+}
+
+/** Find the stock css call reading this value through a literal rule. */
+function stockRuleConsumer(read: NodePath<t.Node>) {
+  let value = read;
+  const member = read.parentPath;
+  if (
+    member?.isMemberExpression() &&
+    read.key === "object" &&
+    staticPropertyName(member.node.property, member.node.computed) !== null
+  )
+    value = member;
+
+  // Bare values in object fields may be previously published classes. Their
+  // initializer dependencies already belong to the publication scheduler.
+  let parent = value.parentPath;
+  while (
+    parent?.isSpreadElement() ||
+    (value !== read && parent?.isObjectProperty() && value.key === "value")
+  ) {
+    if (!parent.parentPath.isObjectExpression()) return;
+    value = parent.parentPath;
+    parent = value.parentPath;
+  }
+  if (
+    parent?.isCallExpression() &&
+    parent.node.arguments.length === 1 &&
+    parent.node.arguments[0] === value.node &&
+    isStockCss(getModuleReference(parent.get("callee")))
+  )
+    return parent;
+}
+
+/** An ESM rule can replay a direct write to its own literal field at the
+ * original statement or sibling declarator. The CSS call snapshots the rule. */
+function precedingEsmRuleWrites(
+  binding: Binding,
+  read: NodePath<t.Identifier | t.JSXIdentifier>,
+  published: WeakSet<t.Node>
+): DataWrite[] | null {
+  // A read may name an immutable alias of the original literal.
+  while (binding.path.isVariableDeclarator()) {
+    const init = binding.path.get("init");
+    if (!init.isIdentifier() || localAlias(init) !== binding) break;
+    const prior = init.scope.getBinding(init.node.name);
+    if (
+      !prior?.path.isVariableDeclarator() ||
+      !initializationDominatesRead(prior.path, init)
+    )
+      return null;
+    binding = prior;
+  }
+  const declaration = binding.path;
+  if (
+    !binding.constant ||
+    !declaration.isVariableDeclarator() ||
+    !t.isIdentifier(declaration.node.id) ||
+    !t.isObjectExpression(declaration.node.init)
+  )
+    return [];
+  const root = declaration.parentPath;
+  const program = root.parentPath;
+  if (!program?.isProgram()) return [];
+
+  const writes: DataWrite[] = [];
+  const otherUses: NodePath[] = [];
+  let fields: ReturnType<typeof literalDataFields>;
+  const aliases = new Set([binding]);
+  for (const receiver of aliases) {
+    for (const reference of receiver.referencePaths) {
+      const alias = localAlias(reference);
+      if (
+        alias?.referenced &&
+        receiver.path.isVariableDeclarator() &&
+        reference.isIdentifier() &&
+        initializationDominatesRead(receiver.path, reference)
+      ) {
+        aliases.add(alias);
+        continue;
+      }
+      if (reference.node === read.node || published.has(reference.node))
+        continue;
+      const slot = reference.parentPath;
+      const store = slot?.parentPath;
+      const owner = store?.parentPath;
+      if (
+        !slot?.isMemberExpression() ||
+        slot.node.object !== reference.node ||
+        !store?.isAssignmentExpression() ||
+        store.node.left !== slot.node ||
+        !(
+          (owner?.isExpressionStatement() && owner.parentPath === program) ||
+          (owner?.isVariableDeclarator() &&
+            owner.parentPath.isVariableDeclaration({ kind: "const" }) &&
+            owner.parentPath.parentPath === program)
+        )
+      ) {
+        otherUses.push(reference);
+        continue;
+      }
+      // Both positions refer to module evaluation. Function bodies and deferred
+      // instance initializers cannot establish this ordering by source offset.
+      if (
+        !reference.isIdentifier() ||
+        !initializationDominatesRead(declaration, reference) ||
+        !initializationDominatesRead(declaration, read) ||
+        store.node.end == null ||
+        read.node.start == null
+      )
+        return null;
+      if (store.node.end > read.node.start) continue;
+      fields ??= literalDataFields(declaration.node.init);
+      const key = staticPropertyName(slot.node.property, slot.node.computed);
+      if (
+        !fields ||
+        key === null ||
+        !fields.has(key) ||
+        store.node.operator !== "=" ||
+        !isPrimitiveLiteral(store.node.right)
+      )
+        return null;
+      if (owner.isVariableDeclarator()) {
+        const id = owner.get("id");
+        const sibling = id.isIdentifier() && id.scope.getBinding(id.node.name);
+        if (!sibling || sibling.path !== owner) return null;
+        writes.push(sibling);
+      } else {
+        if (receiver !== binding) writes.push(receiver);
+        writes.push(owner);
+      }
+    }
+  }
+  if (!writes.length) return [];
+  if (hasDynamicScope(program)) return null;
+  // A scalar snapshot and another ordinary CSS call both leave the rule private.
+  for (const reference of otherUses) {
+    const use = reference.parentPath;
+    if (stockRuleConsumer(reference)) continue;
+    if (
+      use?.isMemberExpression() &&
+      use.node.object === reference.node &&
+      ((use.parentPath.isVariableDeclarator() && use.key === "init") ||
+        use.parentPath.isReturnStatement())
+    ) {
+      const key = staticPropertyName(use.node.property, use.node.computed);
+      if (key !== null && fields?.get(key) === true) continue;
+    }
+    return null;
+  }
+  return writes;
+}
+
 function localAlias(value: NodePath<t.Node>): Binding | undefined {
   const declaration = value.parentPath;
   if (
@@ -256,7 +421,6 @@ function precedingOwnDataWrites(
   binding: Binding,
   root: NodePath<t.Node>,
   read: NodePath<t.Identifier | t.JSXIdentifier>,
-  commonJsCall: boolean,
   extraction: NodePath<t.Node>,
   analysis: ReplayAnalysis
 ): DataWrite[] | null {
@@ -266,8 +430,7 @@ function precedingOwnDataWrites(
     !t.isIdentifier(binding.path.node.id) ||
     !t.isObjectExpression(binding.path.node.init) ||
     !root.isVariableDeclaration({ kind: "const" }) ||
-    !root.parentPath.isProgram() ||
-    !(isCompoundBuiltinCommonJs(root) || commonJsCall)
+    !root.parentPath.isProgram()
   )
     return [];
 
@@ -344,13 +507,7 @@ function precedingOwnDataWrites(
       slot.node.arguments.includes(reference.node as t.Expression)
     ) {
       const callee = getModuleReference(slot.get("callee"));
-      if (
-        callee?.source === "@mincho-js/css" &&
-        !callee.unsafe &&
-        callee.members.length === 1 &&
-        callee.members[0] === "css"
-      )
-        continue;
+      if (isStockCss(callee)) continue;
     }
     // Different keys are independent only on a closed private receiver.
     // A setter or an unproved handoff can affect the selected key as well.
@@ -404,12 +561,7 @@ function precedingOwnDataWrites(
       // A private data copy consumes its receiver at this point. Reads
       // through its returned alias are checked separately at their own use.
       const snapshot =
-        name !== null ||
-        copies.has(read.node) ||
-        (css?.source === "@mincho-js/css" &&
-          !css.unsafe &&
-          css.members.length === 1 &&
-          css.members[0] === "css");
+        name !== null || copies.has(read.node) || isStockCss(css);
       if (snapshot && initializationDominatesRead(binding.path, read)) continue;
       return null;
     }
@@ -888,8 +1040,8 @@ export function planExtractionBindings(
   const bindings: Binding[] = [];
   const branches = new Map<t.Node, readonly string[]>();
   const writeStatements = new Set<NodePath<t.ExpressionStatement>>();
-  // Only expand standalone-write capture for an actual CommonJS consumer.
-  let commonJsCall: boolean | undefined;
+  let consumer: ModuleReference | null | undefined;
+  const ruleReads = new Set<t.Node>();
   let runtimeBinding: Binding | undefined;
   const collect = (
     binding: Binding,
@@ -918,29 +1070,45 @@ export function planExtractionBindings(
       root.isVariableDeclaration({ kind: "const" }) &&
       root.parentPath.isProgram()
     ) {
-      commonJsCall ??=
-        path.isCallExpression() &&
-        getModuleReference(path.get("callee"))?.kind === "require";
+      if (consumer === undefined)
+        consumer = path.isCallExpression()
+          ? getModuleReference(path.get("callee"))
+          : null;
+      const commonJsCall = consumer?.kind === "require";
       const owner =
         selected || commonJsCall
           ? capturedDataOwner(binding, analysis)
           : undefined;
-      if (owner) {
-        const writes = precedingOwnDataWrites(
+      let writes: DataWrite[] | null = [];
+      if (
+        owner &&
+        (commonJsCall || isCompoundBuiltinCommonJs(getRoot(owner.path)))
+      )
+        writes = precedingOwnDataWrites(
           owner,
           getRoot(owner.path),
           read,
-          commonJsCall,
           path,
           analysis
         );
-        if (!writes) runtimeBinding ??= owner;
-        else
-          for (const write of writes) {
-            if ("identifier" in write) collect(write);
-            else writeStatements.add(write);
-          }
+      else if (
+        consumer?.kind === "import" &&
+        isStockCss(consumer) &&
+        stockRuleConsumer(read) === path
+      ) {
+        ruleReads.add(read.node);
+        writes = precedingEsmRuleWrites(
+          binding,
+          read,
+          getState(program).publishedRuleReads
+        );
       }
+      if (!writes) runtimeBinding ??= owner ?? binding;
+      else
+        for (const write of writes) {
+          if ("identifier" in write) collect(write);
+          else writeStatements.add(write);
+        }
     }
     if (completed.has(visitKey) || visited.has(visitKey)) return;
 
@@ -1187,6 +1355,7 @@ export function planExtractionBindings(
   }
   return {
     classInput,
+    ruleReads,
     declarations,
     bindings,
     branches,
@@ -1267,6 +1436,9 @@ export function collectExtractionBindings(
   )
     state.selfInitializers.set(output.node, alias);
   for (const call of nextOutputs) requireExtractionPublication(call);
+  // Replacing the call detaches its argument's parent path. Retain the exact
+  // stock CSS read so a later write can be planned across two publications.
+  for (const read of plan.ruleReads) state.publishedRuleReads.add(read);
   for (const [dependent, predecessor] of plan.initializerDependencies)
     state.initializerDependencies.set(dependent, predecessor);
 

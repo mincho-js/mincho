@@ -2442,6 +2442,7 @@ __metadata:
     "@mincho-js/debug-log": "workspace:^"
     "@mincho-js/transform-runtime": "workspace:^"
     "@mincho-js/transform-to-vanilla": "workspace:^"
+    "@tanstack/oracles": "catalog:"
     "@types/babel__core": "catalog:"
     "@types/babel__generator": "catalog:"
     "@types/babel__traverse": "catalog:"
@@ -2451,6 +2452,7 @@ __metadata:
     "@vanilla-extract/recipes": "catalog:"
     esbuild: "catalog:"
     eslint-config-custom: "workspace:^"
+    fast-check: "catalog:"
     prettier-config-custom: "workspace:^"
     tsconfig-custom: "workspace:^"
     tslib: "catalog:"
@@ -2541,6 +2543,7 @@ __metadata:
     "@mincho-js/css": "workspace:^"
     "@mincho-js/debug-log": "workspace:^"
     "@mincho-js/integration": "workspace:^"
+    "@tanstack/oracles": "catalog:"
     "@types/node": "catalog:"
     "@vanilla-extract/css": "catalog:"
     "@vanilla-extract/dynamic": "catalog:"
@@ -2550,6 +2553,7 @@ __metadata:
     "@vanilla-extract/sprinkles": "catalog:"
     esbuild: "catalog:"
     eslint-config-custom: "workspace:^"
+    fast-check: "catalog:"
     magic-string: "catalog:"
     prettier-config-custom: "workspace:^"
     tsconfig-custom: "workspace:^"
@@ -2573,6 +2577,7 @@ __metadata:
     "@mincho-js/debug-log": "workspace:^"
     "@mincho-js/react": "workspace:^"
     "@supercharge/promise-pool": "catalog:"
+    "@tanstack/oracles": "catalog:"
     "@types/babel__core": "catalog:"
     "@types/node": "catalog:"
     "@types/react": "catalog:"
@@ -2581,6 +2586,7 @@ __metadata:
     esbuild: "catalog:"
     eslint-config-custom: "workspace:^"
     eval: "catalog:"
+    fast-check: "catalog:"
     prettier-config-custom: "workspace:^"
     react: "catalog:"
     react-dom: "catalog:"
@@ -2797,9 +2803,11 @@ __metadata:
     "@mincho-js/css-additional-types": "workspace:^"
     "@mincho-js/csstype": "catalog:"
     "@mincho-js/debug-log": "workspace:^"
+    "@tanstack/oracles": "catalog:"
     "@types/node": "catalog:"
     "@vanilla-extract/css": "catalog:"
     eslint-config-custom: "workspace:^"
+    fast-check: "catalog:"
     prettier-config-custom: "workspace:^"
     tsconfig-custom: "workspace:^"
     tslib: "catalog:"
@@ -2822,6 +2830,7 @@ __metadata:
     "@mincho-js/integration": "workspace:^"
     "@mincho-js/transform-to-vanilla": "workspace:^"
     "@rollup/pluginutils": "catalog:"
+    "@tanstack/oracles": "catalog:"
     "@types/babel__core": "catalog:"
     "@types/css-tree": "catalog:"
     "@types/node": "catalog:"
@@ -2833,6 +2842,7 @@ __metadata:
     "@vanilla-extract/vite-plugin": "catalog:"
     css-tree: "catalog:"
     eslint-config-custom: "workspace:^"
+    fast-check: "catalog:"
     magic-string: "catalog:"
     prettier-config-custom: "workspace:^"
     tsconfig-custom: "workspace:^"
@@ -4289,6 +4299,18 @@ __metadata:
   dependencies:
     defer-to-connect: "npm:^2.0.0"
   checksum: 10/c29df3bcec6fc3bdec2b17981d89d9c9fc9bd7d0c9bcfe92821dc533f4440bc890ccde79971838b4ceed1921d456973c4180d7175ee1d0023ad0562240a58d95
+  languageName: node
+  linkType: hard
+
+"@tanstack/oracles@npm:0.0.5":
+  version: 0.0.5
+  resolution: "@tanstack/oracles@npm:0.0.5"
+  peerDependencies:
+    fast-check: ^4.0.0
+    vitest: ^4.1.0 || ^5.0.0
+  bin:
+    oracle-gaps: ./oracle-gaps/index.mjs
+  checksum: 10/96c7352010006b13ee819b3f82a7325af6bdff14969488f95b0c1ff6215a05ee24610db575c86b29e04867691f9a3bd5684f15118885669f6e9fd2783e4ed88b
   languageName: node
   linkType: hard
 
@@ -8594,6 +8616,15 @@ __metadata:
   languageName: node
   linkType: hard
 
+"fast-check@npm:4.11.0":
+  version: 4.11.0
+  resolution: "fast-check@npm:4.11.0"
+  dependencies:
+    pure-rand: "npm:^8.0.0"
+  checksum: 10/3a774ca9995fa1fd5b622d225a99870fc987a20401dc2442005b9d7cfef3160ed5c01546d48af3ec4b30fd7e51af6f0818396d67dd00979771b06977723f280f
+  languageName: node
+  linkType: hard
+
 "fast-deep-equal@npm:^3.1.1, fast-deep-equal@npm:^3.1.3":
   version: 3.1.3
   resolution: "fast-deep-equal@npm:3.1.3"
@@ -12525,6 +12556,13 @@ __metadata:
   version: 2.3.1
   resolution: "punycode@npm:2.3.1"
   checksum: 10/febdc4362bead22f9e2608ff0171713230b57aff9dddc1c273aa2a651fbd366f94b7d6a71d78342a7c0819906750351ca7f2edd26ea41b626d87d6a13d1bd059
+  languageName: node
+  linkType: hard
+
+"pure-rand@npm:^8.0.0":
+  version: 8.4.2
+  resolution: "pure-rand@npm:8.4.2"
+  checksum: 10/6c118f0ef4e1d5856cc9085a172c2e3c9b2b5009c9437d96df55515585847cc4a5c4abcdc5c62692f352b3343b6eebd694c8ff609705a1d45cf524dc429e20d1
   languageName: node
   linkType: hard
 

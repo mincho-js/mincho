@@ -342,13 +342,44 @@ type DefineRulesStructuralCssInput<Args> =
           ? { [Key in keyof Args]: DefineRulesStructuralCssInput<Args[Key]> }
           : Args;
 
-type DefineRulesCssArgument<Args, Expected> = [Expected] extends [never]
-  ? DefineRulesStructuralCssInput<Args>
-  : DefineRulesDirectCssInput<Args, Expected>;
+// A style with optional keys accepts {}. Inferring its literal against this
+// small bound avoids instantiating the entire conditional shortcut graph.
+// Preserve the bound for inputs with required keys and for scalar inputs.
+type StyleInferenceBound<
+  Input,
+  ValidateEmptyInputs extends boolean
+> = true extends ValidateEmptyInputs
+  ? Input
+  : NonNullable<unknown> extends Input
+    ? NonNullable<unknown> | Extract<null | undefined, Input>
+    : Input;
 
-type DefineRulesContextualCssInput<Args, Context, Expected = Args> = (
-  context: Context
-) => DefineRulesCssArgument<Args, Expected>;
+type CheckedStyle<
+  Args,
+  Input,
+  ValidateEmptyInputs extends boolean
+> = true extends ValidateEmptyInputs
+  ? DefineRulesDirectCssInput<Args, Input>
+  : Args &
+      Input &
+      ([Args] extends [Input]
+        ? [Args] extends [DefineRulesStructuralCssInput<Args>]
+          ? unknown
+          : never
+        : never);
+
+// An explicit argument type may allow callbacks that the supplied value omits.
+// Check that value against the existing callback-free projection.
+type ExplicitStyle<
+  Args,
+  Context,
+  ValidateEmptyInputs extends boolean
+> = true extends ValidateEmptyInputs
+  ? never
+  : [Args] extends [DefineRulesStructuralCssInput<Args>]
+    ? never
+    : | DefineRulesStructuralCssInput<Args>
+      | ((context: Context) => DefineRulesStructuralCssInput<Args>);
 
 type NeedsEmptyInputValidation<Definition> = Definition extends (
   arg: infer Input
@@ -375,31 +406,35 @@ export interface DefineRulesCss<
   Context = undefined,
   ValidateEmptyInputs extends boolean = true
 > {
-  <const Args extends CssInput>(
-    args: DefineRulesContextualCssInput<
-      Args,
-      Context,
-      ValidateEmptyInputs extends true ? CssInput : never
-    >
+  <const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: (
+      context: Context
+    ) => CheckedStyle<Args, CssInput, ValidateEmptyInputs>
   ): string;
-  <const Args extends CssInput>(
-    args: DefineRulesCssArgument<
-      Args,
-      ValidateEmptyInputs extends true ? CssInput : never
-    >
+  // Match object literals before expanding the explicit argument's projection.
+  <const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: object & CheckedStyle<Args, CssInput, ValidateEmptyInputs>
   ): string;
-  raw<const Args extends CssInput>(
-    args: DefineRulesContextualCssInput<
-      Args,
-      Context,
-      ValidateEmptyInputs extends true ? CssInput : never
-    >
+  <const Args extends CssInput = never>(
+    args: ExplicitStyle<NoInfer<Args>, Context, ValidateEmptyInputs>
+  ): string;
+  // JSX consumers infer the direct style parameter from the last overload.
+  <const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: CheckedStyle<Args, CssInput, ValidateEmptyInputs>
+  ): string;
+  raw<const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: (
+      context: Context
+    ) => CheckedStyle<Args, CssInput, ValidateEmptyInputs>
   ): CSSRule;
-  raw<const Args extends CssInput>(
-    args: DefineRulesCssArgument<
-      Args,
-      ValidateEmptyInputs extends true ? CssInput : never
-    >
+  raw<const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: object & CheckedStyle<Args, CssInput, ValidateEmptyInputs>
+  ): CSSRule;
+  raw<const Args extends CssInput = never>(
+    args: ExplicitStyle<NoInfer<Args>, Context, ValidateEmptyInputs>
+  ): CSSRule;
+  raw<const Args extends StyleInferenceBound<CssInput, ValidateEmptyInputs>>(
+    args: CheckedStyle<Args, CssInput, ValidateEmptyInputs>
   ): CSSRule;
 }
 

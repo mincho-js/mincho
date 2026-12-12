@@ -83,8 +83,10 @@ import { createPackageGraphAnalysis } from "./packageGraphAnalysis.js";
 import {
   createViteClientIntrinsicObserver,
   createViteStaticCssEvalSourceProvider,
-  loadViteTransformedModuleSource
+  viteOptimizerRequest
 } from "./staticCssEvalSourceProvider.js";
+import { sidecarDefines } from "./sidecarDefines.js";
+import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
 import { commonJsRuntimePrefix, commonJsRuntimeRequest } from "./commonJs.js";
 import { createCssSharing } from "./cssSharing.js";
 import { createDistChunkCss } from "./distChunkCss.js";
@@ -256,6 +258,16 @@ function isOriginIndependentCss(source: string): boolean {
             if (
               value.type === "Function" &&
               literalGradientFunctions.has(value.name.toLowerCase())
+            )
+              scopedFunctions.add(value);
+          });
+        }
+        if (/^grid-(?:template|auto)-(?:columns|rows)$/.test(property)) {
+          // The declaration grammar below still validates arguments and nesting.
+          walkCss(node.value, (value) => {
+            if (
+              value.type === "Function" &&
+              /^(?:repeat|minmax|fit-content)$/i.test(value.name)
             )
               scopedFunctions.add(value);
           });
@@ -472,6 +484,57 @@ function getEagerModuleRequests(source: string): string[] {
   );
 }
 
+// Vite's importedModules includes plugin watches. Import analysis records
+// the emitted URLs separately before adding those watches to the graph.
+function collectRuntimeGraphWatches(
+  root: EnvironmentModuleNode,
+  watchFiles: Set<string>,
+  orderOnly: boolean,
+  optimizer: DevEnvironment["depsOptimizer"],
+  getWatchFiles: () => string[]
+) {
+  const versions = new Map<string, string>();
+  let explicit: Set<string> | undefined;
+  if (root.file) watchFiles.add(root.file);
+  const pending = [root];
+  const seen = new Set(pending);
+  while (pending.length) {
+    const node = pending.pop()!;
+    for (const child of node.importedModules) {
+      if (child.file) {
+        let file = child.file;
+        if (
+          optimizer &&
+          child.id &&
+          "staticImportedUrls" in node &&
+          node.staticImportedUrls instanceof Set &&
+          node.staticImportedUrls.has(child.url)
+        ) {
+          const source = viteOptimizerRequest(optimizer, child.id)?.source;
+          if (source && child.id.startsWith(file + "?")) {
+            // Vite can coalesce an explicit plugin watch and an emitted edge.
+            // Intersect host watches with this node, never widen to all owners.
+            explicit ??= new Set(getWatchFiles());
+            if (
+              !explicit.has(file) &&
+              !explicit.has(child.id) &&
+              !explicit.has(child.url)
+            ) {
+              file = source;
+              versions.set(child.id, file);
+            }
+          }
+        }
+        watchFiles.add(file);
+      }
+      if (orderOnly || seen.has(child)) continue;
+      seen.add(child);
+      pending.push(child);
+    }
+  }
+  return [...versions].sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
   validateAppCssOptions(_options?.appCss);
 
@@ -541,6 +604,7 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
     }
   } satisfies Plugin;
 
+  const ssrRuntime = createSsrRuntimeSourceObserver();
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
   let hasUserAliases = false;
@@ -676,6 +740,14 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
           aliases.unshift(nativeCssAssetAlias);
         }
         const hostPlugins = config.plugins;
+        if (
+          Array.isArray(hostPlugins) &&
+          Object.isExtensible(hostPlugins) &&
+          !hostPlugins.includes(ssrRuntime.terminal)
+        ) {
+          hostPlugins.unshift(ssrRuntime.input);
+          hostPlugins.push(ssrRuntime.terminal);
+        }
         const capture = Array.isArray(hostPlugins)
           ? cssCaptureIndex(hostPlugins)
           : -1;
@@ -707,6 +779,11 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
       // Providers may resolve different CSS in client and SSR environments.
       // Extraction, dependency, and virtual CSS state belong to one environment.
       const intrinsicObserver = createViteClientIntrinsicObserver();
+      const serverRuntime =
+        config.command === "serve" && environment.config.consumer === "server"
+          ? ssrRuntime
+          : undefined;
+      serverRuntime?.issuers.add(intrinsicObserver.issuer);
       const {
         plugin: environmentPlugin,
         processedCssGuard,
@@ -719,7 +796,8 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
         environment.name,
         sharedAnalysis,
         environment.config.consumer,
-        intrinsicObserver
+        intrinsicObserver,
+        serverRuntime
       );
 
       await environmentPlugin.configResolved(
@@ -752,7 +830,8 @@ function createMinchoViteEnvironmentPlugin(
   environment = "client",
   sharedAnalysis?: { parser: InternalSourceAstCache; owners: Set<symbol> },
   consumer = "client",
-  intrinsicObserver?: ReturnType<typeof createViteClientIntrinsicObserver>
+  intrinsicObserver?: ReturnType<typeof createViteClientIntrinsicObserver>,
+  ssrRuntime?: ReturnType<typeof createSsrRuntimeSourceObserver>
 ) {
   let hasUserAliases = false;
   const execution = new InternalCompilationExecution(
@@ -878,6 +957,8 @@ function createMinchoViteEnvironmentPlugin(
     );
 
   let config: ResolvedConfig;
+  let compileDefines: ReturnType<typeof sidecarDefines> | undefined;
+  let nodeEnv: string;
 
   function compilerOptimizations() {
     return internalResolveOptimizationOptions(
@@ -1328,9 +1409,7 @@ function createMinchoViteEnvironmentPlugin(
       }
     }
 
-    const ownerGraph = request
-      ? server.environments?.[environment]?.moduleGraph
-      : undefined;
+    const ownerGraph = server.environments?.[environment]?.moduleGraph;
     if (ownerGraph) invalidateInGraph(ownerGraph);
     else if (!request || !server.environments)
       invalidateInGraph(server.moduleGraph);
@@ -1673,6 +1752,8 @@ function createMinchoViteEnvironmentPlugin(
     const publication = cssState.publication(request.cacheId);
     return publication?.origin === null ? publication : undefined;
   }
+
+  const preloadedLibraryEntries = new Set<string>();
 
   // Vite's direct CSS flag. Unlike style JavaScript, ?direct remains CSS
   // through every later Vite transform and supplies the native HTTP response.
@@ -2109,6 +2190,7 @@ function createMinchoViteEnvironmentPlugin(
 
         abortOutputLinkers(new Error("Vite started a new build generation"));
         validatedUnsplitCssByDirectory.clear();
+        preloadedLibraryEntries.clear();
 
         if (config.command === "build" && config.build.lib && this.load) {
           const entry = config.build.lib.entry;
@@ -2146,7 +2228,9 @@ function createMinchoViteEnvironmentPlugin(
           };
 
           for (const id of entryIds) {
-            await preload({ id: normalizePath(resolve(config.root, id)) });
+            const entryId = normalizePath(resolve(config.root, id));
+            preloadedLibraryEntries.add(entryId);
+            await preload({ id: entryId });
           }
         }
       }
@@ -2228,6 +2312,8 @@ function createMinchoViteEnvironmentPlugin(
       cancelDiagnosticsFlush();
       diagnosticsClosed = false;
       config = resolvedConfig;
+      nodeEnv = process.env.NODE_ENV || config.mode;
+      compileDefines = undefined;
       hasUserAliases = userAliases;
       appThemes.configure(config, _options?.appCss?.mode);
       distChunkCss.setUsage(_options?.appCss?.usage);
@@ -2271,15 +2357,19 @@ function createMinchoViteEnvironmentPlugin(
       );
     },
 
-    resolveId(id: string, importer?: string) {
+    resolveId(
+      id: string,
+      importer?: string,
+      options?: { scan?: boolean; isEntry?: boolean }
+    ) {
       const marker = distChunkCss.resolve(id);
       if (marker) return marker;
 
       if (id.startsWith(commonJsRuntimePrefix)) {
-        const [file, specifier, external] = commonJsRuntimeRequest(id);
+        const [file, specifier, mode] = commonJsRuntimeRequest(id);
         if (
           this.environment?.config.consumer === "server" &&
-          (config.command !== "build" || external)
+          (config.command !== "build" || mode === true)
         )
           return id;
 
@@ -2288,20 +2378,26 @@ function createMinchoViteEnvironmentPlugin(
             ? this.environment.depsOptimizer
             : undefined;
 
+        if (options?.scan) return file;
         if (optimizer) {
-          if (
-            optimizer.options.exclude?.some(
-              (excluded) =>
-                specifier === excluded || specifier.startsWith(`${excluded}/`)
-            )
-          )
+          const excluded = optimizer.options.exclude?.some(
+            (excluded) =>
+              specifier === excluded || specifier.startsWith(`${excluded}/`)
+          );
+          const existing = optimizer.metadata.depInfoList.find(
+            (dependency) => dependency.src === file
+          );
+          // A different import condition cannot stand in for this namespace.
+          // Reuse only an entry Vite admitted for the exact host-selected ID.
+          if (mode === "esm")
+            return existing && !excluded
+              ? optimizer.getOptimizedDepId(existing)
+              : file;
+          if (excluded)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: it is excluded from Vite optimizeDeps.`
             );
 
-          const existing = Object.values(optimizer.metadata.optimized).find(
-            (dependency) => dependency.src === file
-          );
           if (!existing && optimizer.options.noDiscovery)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: enable optimizeDeps.noDiscovery: false or include ${file} in optimizeDeps.include.`
@@ -2313,6 +2409,7 @@ function createMinchoViteEnvironmentPlugin(
           return optimizer.getOptimizedDepId(dependency);
         }
 
+        if (mode === "esm") return file;
         if (this.environment?.mode === "dev")
           throw new Error(
             `Cannot load CommonJS runtime package ${specifier}: enable Vite dependency optimization with optimizeDeps.noDiscovery: false or optimizeDeps.include.`
@@ -2548,6 +2645,7 @@ function createMinchoViteEnvironmentPlugin(
         }
         const cached = cssState.getCss(virtualCssId);
         if (cached !== undefined) {
+          ssrRuntime?.observedWatchlessLoad(this, plugin);
           return cssResponse(cached);
         }
 
@@ -2817,13 +2915,128 @@ function createMinchoViteEnvironmentPlugin(
           let entryCssSource:
             ReturnType<typeof resolveEntryCssSource> | undefined;
 
+          const { define, defineSource } = (compileDefines ??= sidecarDefines(
+            this.environment?.getTopLevelConfig?.() ?? config,
+            this.environment?.config,
+            consumer === "server",
+            nodeEnv
+          ));
           const { source, watchFiles, cssScopeOrigins } = await tracedCompile({
             filePath: moduleInfo.filePath,
             cwd: config.root,
             originalPath: moduleInfo.originalPath,
             contents: code,
+            define,
+            defineSource,
             parserPlugins: moduleInfo.parserPlugins,
             resolverCache,
+            // In an SSR build this environment's resolver distinguishes a
+            // bundled package from a runtime external. Only adopt bundled files.
+            ...((consumer === "client" || config.command === "build") && {
+              ...(consumer === "server" && {
+                resolveOnlyBundled: true,
+                readBundledSource: async (id: string) => {
+                  // A file resolver can still be followed by a replacing loader.
+                  // Only join a module already scheduled in this Rollup graph.
+                  const info = this.getModuleInfo(id);
+                  // Rollup can publish an import resolution before exposing the
+                  // target's ModuleInfo. Its nonexternal edge also proves ownership.
+                  if (
+                    !info &&
+                    !Array.from(this.getModuleIds()).some((issuer) =>
+                      this.getModuleInfo(issuer)?.importedIdResolutions.some(
+                        (edge) => !edge.external && edge.id === id
+                      )
+                    )
+                  )
+                    return null;
+                  return (
+                    info?.code ??
+                    (await this.load({ id, resolveDependencies: false })).code
+                  );
+                }
+              }),
+              resolveHostPackage: async (args) => {
+                // Rollup resolves from the importer. A child loader may have
+                // deliberately assigned a different resolveDir to its source.
+                if (
+                  normalizePath(args.resolveDir) !==
+                  normalizePath(dirname(args.importer))
+                )
+                  return;
+                const selected = await resolveAuthoringSource(
+                  args.path,
+                  args.importer,
+                  {
+                    attributes: args.with,
+                    ...(args.kind === "require-call" && {
+                      custom: { "node-resolve": { isRequire: true } }
+                    })
+                  }
+                );
+                if (!selected) return;
+                if (selected.external)
+                  return consumer === "server"
+                    ? { path: selected.id, external: true as const }
+                    : undefined;
+                if (
+                  consumer === "client" &&
+                  config.command === "build" &&
+                  selected.id === "__vite-browser-external" &&
+                  "resolvedBy" in selected &&
+                  selected.resolvedBy === "vite:resolve" &&
+                  /^\.{1,2}[/\\]/.test(args.path)
+                ) {
+                  const module = await this.load({
+                    id: selected.id,
+                    resolveDependencies: false
+                  });
+                  // The production placeholder has a default object. A dev proxy
+                  // or a plugin replacement has different observable semantics.
+                  const body = module.ast?.body;
+                  if (
+                    body?.length === 1 &&
+                    body[0]?.type === "ExportDefaultDeclaration" &&
+                    body[0].declaration.type === "ObjectExpression" &&
+                    body[0].declaration.properties.length === 0
+                  )
+                    return { path: selected.id, empty: "default" as const };
+                }
+                if (selected.id.includes("\0"))
+                  throw new Error(
+                    `[mincho] Cannot evaluate virtual CSS dependency ${args.path} from ${args.importer}: ${selected.id}`
+                  );
+                const optimizer =
+                  this.environment?.mode === "dev"
+                    ? this.environment.depsOptimizer
+                    : undefined;
+                // A transport path can exist on disk after Vite canceled its generation.
+                // The scan normally returns source. Only a live entry can identify it otherwise.
+                const dep = viteOptimizerRequest(optimizer, selected.id);
+                if (
+                  optimizer?.isOptimizedDepFile(selected.id) &&
+                  (!dep?.published || !dep.source)
+                )
+                  return;
+                const path =
+                  dep?.source ?? normalizeStaticCssEvalFileId(selected.id);
+                if (
+                  !isAbsolute(path) ||
+                  !fs.statSync(path, { throwIfNoEntry: false })?.isFile()
+                )
+                  throw new Error(
+                    `[mincho] CSS dependency ${args.path} from ${args.importer} resolved to ${selected.id} without a physical source.`
+                  );
+                const suffix = !dep && selected.id.match(/[?#].*$/)?.[0];
+                return {
+                  path,
+                  ...(suffix && { suffix }),
+                  ...(selected.moduleSideEffects === false && {
+                    sideEffects: false
+                  })
+                };
+              }
+            }),
             plugins:
               cssSource || aliases.length > 0
                 ? [
@@ -3248,7 +3461,8 @@ function createMinchoViteEnvironmentPlugin(
           fileId,
           code,
           rootRealpath,
-          this.environment?.mode === "dev" ? this.environment : undefined
+          this.environment?.mode === "dev" ? this.environment : undefined,
+          id
         );
 
         const transformBabelOptions: BabelOptions = {
@@ -3287,6 +3501,15 @@ function createMinchoViteEnvironmentPlugin(
               (this.environment.config?.consumer ?? "unknown")
             : "legacy",
           staticCssEvalProjectEngine,
+          // This transform has no complete inventory of client or SSR entry roots.
+          ...(babelOptions?.extractCalls && {
+            providerRoot:
+              config.command === "build" &&
+              (this.getModuleInfo?.(id)?.isEntry ||
+                preloadedLibraryEntries.has(id))
+                ? ("entry" as const)
+                : ("open" as const)
+          }),
           consumerRuntimeSource: async (moduleId, request) => {
             const orderOnly = request?.purpose === "commonjs-runtime-order";
             // This host does not provide a final owner view before its own
@@ -3294,6 +3517,14 @@ function createMinchoViteEnvironmentPlugin(
             // recursive owner loading into an explicit unavailable receipt.
             if (request?.purpose === "intrinsic-owner") return undefined;
             const hostPath = moduleId.split(/[?#]/, 1)[0]!;
+            const optimizer =
+              this.environment?.mode === "dev" &&
+              this.environment.config?.consumer === "client"
+                ? this.environment.depsOptimizer
+                : undefined;
+            const optimized = viteOptimizerRequest(optimizer, moduleId);
+            if (optimized && !optimized.published)
+              return { watchFiles: [hostPath], authoringId: hostPath };
             const sidecarPath = ownedExtractedSidecarPath(hostPath);
             // Eligibility is independent of which owner transformed first.
             // Only the final host bytes below establish a runtime surface.
@@ -3303,6 +3534,8 @@ function createMinchoViteEnvironmentPlugin(
               getScriptLoader(hostPath) !== undefined &&
               (request?.purpose === "intrinsic-runtime" ||
                 request?.purpose === "registered-binding-slots" ||
+                (config.command === "build" &&
+                  request?.purpose === "registered-order") ||
                 (!hasNodeModulesSegment(hostPath) &&
                   !/(^|[\\/])\.yarn[\\/]/.test(hostPath))) &&
               !hostPath.endsWith(".vanilla.js");
@@ -3342,29 +3575,39 @@ function createMinchoViteEnvironmentPlugin(
                 : undefined);
             const authoringId = runtimeOwner ?? moduleFile;
             const watchFiles = new Set<string>([authoringId]);
+            const ssrRead =
+              !orderOnly &&
+              this.environment?.mode === "dev" &&
+              this.environment.config.consumer === "server";
+            let published: (() => boolean) | undefined;
+            let optimizedVersions: [string, string][] = [];
             const collectWatches = () => {
-              // Dev's module graph includes load/transform addWatchFile inputs,
-              // even when the host erases their imports. getWatchFiles instead
-              // returns every module's watches in the environment. Rollup's
-              // build API does not expose those per-module transform inputs;
-              // retain its conservative watch set until it can attribute them.
-              if (!orderOnly && this.environment?.mode !== "dev")
+              // Rollup exposes build-wide watches. In dev, keep the graph's
+              // scoped watches, widening only an unverified SSR receipt to
+              // include inputs the graph might not have attributed.
+              if (ssrRead && published?.()) return [...watchFiles].sort();
+              if ((!orderOnly && this.environment?.mode !== "dev") || ssrRead)
                 for (const file of this.getWatchFiles?.() ?? [])
                   watchFiles.add(file);
 
-              const seen = new Set<EnvironmentModuleNode>();
-              const visit = (
-                node: EnvironmentModuleNode | null | undefined
-              ) => {
-                if (!node || seen.has(node)) return;
-                seen.add(node);
-                if (node.file) watchFiles.add(node.file);
-                if (!orderOnly || node.id === moduleId)
-                  for (const dependency of node.importedModules)
-                    visit(dependency);
-              };
-              if (this.environment?.mode === "dev")
-                visit(this.environment.moduleGraph.getModuleById(moduleId));
+              const root =
+                this.environment?.mode === "dev"
+                  ? this.environment.moduleGraph.getModuleById(moduleId)
+                  : undefined;
+              if (root)
+                optimizedVersions = collectRuntimeGraphWatches(
+                  root,
+                  watchFiles,
+                  orderOnly,
+                  // These receipts read the root's host bytes. A static
+                  // optimizer child is watched as output if read separately.
+                  request === undefined ||
+                    request.purpose === "registered-binding-slots" ||
+                    request.purpose === "intrinsic-runtime"
+                    ? optimizer
+                    : undefined,
+                  () => this.getWatchFiles()
+                );
 
               return [...watchFiles].sort();
             };
@@ -3417,16 +3660,13 @@ function createMinchoViteEnvironmentPlugin(
                       return this.environment.transformRequest(moduleId);
                     }
 
-                    // SSR's execution wrapper no longer has ESM exports. Reuse
-                    // the host's complete plugin pipeline before that wrapper.
-                    const result = await loadViteTransformedModuleSource(
+                    const observed = await ssrRuntime?.read(
+                      this.environment,
                       moduleId,
-                      this,
-                      this.environment
+                      watchFiles
                     );
-                    for (const file of result?.watchFiles ?? [])
-                      watchFiles.add(file);
-                    return { code: result?.sourceText ?? result?.source };
+                    published = observed?.current;
+                    return observed;
                   }),
                 // Runtime source is optional proof. Break a reciprocal wait by
                 // declining it, while the host finishes both real transforms.
@@ -3436,12 +3676,29 @@ function createMinchoViteEnvironmentPlugin(
               // output. Only the host result proves the consumer surface.
               const source = loaded?.code;
 
-              if (!current() || typeof source !== "string")
+              if (
+                !current() ||
+                typeof source !== "string" ||
+                (optimized &&
+                  !viteOptimizerRequest(optimizer, moduleId)?.published)
+              )
                 return { watchFiles: collectWatches(), authoringId };
 
               const sourceHash = createHash("sha256")
                 .update(source)
                 .digest("hex");
+              const orderReceipt = (eagerRuntimeModuleIds: string[]) => ({
+                source,
+                sourceHash,
+                authoringId,
+                version: JSON.stringify([
+                  key,
+                  sourceHash,
+                  eagerRuntimeModuleIds
+                ]),
+                eagerRuntimeModuleIds,
+                watchFiles: collectWatches()
+              });
 
               if (
                 request?.purpose === "commonjs-runtime-order" &&
@@ -3523,19 +3780,7 @@ function createMinchoViteEnvironmentPlugin(
                   this.getModuleInfo?.(moduleId)?.code !== source
                 )
                   return { watchFiles: collectWatches(), authoringId };
-                const eagerRuntimeModuleIds = eager ? [targetId] : [];
-                return {
-                  source,
-                  sourceHash,
-                  authoringId,
-                  version: JSON.stringify([
-                    key,
-                    sourceHash,
-                    eagerRuntimeModuleIds
-                  ]),
-                  eagerRuntimeModuleIds,
-                  watchFiles: collectWatches()
-                };
+                return orderReceipt(eager ? [targetId] : []);
               }
 
               if (
@@ -3592,19 +3837,7 @@ function createMinchoViteEnvironmentPlugin(
                       !child.importedModules.has(target)))
                 )
                   return { watchFiles: collectWatches(), authoringId };
-                const eagerRuntimeModuleIds = eager ? [request.targetId] : [];
-                return {
-                  source,
-                  sourceHash,
-                  authoringId,
-                  version: JSON.stringify([
-                    key,
-                    sourceHash,
-                    eagerRuntimeModuleIds
-                  ]),
-                  eagerRuntimeModuleIds,
-                  watchFiles: collectWatches()
-                };
+                return orderReceipt(eager ? [request.targetId] : []);
               }
 
               const intrinsicReceipt = await intrinsicObserver?.validate(
@@ -3619,13 +3852,21 @@ function createMinchoViteEnvironmentPlugin(
                     : undefined;
                 }
               );
+              if (
+                (ssrRead && (!current() || !published?.())) ||
+                (optimized &&
+                  !viteOptimizerRequest(optimizer, moduleId)?.published)
+              )
+                return { watchFiles: collectWatches(), authoringId };
+              const files = collectWatches();
               const version = JSON.stringify([
                 key,
                 rootRealpath,
                 config.command,
                 config.mode,
                 sourceHash,
-                intrinsicReceipt?.key
+                intrinsicReceipt?.key,
+                ...optimizedVersions
               ]);
               return {
                 source,
@@ -3641,10 +3882,11 @@ function createMinchoViteEnvironmentPlugin(
                       }) =>
                         view.sourceHash === sourceHash &&
                         view.version === version &&
+                        (!ssrRead || published?.() === true) &&
                         intrinsicReceipt.validate(view.source)
                     }
                   : {}),
-                watchFiles: collectWatches()
+                watchFiles: files
               };
             } catch {
               // No negative result is retained across host requests. The host
@@ -3745,18 +3987,8 @@ function createMinchoViteEnvironmentPlugin(
                 transformResult.parserPlugins
               ))
           ) {
-            const { moduleGraph } = server;
-
-            for (const moduleId of [
-              resolvedCssPath,
-              extractedSidecarModuleId(resolvedCssPath)
-            ]) {
-              const module = moduleGraph.getModuleById(moduleId);
-
-              if (module) {
-                moduleGraph.invalidateModule(module);
-              }
-            }
+            invalidateViteModule(resolvedCssPath);
+            invalidateViteModule(extractedSidecarModuleId(resolvedCssPath));
           }
 
           cssState.registerSidecar(
@@ -3920,7 +4152,10 @@ function createMinchoViteEnvironmentPlugin(
 
         return {
           code: transformedCode,
-          map: map ?? null
+          map: map ?? null,
+          meta: {
+            minchoOrderedStyleInputs: transformResult.orderedStyleInputs ?? []
+          }
         };
       }
 
@@ -4112,6 +4347,30 @@ function createMinchoViteEnvironmentPlugin(
         // Watch transforms may reuse cached owners or leave old files unreachable.
         // Only the completed build graph can distinguish those two cases.
         if (config.command === "build") {
+          for (const owner of this.getModuleIds()) {
+            const info = this.getModuleInfo?.(owner);
+            const inputs: string[] | undefined =
+              info?.meta?.minchoOrderedStyleInputs;
+            if (!inputs?.length) continue;
+            if (!info?.isEntry)
+              throw new Error(
+                `Cannot safely extract ordered style in ${owner}: host did not select the proved entry.`
+              );
+            const allowed = new Set([owner, ...inputs]);
+            for (const id of allowed) {
+              const module = this.getModuleInfo(id);
+              if (
+                !module ||
+                (id !== owner && module.isEntry) ||
+                module.dynamicImporters.length ||
+                module.importers.some((importer) => !allowed.has(importer))
+              ) {
+                throw new Error(
+                  `Cannot safely extract ordered style in ${owner}: additional or unknown importer of ${id}.`
+                );
+              }
+            }
+          }
           const liveOwners = new Set(
             Array.from(this.getModuleIds(), (id) =>
               normalizeStaticCssEvalFileId(id, rootRealpath)
@@ -4535,6 +4794,8 @@ if (import.meta.vitest) {
 
   it.each([
     ".a { color: red; padding: 4px; display: flex; }",
+    ".a { grid-template-columns: repeat(2, minmax(0, 1fr)); }",
+    ".a { grid-auto-rows: fit-content(40px); }",
     ".a { background-image: linear-gradient(red, blue); }",
     ".a { background-image: repeating-radial-gradient(red 0px, blue 5px), none; }",
     "@media (min-width: 1px) { .a { width: calc(100% - 2px); color: rgb(1 2 3); } }"
@@ -4543,6 +4804,8 @@ if (import.meta.vitest) {
   });
   it.each([
     '.a { background: url("./image.svg"); }',
+    ".a { grid-template-rows: repeat(2, var(--track)); }",
+    ".a { color: repeat(2, 1fr); }",
     String.raw`.a { background: u\72l("./image.svg"); }`,
     '@import "./theme.css";',
     '.a { background-image: image-set("./image.svg" 1x); }',
@@ -12177,7 +12440,8 @@ if (import.meta.vitest) {
 
     it("publishes origin-free native text only as an asset-free cache-only module", async () => {
       const integrationModule = await import("@mincho-js/integration");
-      let css = ".plain { color: red; padding: 4px; }";
+      let css =
+        ".plain { color: red; padding: 4px; grid-template-columns: repeat(2, 1fr); }";
       const babel = vi
         .spyOn(integrationModule, "babelTransformSource")
         .mockResolvedValue({

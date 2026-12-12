@@ -142,6 +142,8 @@ export class BuildInputSnapshot {
 }
 
 export interface BuildTransaction {
+  /** Both native phases have only the paired Mincho plugins and the snapshot observer. */
+  readonly onlyMinchoPlugins?: true;
   cssSharingDiagnostics?: {
     record(detail: unknown): void;
 

@@ -57,6 +57,15 @@ export function transformCallExpression(path: NodePath<t.CallExpression>) {
     return;
   }
 
+  publishExtractionCall(path);
+}
+
+/** Publish an invocation after its extraction owner has been proved. */
+export function publishExtractionCall(
+  path: NodePath<t.CallExpression>,
+  bindings: "collect" | "captured" = "collect"
+) {
+  const programParent = path.scope.getProgramParent() as ProgramScope;
   // Creates unique identifier for the CSS
   const nearestIdentifier = getNearestIdentifier(path);
   const identifier = nearestIdentifier
@@ -77,9 +86,10 @@ export function transformCallExpression(path: NodePath<t.CallExpression>) {
   const alias = t.variableDeclaration("var", [
     t.variableDeclarator(importedIdentifier, identifier)
   ]);
-  programParent.minchoData.nodes.push(
-    ...collectExtractionBindings(path, alias)
-  );
+  if (bindings === "collect")
+    programParent.minchoData.nodes.push(
+      ...collectExtractionBindings(path, alias)
+    );
 
   // Creates an export declaration for the CSS
   programParent.minchoData.nodes.push(

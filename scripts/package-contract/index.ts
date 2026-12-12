@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertThemeUiBrowser } from "./browser.js";
+import { assertConsumerBrowser } from "./browser.js";
 import { assertBuildArtifacts } from "./artifacts.js";
 import { installedPackageDirectory } from "./artifact-sources.js";
 import { reportCssSizes } from "./css-sizes.js";
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
         join(consumerRoot, "fixture", "theme-ui-react"),
         true
       );
-      await assertThemeUiBrowser(consumerRoot);
+      await assertConsumerBrowser(consumerRoot, linker);
       await runNode(
         ["fixture/modules/tailwind.mjs"],
         join(consumerRoot, "fixture", "tailwind"),
@@ -219,6 +219,34 @@ async function main(): Promise<void> {
         ["fixture/modules/extraction.mjs"],
         join(consumerRoot, "fixture", "extraction")
       );
+      await runNode(
+        ["fixture/modules/imported-initializer.mjs"],
+        join(consumerRoot, "fixture", "modules")
+      );
+      // Build once and load each condition's CJS in its own stock Node process.
+      if (linker === "npm") {
+        const root = await mkdtemp(
+          join(consumerRoot, "provider-initialization-")
+        );
+        try {
+          for (const action of [
+            "build",
+            "esm",
+            "commonjs",
+            "api",
+            "watch",
+            "client",
+            "ssr-bundled",
+            "ssr-external"
+          ])
+            await runNode(
+              ["fixture/modules/provider-initialization.mjs", action, root],
+              root
+            );
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
       await runNode(
         ["fixture/modules/compiler-execution.mjs"],
         join(consumerRoot, "fixture", "modules")

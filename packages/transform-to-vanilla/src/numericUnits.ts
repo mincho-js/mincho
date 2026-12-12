@@ -1,6 +1,63 @@
-// Keep numeric leaves consistent with vanilla-extract's static CSS serializer.
-// This compiler-only set must never be shipped with the generated runtime helper.
+import type { Properties } from "@mincho-js/csstype";
+
+const ratios = ["aspectRatio", "fontSizeAdjust"] as const;
+
+// Bare-number grammars in @mincho-js/csstype that vanilla-extract 1.21.3
+// pixelifies as scalars. Include the vendor spellings declared by Properties.
+const unitlessPropertiesMissingFromVanilla = new Set<string>([
+  ...ratios,
+  "animation",
+  "glyphOrientationVertical",
+  "hyphenateLimitChars",
+  "mathDepth",
+  "strokeDasharray",
+  "KhtmlBoxFlex",
+  "KhtmlBoxFlexGroup",
+  "KhtmlBoxOrdinalGroup",
+  "KhtmlOpacity",
+  "MozAnimation",
+  "MozAnimationIterationCount",
+  "MozBorderImage",
+  "MozBoxFlex",
+  "MozBoxOrdinalGroup",
+  "MozColumnCount",
+  "MozColumns",
+  "MozForceBrokenImageIcon",
+  "MozOpacity",
+  "MozTabSize",
+  "msFlex",
+  "msFlexPositive",
+  "msHyphenateLimitChars",
+  "msHyphenateLimitLines",
+  "msOrder",
+  "OAnimation",
+  "OAnimationIterationCount",
+  "OBorderImage",
+  "OTabSize",
+  "WebkitAnimation",
+  "WebkitAnimationIterationCount",
+  "WebkitBorderImage",
+  "WebkitBorderImageSlice",
+  "WebkitBoxFlex",
+  "WebkitBoxFlexGroup",
+  "WebkitBoxOrdinalGroup",
+  "WebkitColumnCount",
+  "WebkitColumns",
+  "WebkitFlex",
+  "WebkitFlexGrow",
+  "WebkitFlexShrink",
+  "WebkitInitialLetter",
+  "WebkitMaskBoxImage",
+  "WebkitMaskBoxImageOutset",
+  "WebkitMaskBoxImageSlice",
+  "WebkitMaskBoxImageWidth",
+  "WebkitOrder"
+] satisfies (keyof Properties)[]);
+
+// These properties accept bare numbers when passed through dynamic CSS variables.
+// Compilers use this lookup to emit unit hints for runtime helpers.
 const unitlessProperties = new Set([
+  ...ratios,
   "animationIterationCount",
   "borderImage",
   "borderImageOutset",
@@ -51,4 +108,17 @@ const unitlessProperties = new Set([
 
 export function usesPixelUnits(property: string): boolean {
   return !property.startsWith("--") && !unitlessProperties.has(property);
+}
+
+export function serializeNumber(
+  property: string,
+  value: number,
+  fallback: boolean
+) {
+  if (value === 0) return value;
+  if (unitlessPropertiesMissingFromVanilla.has(property)) {
+    return fallback ? value : String(value);
+  }
+  // Vanilla-extract pixelifies scalar lengths before expanding fallbacks.
+  return fallback && usesPixelUnits(property) ? `${value}px` : value;
 }

@@ -44,6 +44,34 @@ function hasMutation(source: string): boolean {
   return result;
 }
 
+it.each([
+  'function read(value = style) { return value; } read({}).color = "blue";',
+  'function read(value = style) { return value; } read(undefined).color = "blue";',
+  'const safe = {}; function pick(a, b = a) { return b ? (a ? pick(false) : safe) : style; } pick(true,true).color = "blue";',
+  'const safe = {}; function pick(a, b = a) { return b ? (a ? pick(false) : style) : safe; } pick(true,true).color = "blue";'
+])("matches actual alias mutation through a defaulted helper: %s", (call) => {
+  const code = 'const style = {color:"red"};' + call;
+  expect(hasMutation(code)).toBe(
+    runInNewContext(code + ';style.color === "blue"')
+  );
+});
+
+it.each([
+  "read({})",
+  "read({inner:{label:0}})",
+  "const chosen={inner:{label:0}}; read(chosen)",
+  "const chosen={inner:{label:0}}; chosen.inner=undefined; read(chosen)"
+])(
+  "observes a getter only on the selected nested parameter default: %s",
+  (invoke) => {
+    const source = `const style={color:"red"}; function input(o){return {get label(){o.color="blue";return 1}}}
+    function read({inner:{label} = input(style)}) {} ${invoke};`;
+    expect(hasMutation(source)).toBe(
+      runInNewContext(source + ';style.color === "blue"')
+    );
+  }
+);
+
 const mutations = [
   `const holder = { set nested(value) {}, ...{ get nested() { return style; } } }; holder.nested.color = "blue";`,
   `const proto = { getStyle() { return style; }, get nested() { return this.getStyle(); } }; const holder = { __proto__: proto }; holder.nested.color = "blue";`,
@@ -2717,6 +2745,39 @@ describe("css prop alias mutation diagnostics", () => {
         false
       ],
       [
+        "standalone read selects the captured getter",
+        returnedObject + "const holder=make(style); holder.label;",
+        ["getter"],
+        true
+      ],
+      [
+        "standalone data read leaves its sibling getter dormant",
+        returnedObject + "const holder=make(style); holder.data;",
+        [],
+        false
+      ],
+      [
+        "a deferred standalone getter read stays dormant",
+        returnedObject +
+          "const holder=make(style); function later(){holder.label;}",
+        [],
+        false
+      ],
+      [
+        "a called local helper reads the standalone getter",
+        returnedObject +
+          "const holder=make(style); function read(){holder.label;} read();",
+        ["getter"],
+        true
+      ],
+      [
+        "a synchronous callback reads the standalone getter",
+        returnedObject +
+          "const holder=make(style); [0].forEach(() => {holder.label;});",
+        ["getter"],
+        true
+      ],
+      [
         "holding the returned object leaves its getter dormant",
         returnedObject + "const held = make(style);",
         [],
@@ -4022,4 +4083,42 @@ describe("validated primitive module members", () => {
       inspect(`const style = require('factory').defineStyle; ${mutation}`)
     ).toBe("may-mutate");
   });
+});
+
+it.each([
+  ["discarded iterator", "function* read(){holder.label;} read();", "red"],
+  [
+    "resumed iterator",
+    "function* read(){holder.label;} read().next();",
+    "blue"
+  ],
+  ["deleted getter", "delete holder.label;holder.label;", "red"],
+  ["surviving getter", "holder.label;", "blue"],
+  [
+    "conditional deletion",
+    "if (flag) delete holder.label;holder.label;",
+    "blue"
+  ],
+  ["inherited getter", "delete holder.label;holder.label;", "green"],
+  [
+    "restored getter",
+    "delete holder.label;Object.defineProperty(holder,'label',{get(){style.color='blue'}});holder.label;",
+    "blue"
+  ]
+])("observes the actual rule color for a %s", (name, usage, color) => {
+  const source = `const style={color:"red"};const make=rule=>({
+    ${name === "inherited getter" ? '__proto__:{get label(){rule.color="green";return 1}},' : ""}
+    get label(){rule.color="blue";return 2}
+  }); const holder=make(style); ${usage}`;
+  expect(new Function("flag", source + "; return style.color;")(false)).toBe(
+    color
+  );
+  const { options, run } = cssTransform(source, "same-file");
+  if (color === "red") {
+    run();
+    expect(options.result[1]).toMatch(/color: ["']red["']/);
+  } else {
+    expect(run).toThrow();
+    expect(options.result[1]).toBe("");
+  }
 });

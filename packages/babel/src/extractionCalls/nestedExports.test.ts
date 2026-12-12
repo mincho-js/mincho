@@ -3351,6 +3351,54 @@ describe("nested preset extraction exports", () => {
   );
 
   it.each([false, true])(
+    "orders a provider member before a class consumed by deferred cx (registered %s)",
+    (registered) => {
+      const { code, result } = babelTransform(
+        `
+        import { rules, css, cx } from "test-preset";
+        rules.multiple({});
+        export const label = css({});
+        export function view(extra) { return cx(label, extra); }
+      `,
+        {
+          extractCalls: {
+            "test-preset": registered
+              ? ["css", "cx", "rules.multiple"]
+              : ["css", "cx"]
+          }
+        }
+      );
+      const events: string[] = [];
+      let color = "red";
+      const change = () => {
+        events.push("change");
+        color = "blue";
+      };
+      const modules = {
+        "test-preset": {
+          rules: { multiple: change },
+          css: () => {
+            events.push("css");
+            return color;
+          },
+          cx: (label: string, extra: string) => {
+            events.push("cx");
+            return label + " " + extra;
+          }
+        }
+      };
+      const sidecar = executeModule(result[1], modules);
+      expect(events).toEqual(registered ? ["change", "css"] : []);
+      const app = executeModule(code, { ...modules, [result[0]]: sidecar });
+      expect(events).toEqual(["change", "css"]);
+      expect((app.view as (extra: string) => string)("extra")).toBe(
+        "blue extra"
+      );
+      expect(events).toEqual(["change", "css", "cx"]);
+    }
+  );
+
+  it.each([false, true])(
     "extracts preset authoring beside generated className merging with pure functions %s",
     (pureFunctions) => {
       const { code, result } = babelTransform(

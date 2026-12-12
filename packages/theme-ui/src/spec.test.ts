@@ -14,7 +14,8 @@ import {
 } from "@vanilla-extract/css/adapter";
 import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
 
-import { themeSpec, scaleProperties } from "./index.js";
+import type { Breakpoints, Scale, Theme } from "./index.js";
+import { normalizeTheme, themeSpec, scaleProperties } from "./index.js";
 
 const tokens = {
   colors: { primary: "blue", secondary: "purple", muted: "gray" },
@@ -72,6 +73,56 @@ describe("Theme Spec bindings", () => {
       required.css({ zIndex: "unknown" });
     };
     void invalid;
+  });
+
+  it("binds scalar-or-group tokens and skips absent nested values", () => {
+    const [, vars] = theme(tokens);
+    type Color = typeof vars.colors.primary;
+    const bind = (brand: Color | { main: Color }) => {
+      const colors: { brand: typeof brand; missing?: Color } = {
+        brand,
+        missing: undefined
+      };
+      return themeSpec({ colors }).properties.color;
+    };
+    expect(bind(vars.colors.primary).brand).toBe(vars.colors.primary);
+    expect(bind({ main: vars.colors.primary })["brand.main"]).toBe(
+      vars.colors.primary
+    );
+  });
+
+  it("keeps the positions of sparse source scales and breakpoint tuples", () => {
+    const points = ["40em", undefined, "64em"] as const satisfies Breakpoints;
+    const space = [0, undefined, 8] as const satisfies Scale<number>;
+    const source = { space, breakpoints: points } satisfies Theme;
+    expect(normalizeTheme(source).tokens.space).toEqual({ 0: "0px", 2: "8px" });
+    const spec = themeSpec({}, points);
+    expect(spec.conditions).toEqual({
+      sm: { "@media": "screen and (min-width: 40em)" },
+      lg: { "@media": "screen and (min-width: 64em)" }
+    });
+    expectTypeOf<keyof typeof spec.conditions>().toEqualTypeOf<"sm" | "lg">();
+    const definition = defineRules(spec);
+    expect(definition.css.raw({ _lg: { width: 12 } })).toEqual({
+      "@media": { "screen and (min-width: 64em)": { width: 12 } }
+    });
+    const invalid = () =>
+      // @ts-expect-error No condition exists at the missing position.
+      definition.css({ _md: { width: 12 } });
+    void invalid;
+  });
+
+  it("exposes optional breakpoint tuple positions only when present", () => {
+    const bind = (points: readonly [string, string?]) =>
+      themeSpec({}, points).conditions;
+    expect(bind(["40em"]).md).toBeUndefined();
+    const conditions = bind(["40em", "52em"]);
+    expect(conditions.md).toEqual({ "@media": "screen and (min-width: 52em)" });
+    expectTypeOf(conditions.sm).toEqualTypeOf<{ "@media": string }>();
+    expectTypeOf(conditions.md).toEqualTypeOf<
+      { "@media": string } | undefined
+    >();
+    expectTypeOf<Extract<"lg", keyof typeof conditions>>().toBeNever();
   });
 
   it("retains array aliases and bounds fixed tuple indices", () => {
@@ -240,26 +291,29 @@ describe("Theme Spec bindings", () => {
     });
   });
 
-  it("uses named responsive conditions and preserves complete media queries", () => {
-    const [, vars] = theme(tokens);
-    const definition = defineRules(
-      themeSpec(vars, {
-        wide: "@media (min-width: 56em) and (orientation: landscape)"
-      })
-    );
-    expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
-      "@media": {
-        "(min-width: 56em) and (orientation: landscape)": {
-          paddingLeft: vars.space[2],
-          paddingRight: vars.space[2]
+  it.each(["@media ", "@media", "@MEDIA"])(
+    "uses named responsive conditions and preserves complete media queries (%s)",
+    (prefix) => {
+      const [, vars] = theme(tokens);
+      const definition = defineRules(
+        themeSpec(vars, {
+          wide: `${prefix}(min-width: 56em) and (orientation: landscape)`
+        })
+      );
+      expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
+        "@media": {
+          "(min-width: 56em) and (orientation: landscape)": {
+            paddingLeft: vars.space[2],
+            paddingRight: vars.space[2]
+          }
         }
-      }
-    });
+      });
 
-    expect(() => themeSpec(vars, { blank: " " })).toThrow(
-      "Empty Theme UI breakpoint"
-    );
-  });
+      expect(() => themeSpec(vars, { blank: " " })).toThrow(
+        "Empty Theme UI breakpoint"
+      );
+    }
+  );
 
   it("distinguishes length breakpoints from unprefixed media conditions", () => {
     const [, vars] = theme(tokens);

@@ -1,3 +1,4 @@
+import { executeModule } from "./testUtils/executeModule.js";
 import { prepareModuleSourceFixture } from "./testUtils/moduleSourceFixture.js";
 import {
   mkdirSync,
@@ -12,9 +13,9 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { transformSync } from "@babel/core";
 import { mincho$ } from "@mincho-js/css";
-import { transformSync as transformModule } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { analyzeExtractCalls } from "./extractionCalls/analysis.js";
+import { isExtractionCall } from "./extractionCalls/index.js";
 import { minchoBabelPlugin } from "./index.js";
 import { styledComponentPlugin } from "./styled.js";
 import { babelTransform } from "./testUtils/plugin.js";
@@ -52,24 +53,6 @@ function fixture(files: Record<string, string>) {
       );
     }
   };
-}
-
-function executeModule(source: string, modules: Record<string, unknown>) {
-  const { code } = transformModule(source, { format: "cjs" });
-  const module = { exports: {} as Record<string, unknown> };
-
-  new Function("require", "exports", "module", code)(
-    (specifier: string) => {
-      if (!(specifier in modules))
-        throw new Error(`Unexpected module: ${specifier}`);
-
-      return modules[specifier];
-    },
-    module.exports,
-    module
-  );
-
-  return module.exports;
 }
 
 describe("dynamic array receiver selections", () => {
@@ -1989,6 +1972,232 @@ describe("extractCalls configuration", () => {
     }
   );
 
+  it("publishes the captured require before both registered factory calls", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./import.cjs";
+        const cjs = require("./require.cjs");
+        export const imported = make();
+        export const required = cjs.make();`,
+      "import.cjs": 'exports.make = () => "red";',
+      "require.cjs": 'exports.make = () => "blue";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./import.cjs": ["make"],
+      "./require.cjs": ["make"]
+    });
+    const events: string[] = [];
+    const modules = {
+      "./import.cjs": {
+        make() {
+          events.push("imported call");
+          return "red";
+        }
+      },
+      get "./require.cjs"() {
+        events.push("require");
+        return {
+          make() {
+            events.push("required call");
+            return "blue";
+          }
+        };
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values }))
+    ).toMatchObject({
+      imported: "red",
+      required: "blue"
+    });
+    expect(events).toEqual(["require", "imported call", "required call"]);
+  });
+
+  const mixedCssSource = `import { css as importedCss } from "esm-preset";
+    const { css: requiredCss } = require("cjs-preset");
+    export const imported = importedCss({ color: "blue" });
+    export const required = requiredCss({ color: "orange" });`;
+  const mixedCssOptions = (source: string) => ({
+    preparedExtractCalls: prepareModuleSourceFixture(
+      source,
+      {
+        "esm-preset": "export const css = makeCss();",
+        "cjs-preset": "exports.css = makeCss();"
+      },
+      { "esm-preset": ["css"], "cjs-preset": ["css"] }
+    )
+  });
+
+  it("publishes the destructured require and its getter before both CSS calls", () => {
+    const {
+      code,
+      result: [sidecar, source]
+    } = babelTransform(mixedCssSource, mixedCssOptions(mixedCssSource));
+    const events: string[] = [];
+    const modules = {
+      "esm-preset": {
+        css(rule: { color: string }) {
+          events.push("imported " + rule.color);
+          return rule.color;
+        }
+      },
+      get "cjs-preset"() {
+        events.push("load");
+        return {
+          get css() {
+            events.push("read");
+            return (rule: { color: string }) => {
+              events.push("required " + rule.color);
+              return rule.color;
+            };
+          }
+        };
+      }
+    };
+    const expected = executeModule(mixedCssSource, modules);
+    const ordered = ["load", "read", "imported blue", "required orange"];
+    expect(events).toEqual(ordered);
+    events.length = 0;
+    const published = executeModule(source, modules);
+    expect(events).toEqual(ordered);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: published }))
+    ).toEqual(expected);
+    expect(events).toEqual(ordered);
+  });
+
+  it.each([
+    ["earlier effect", "const { css", "observe(); const { css"],
+    [
+      "another static dependency",
+      "const { css",
+      'import "effects"; const { css'
+    ],
+    [
+      "load boundary",
+      "export const imported",
+      "observe(); export const imported"
+    ],
+    [
+      "call boundary",
+      "export const required",
+      "observe(); export const required"
+    ],
+    ["extra use", '"orange" });', '"orange" }); observe(requiredCss);'],
+    ["default", "css: requiredCss", "css: requiredCss = fallback()"],
+    ["computed key", "css: requiredCss", '["css"]: requiredCss'],
+    ["extra read", "css: requiredCss", "css: requiredCss, other"],
+    ["opaque loader", 'require("cjs-preset")', "require(choosePreset())"],
+    ["opaque import argument", 'color: "blue"', "color: observe()"],
+    ["opaque require argument", 'color: "orange"', "color: observe()"]
+  ])(
+    "declines a destructured require publication with %s",
+    (_case, from, to) => {
+      const source = mixedCssSource.replace(from, to);
+      const program = parseModuleProgram("/fixture/entry.ts", source);
+      (program.scope as ProgramScope).minchoData = {
+        cssFile: "entry.css.ts",
+        imports: new Map(),
+        nodes: [],
+        bindings: [],
+        extractCalls: mixedCssOptions(source).preparedExtractCalls
+      };
+      const decisions: boolean[] = [];
+      program.traverse({
+        CallExpression(call) {
+          const callee = call.get("callee");
+          if (
+            callee.isIdentifier({ name: "importedCss" }) ||
+            callee.isIdentifier({ name: "requiredCss" })
+          )
+            decisions.push(isExtractionCall(callee, false));
+        }
+      });
+      expect(decisions).toEqual([false, false]);
+    }
+  );
+
+  it.each([
+    [
+      "import",
+      'import { make } from "./factory.cjs"; export const value = make();'
+    ],
+    [
+      "require",
+      'const cjs = require("./factory.cjs"); export const value = cjs.make();'
+    ]
+  ])("publishes the single %s factory call", (_kind, entry) => {
+    const project = fixture({
+      "entry.js": entry,
+      "factory.cjs": 'exports.make = () => "ready";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"]
+    });
+    const modules = { "./factory.cjs": { make: () => "ready" } };
+    const values = executeModule(source, modules);
+    expect(Object.values(values)).toContain("ready");
+    expect(executeModule(code, { ...modules, [sidecar]: values }).value).toBe(
+      "ready"
+    );
+  });
+
+  it("keeps an unowned loader and its following invocation in authored order", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./factory.cjs";
+        const unused = require("./other.cjs");
+        export const value = make();`,
+      "factory.cjs": 'exports.make = () => "ready";',
+      "other.cjs": 'exports.make = () => "other";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"],
+      "./other.cjs": ["make"]
+    });
+    let loaded = false;
+    const modules = {
+      "./factory.cjs": { make: () => (loaded ? "after load" : "before load") },
+      get "./other.cjs"() {
+        loaded = true;
+        return {};
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(loaded).toBe(false);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values })).value
+    ).toBe("after load");
+  });
+
+  it.each([
+    ["escaped receiver", "observe(cjs);", /Escaped CommonJS namespace/],
+    ["unknown prefix", "observe();", /Unproven provider invocation order/]
+  ] as const)(
+    "rejects a mixed publication with an %s",
+    (_name, prefix, diagnostic) => {
+      const project = fixture({
+        "entry.js": `import { make } from "./factory.cjs";
+        const cjs = require("./factory.cjs");
+        ${prefix}
+        export const imported = make();
+        export const required = cjs.make();`,
+        "factory.cjs": 'exports.make = () => "red";'
+      });
+      expect(() =>
+        project.transform("entry.js", { "./factory.cjs": ["make"] })
+      ).toThrow(diagnostic);
+    }
+  );
+
   it.each(["import", "require"])(
     "checks mixed %s mutations conservatively even for independent entries",
     (kind) => {
@@ -3904,5 +4113,81 @@ it.each([
     expect(
       step.value.exportOrigins?.[selected]?.stableNamedBindings ?? []
     ).toEqual(stable ? ["step"] : []);
+  }
+);
+
+it.each(["write()", "write?.()", "absent?.()"])(
+  "observes installed writer order and receiver identity for %s",
+  (invocation) => {
+    const source = `import {system} from "./reader"; import {write, absent} from "effects";
+      ${invocation}; export const cls=system.css();`;
+    const reader =
+      'import {cell} from "./state";export const system={css(){return cell.color}}';
+    const files = {
+      "/fixture/reader.ts": reader,
+      "/fixture/state.ts": 'export const cell={color:"red"}',
+      "/fixture/node_modules/effects/index.js":
+        'import {cell} from "./state";export const absent=undefined;export function write(){cell.color="blue"}'
+    };
+    const extractCalls = { "./reader": ["system.css"] };
+    const flow = analyzeExtractCalls({
+      source,
+      extractCalls,
+      root: "/fixture",
+      filename: "/fixture/entry.ts"
+    });
+    let step = flow.next();
+    while (!step.done) {
+      const req = step.value;
+      const id =
+        req.kind === "resolve"
+          ? {
+              "./reader": "/fixture/reader.ts",
+              "./state": "/fixture/state.ts",
+              effects: "/fixture/node_modules/effects/index.js"
+            }[req.source]
+          : undefined;
+      step = flow.next(
+        req.kind === "load"
+          ? (files[req.id as keyof typeof files] ?? null)
+          : (id ?? null)
+      );
+    }
+    const { code, result } = babelTransform(source, {
+      preparedExtractCalls: step.value
+    });
+    const events: string[] = [];
+    function realm(phase: string) {
+      let color = "red";
+      const system = {
+        css() {
+          expect(this).toBe(system);
+          events.push(phase + " css");
+          return color;
+        }
+      };
+      return {
+        "./reader": { system },
+        effects: {
+          absent: undefined,
+          write() {
+            events.push(phase + " write");
+            color = "blue";
+          }
+        }
+      };
+    }
+    const writes = invocation !== "absent?.()";
+    const expected = writes ? ["app write", "app css"] : ["app css"];
+    expect(executeModule(source, realm("app")).cls).toBe(
+      writes ? "blue" : "red"
+    );
+    expect(events).toEqual(expected);
+    events.length = 0;
+    const sheet = executeModule(result[1], realm("build"));
+    expect(
+      executeModule(code, { ...realm("app"), [result[0]]: sheet }).cls
+    ).toBe(writes ? "blue" : "red");
+    expect(events).toEqual(expected);
   }
 );

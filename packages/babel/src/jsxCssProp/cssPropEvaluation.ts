@@ -2,6 +2,16 @@ import type { NodePath } from "@babel/core";
 import { types as t } from "@babel/core";
 import type { Scope } from "@babel/traverse";
 import { isNestedCssObjectKey } from "../cssProperty.js";
+import { describeArgumentPrimitiveInvocation } from "../extractionCalls/primitiveInvocation.js";
+import { suppliedParameterDefaults } from "./sidecarFunctionSafety.js";
+import { runtimeParameterOffset } from "../extractionCalls/evaluation.js";
+import { createModuleGraph } from "../moduleGraph.js";
+import { collectRuntimeSourceEvidence } from "../optimizations/runtimeSourceReference.js";
+import {
+  createStaticExpressionBudget,
+  evaluateStaticExpression,
+  StaticExpressionDeopt
+} from "../optimizations/staticExpression.js";
 import { unwrapTransparentCssRuleExpression } from "../staticCssEval/candidates.js";
 import type { PartialEvalDeoptTaxonomyEntry } from "../staticCssEval/deopt.js";
 import { PARTIAL_EVAL_DEOPT_TAXONOMY } from "../staticCssEval/deopt.js";
@@ -35,6 +45,8 @@ import {
   unsupportedFunctionCssValueErrorMessage
 } from "./constants.js";
 import {
+  classifyDynamicCssVariableCall,
+  collectDirectDynamicCssVariableRule,
   createDynamicCssVariableDeclarationBranchExpression,
   getDirectReferenceRootIdentifier,
   getDynamicCssVariableRule,
@@ -281,6 +293,135 @@ export function getCssPropDynamicCssVariableRule(options: {
   });
 }
 
+/** The whole rule deopts on its render-time sibling. Try the closed-expression
+ * interpreter on direct declaration calls, keeping every other evaluation in place. */
+export function getMixedCssPropRule(
+  path: NodePath<t.ObjectExpression>,
+  program: NodePath<t.Program>,
+  ownerFile: string
+): { expression: t.ObjectExpression; rule: DynamicCssVariableRule } | null {
+  const properties = path.get("properties");
+  if (
+    program.node.sourceType !== "module" ||
+    properties.length < 2 ||
+    !properties.every((p) => p.isObjectProperty() && !p.node.computed)
+  )
+    return null;
+
+  const candidates = properties.flatMap((property, index) => {
+    if (!property.isObjectProperty()) return [];
+    const name = getStaticObjectPropertyKeyName(property.node.key);
+    const value = property.get("value");
+    if (
+      !name ||
+      isNestedCssObjectKey(name) ||
+      !value.isCallExpression() ||
+      !t.isIdentifier(value.node.callee)
+    )
+      return [];
+    const binding = value.scope.getBinding(value.node.callee.name);
+    if (
+      !binding?.constant ||
+      !binding.path.isFunctionDeclaration() ||
+      binding.scope !== program.scope ||
+      runtimeParameterOffset(binding.path.node.params) !== 0
+    )
+      return [];
+    return [{ index, value, binding, fn: binding.path }];
+  });
+  if (!candidates.length) return null;
+  const evidence = collectRuntimeSourceEvidence(program);
+  if (!evidence.bindingsCurrent || evidence.hasGlobalEval) return null;
+
+  const expression = t.cloneNode(path.node);
+  const budget = createStaticExpressionBudget();
+  const renderCalls = new Map<t.CallExpression, t.Expression>();
+  let folded = false;
+  for (const { index, value, binding, fn } of candidates) {
+    if (evidence.mayHaveUnmodeledShadow(value.scope, binding.identifier.name))
+      continue;
+    const property = expression.properties[index];
+    if (!t.isObjectProperty(property) || !t.isCallExpression(property.value))
+      continue;
+    const call = property.value;
+    if (
+      value.node.arguments.every(
+        (arg) =>
+          t.isExpression(arg) &&
+          (isStaticCssPrimitiveExpression(arg) ||
+            (t.isIdentifier(arg) &&
+              !value.scope.getBinding(arg.name) &&
+              !evidence.mayHaveUnmodeledShadow(value.scope, arg.name)))
+      )
+    ) {
+      // The interpreter also knows the value of unbound undefined. Other
+      // unbound reads deopt, and lexical inputs stay at the authored site.
+      const graph = createModuleGraph({
+        nativeArrayIteration: false,
+        onResolveBinding(_module, resolved) {
+          if (resolved !== binding) throw new StaticExpressionDeopt();
+        }
+      });
+      const owner = { id: ownerFile, program };
+      graph.modules.set(ownerFile, owner);
+      try {
+        const previousCalls = budget.calls;
+        const evaluation = evaluateStaticExpression(
+          graph,
+          owner,
+          value,
+          budget
+        );
+        let result = evaluation.next();
+        while (!result.done) result = evaluation.next(null);
+        if (
+          budget.calls === previousCalls + 1 &&
+          isStaticCssPrimitiveExpression(result.value)
+        ) {
+          property.value = result.value;
+          folded = true;
+        }
+        continue;
+      } catch (error) {
+        if (!(error instanceof StaticExpressionDeopt)) throw error;
+        // A deopt leaves the authored invocation available for render.
+      }
+    }
+
+    // Replay eligibility alone says nothing about the returned CSS value.
+    // Keep the exact call only if it returns a supplied CSS primitive.
+    const skipped = suppliedParameterDefaults(fn.node, value.node.arguments);
+    if (!skipped.size) continue;
+    const result = describeArgumentPrimitiveInvocation(fn, {
+      skippedDefaults: skipped,
+      source: evidence
+    });
+    const actual = result && value.node.arguments[result.index];
+    if (
+      t.isExpression(actual) &&
+      isStaticCssPrimitiveExpression(actual) &&
+      classifyDynamicCssVariableCall({
+        expression: value.node,
+        scope: value.scope
+      }) === "sidecar"
+    )
+      renderCalls.set(call, actual);
+  }
+  if (renderCalls.size) {
+    const rule = collectDirectDynamicCssVariableRule({
+      expression,
+      scope: path.scope,
+      renderCalls
+    });
+    // An independently dynamic declaration keeps this rule at render time.
+    if (rule && rule.fragment.leaves.length > renderCalls.size)
+      return { expression, rule };
+  }
+  if (!folded) return null;
+  const rule = getDynamicCssVariableRule({ expression, scope: path.scope });
+  return rule ? { expression, rule } : null;
+}
+
 function getCssPropStaticEvalExpression(
   result: CssPropPartialEvalPolicyResult
 ): t.Expression {
@@ -383,65 +524,8 @@ function preserveObjectDynamicLeafValues(
   const properties: t.ObjectExpression["properties"] = [];
   let reducedIndex = 0;
 
-  for (
-    let rawIndex = 0;
-    rawIndex < rawExpression.properties.length;
-    rawIndex += 1
-  ) {
-    const rawProperty = rawExpression.properties[rawIndex];
-
+  for (const rawProperty of rawExpression.properties) {
     if (!rawProperty) {
-      continue;
-    }
-
-    if (t.isSpreadElement(rawProperty)) {
-      const nextRawKey = getNextRawObjectPropertyKeyName(
-        rawExpression.properties,
-        rawIndex + 1
-      );
-
-      if (!nextRawKey) {
-        const spreadPropertyCount = Math.max(
-          0,
-          reducedExpression.properties.length -
-            reducedIndex -
-            countRemainingRawObjectProperties(
-              rawExpression.properties,
-              rawIndex + 1
-            )
-        );
-
-        for (let index = 0; index < spreadPropertyCount; index += 1) {
-          const reducedProperty = reducedExpression.properties[reducedIndex];
-
-          if (reducedProperty) {
-            properties.push(t.cloneNode(reducedProperty));
-          }
-
-          reducedIndex += 1;
-        }
-
-        continue;
-      }
-
-      while (reducedIndex < reducedExpression.properties.length) {
-        const reducedProperty = reducedExpression.properties[reducedIndex];
-
-        if (
-          reducedProperty &&
-          t.isObjectProperty(reducedProperty) &&
-          getStaticObjectPropertyKeyName(reducedProperty.key) === nextRawKey
-        ) {
-          break;
-        }
-
-        if (reducedProperty) {
-          properties.push(t.cloneNode(reducedProperty));
-        }
-
-        reducedIndex += 1;
-      }
-
       continue;
     }
 
@@ -560,38 +644,6 @@ function preserveArrayDynamicLeafValues(
   }
 
   return t.arrayExpression(elements);
-}
-
-function getNextRawObjectPropertyKeyName(
-  properties: t.ObjectExpression["properties"],
-  startIndex: number
-): string | null {
-  for (let index = startIndex; index < properties.length; index += 1) {
-    const property = properties[index];
-
-    if (property && t.isObjectProperty(property) && !property.computed) {
-      return getStaticObjectPropertyKeyName(property.key);
-    }
-  }
-
-  return null;
-}
-
-function countRemainingRawObjectProperties(
-  properties: t.ObjectExpression["properties"],
-  startIndex: number
-): number {
-  let count = 0;
-
-  for (let index = startIndex; index < properties.length; index += 1) {
-    const property = properties[index];
-
-    if (property && !t.isSpreadElement(property)) {
-      count += 1;
-    }
-  }
-
-  return count;
 }
 
 function countRemainingRawArrayElements(

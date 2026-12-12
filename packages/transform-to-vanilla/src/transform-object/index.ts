@@ -1,6 +1,7 @@
 import { keyframes, fontFace } from "@vanilla-extract/css";
 import { setFileScope } from "@vanilla-extract/css/fileScope";
 import type { Properties } from "@mincho-js/csstype";
+import { serializeNumber } from "../numericUnits.js";
 import {
   createNestedObject,
   createPathSetter,
@@ -39,7 +40,10 @@ import {
   mergeToSpace
 } from "../transform-values/merge-values.js";
 import { simplyImportant } from "../transform-values/simply-important.js";
-import { replacePropertyReference } from "../transform-values/property-reference.js";
+import {
+  replacePropertyReference,
+  type ReferenceValue
+} from "../transform-values/property-reference.js";
 import { isUppercase } from "../utils/string.js";
 import { isEmptyObject, mergeObject } from "../utils/object.js";
 import type {
@@ -351,68 +355,52 @@ function transformValueStyle(
     isMergeSymbol ? removeMergeSymbol(key) : key
   );
 
-  if (typeof value === "object") {
-    if (Array.isArray(value)) {
-      transformArrayValue(
-        key,
-        value,
-        isMergeToComma,
-        isMergeToSpace,
-        transformedKey,
-        context
-      );
-    } else {
-      transformObjectValue(key, value, transformedKey, context);
-    }
-  } else {
-    context.result[transformedKey] = transformCommonValue(value, context);
+  if (typeof value === "object" && !Array.isArray(value)) {
+    transformObjectValue(key, value, transformedKey, context);
+    return;
   }
+
+  const declaration = Array.isArray(value)
+    ? transformArrayValue(key, value, isMergeToComma, isMergeToSpace)
+    : value;
+  const resolved = replacePropertyReference(declaration, context);
+  context.result[transformedKey] = serializeDeclarationValue(
+    transformedKey,
+    resolved
+  );
 }
 
 // == Utils ====================================================================
-function transformArrayValue<T>(
+function transformArrayValue(
   key: string,
-  values: T[],
+  values: CSSRuleExistValue[],
   isMergeToComma: boolean,
-  isMergeToSpace: boolean,
-  transformedKey: string,
-  context: TransformContext
+  isMergeToSpace: boolean
 ) {
-  // Make to string
+  // Anonymous keyframes and font faces supply names to lists and fallbacks.
   const resolvedAnonymous = values.map((value) => {
     if (typeof value === "object") {
       return Array.isArray(value)
         ? value.map((fallbackValue) =>
             transformArrayAnonymousValue(key, fallbackValue)
           )
-        : transformArrayAnonymousValue(key, value as CSSRuleValue);
+        : transformArrayAnonymousValue(key, value);
     }
     return value;
   });
 
-  const transformed = isMergeToComma
-    ? mergeToComma(resolvedAnonymous as string[])
-    : isMergeToSpace
-      ? mergeToSpace(resolvedAnonymous as string[])
-      : resolvedAnonymous;
-
-  if (Array.isArray(transformed)) {
-    context.result[transformedKey] = transformed.map((value) =>
-      // @ts-expect-error: error ts2590: expression produces a union type that is too complex to represent
-      transformCommonValue(value, context)
-    );
-  } else {
-    context.result[transformedKey] = transformCommonValue(transformed, context);
-  }
+  if (isMergeToComma) return mergeToComma(resolvedAnonymous as string[]);
+  if (isMergeToSpace) return mergeToSpace(resolvedAnonymous as string[]);
+  return resolvedAnonymous;
 }
 
-function transformArrayAnonymousValue(key: string, value: CSSRuleValue) {
+function transformArrayAnonymousValue(key: string, value: CSSRuleExistValue) {
   return typeof value === "object" ? transformAnonymous(key, value) : value;
 }
 
 function transformObjectValue(
   key: string,
-  value: CSSRuleValue,
+  value: CSSRuleExistValue,
   transformedKey: string,
   context: TransformContext
 ) {
@@ -429,7 +417,7 @@ function transformObjectValue(
   }
 }
 
-function transformAnonymous(key: string, value: CSSRuleValue) {
+function transformAnonymous(key: string, value: CSSRuleExistValue) {
   const { isAnimationName, isFontFamily } = anonymousKeyInfo(key);
 
   if (isAnimationName) {
@@ -443,12 +431,20 @@ function transformAnonymous(key: string, value: CSSRuleValue) {
   return value;
 }
 
-function transformCommonValue(value: CSSRuleValue, context: TransformContext) {
+function serializeDeclarationValue(
+  property: string,
+  value: ReferenceValue,
+  fallback = false
+): VanillaStyleRuleValue {
+  if (Array.isArray(value)) {
+    return value.flatMap((item) =>
+      serializeDeclarationValue(property, item, true)
+    );
+  }
+  if (typeof value === "number")
+    return serializeNumber(property, value, fallback);
   if (typeof value === "string") {
-    const result = replacePropertyReference(value, context);
-    return typeof result === "string"
-      ? simplyImportant(replaceCSSVar(result))
-      : result;
+    return simplyImportant(replaceCSSVar(value));
   }
   return value;
 }
@@ -1438,7 +1434,7 @@ if (import.meta.vitest) {
                 paddingBlockEnd: 3,
                 paddingRight: "20px",
                 paddingLeft: 10,
-                paddingInlineStart: [10, "20px"],
+                paddingInlineStart: ["10px", "20px"],
                 paddingInlineEnd: ["16px", "1rem"]
               }
             }

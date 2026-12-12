@@ -5,6 +5,37 @@ import type { NormalizedTokens } from "./normalize.js";
 import type { Theme } from "./schema.js";
 
 describe("normalized scales", () => {
+  it("omits undefined entries and keeps values supplied by a color mode", () => {
+    const normalize = (gap: number | undefined) =>
+      normalizeTheme({
+        space: Object.assign([0], {
+          group: { unused: undefined, gap, steps: [0, undefined, 4] as const }
+        }),
+        colors: {
+          palette: { unused: undefined, accent: undefined },
+          modes: {
+            dark: { palette: { accent: "gold" } },
+            dim: { palette: { accent: undefined } }
+          }
+        }
+      });
+    const { tokens, modes } = normalize(undefined);
+
+    expect(tokens.space.group).toStrictEqual({ steps: { 0: "0px", 2: "4px" } });
+    expect(normalize(2).tokens.space.group.gap).toBe("2px");
+    expect(tokens.colors.palette).toStrictEqual({ accent: "initial" });
+    expect(modes.dark.colors.palette).toStrictEqual({ accent: "gold" });
+    expect(modes.dim.colors.palette).toStrictEqual({ accent: "initial" });
+    expectTypeOf(tokens.space.group).toEqualTypeOf<{
+      gap?: string;
+      steps: { 0: string; 2: string };
+    }>();
+    expectTypeOf<
+      keyof typeof tokens.colors.palette
+    >().toEqualTypeOf<"accent">();
+    expectTypeOf(tokens.colors.palette.accent).toEqualTypeOf<string>();
+  });
+
   it("replaces defaults separately for each source-union alternative", () => {
     type Spaced = { space: readonly [1, 2] };
     type Colored = {

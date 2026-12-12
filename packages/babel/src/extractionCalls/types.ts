@@ -12,6 +12,24 @@ export type SourceInvocationResult =
   | { readonly kind: "argument"; readonly index: number };
 
 export interface PreparedExtractCalls {
+  readonly flatProviderOrder?: {
+    readonly importedStyle?: import("./importedStyle.js").ImportedStyle;
+    readonly providers: Readonly<
+      Record<
+        string,
+        Readonly<
+          Record<
+            string,
+            "ordinary" | "build-only" | "literal-style" | "runtime-reader"
+          >
+        >
+      >
+    >;
+    readonly inertImports: Readonly<Record<string, readonly string[]>>;
+    readonly inertRequires: readonly string[];
+    readonly importsChanged: boolean;
+  };
+  readonly providerPrefix?: import("./providerPrefix.js").ProviderPrefix;
   /** Final loaded-graph snapshot, never a per-export intrinsic approval. */
   readonly arrayMapIntrinsics?: {
     readonly intact: boolean;
@@ -46,6 +64,10 @@ export interface PreparedExtractCalls {
         readonly esModule: boolean;
         /** Stable producer binding only. The value and its properties may mutate. */
         readonly stableNamedBindings?: readonly string[];
+        /** Initialized direct ESM exports usable when crossing an owner prefix. */
+        readonly prefixBindings?: Readonly<
+          Record<string, "primitive" | "inert-call">
+        >;
         readonly unknownExports?: readonly string[];
         /** Known allocation, but properties/captures may reach another owner. */
         readonly unknownContents?: readonly string[];
@@ -83,6 +105,8 @@ export interface PreparedExtractCalls {
 }
 
 export interface ExtractCallsAnalysisOptions {
+  readonly importsChanged?: boolean;
+  readonly providerRoot?: "closed" | "open" | "entry";
   readonly extractCalls: ExtractCalls;
   readonly root: string;
   readonly filename: string;
@@ -104,7 +128,14 @@ export type ExtractCallsAnalysis = Generator<
   import("../moduleGraph.js").ModuleGraphResponse
 >;
 
+/** A known build-only invocation cannot fall back to a runtime call. */
+export class UnsupportedProviderOrder extends Error {}
+
 export class ExtractCallsError extends Error {
+  get requiresDiagnostic() {
+    return this.cause instanceof UnsupportedProviderOrder;
+  }
+
   readonly dependencies: readonly string[];
 
   constructor(

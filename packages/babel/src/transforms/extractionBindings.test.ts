@@ -417,6 +417,166 @@ describe("selected compound CommonJS declarators", () => {
   );
 });
 
+describe("ESM own data writes before css", () => {
+  it.each([
+    [
+      "spread argument",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "{ ...rule }"
+    ],
+    [
+      "member argument",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "{ color: rule.color }"
+    ],
+    [
+      "deferred field read",
+      'const rule = { color: "red" }; rule.color = "blue";',
+      0,
+      "rule"
+    ],
+    ["direct literal", 'const rule = { color: "blue" };', 0],
+    [
+      "derived literal",
+      'const base = { color: "red" }, rule = { ...base, color: "blue" };',
+      0
+    ],
+    ["standalone effect", 'mark(); const rule = { color: "blue" };', 1],
+    [
+      "compound initializer",
+      'const rule = { color: "red" }, changed = (rule.color = "blue"); mark();',
+      1
+    ],
+    [
+      "standalone write",
+      'const rule = { color: "red" }; mark(); rule.color = "blue";',
+      1
+    ],
+    [
+      "two snapshots",
+      'const rule = { color: "red" }; export const first = css(rule); rule.color = "blue";',
+      0,
+      "rule",
+      "red"
+    ],
+    [
+      "spread then member snapshots",
+      'const rule = { color: "red" }; export const first = css({ ...rule }); rule.color = "blue";',
+      0,
+      "{ color: rule.color }",
+      "red"
+    ],
+    [
+      "successive writes",
+      'const rule = { color: "red" }, changed = (rule.color = "green"); rule.color = "blue";',
+      0
+    ]
+  ] as const)(
+    "links the exported class to the authored rule for %s",
+    (label, setup, marks, argument = "rule", firstColor?: string) => {
+      const source = `import { css } from "@mincho-js/css";
+      ${setup}
+      export const color = rule.color;
+      export const cls = css(${argument});
+      ${label === "deferred field read" ? "export function current() { return rule.color; }" : ""}`;
+      const run = (transform: boolean) => {
+        const rules = new Map<string, object>();
+        const mark = vi.fn();
+        const modules = new Map<string, unknown>([["@mincho-js/css", { css }]]);
+        const execute = (code: string) => {
+          const app = {
+            exports: {} as {
+              color: string;
+              cls: string;
+              first?: string;
+              current?: () => string;
+            }
+          };
+          new Function(
+            "module",
+            "exports",
+            "require",
+            "mark",
+            compileModule(code, { format: "cjs" }).code
+          )(app, app.exports, (id: string) => modules.get(id), mark);
+          return app.exports;
+        };
+        setAdapter({
+          appendCss(block) {
+            if (block.type === "local")
+              rules.set(block.selector, { ...block.rule });
+          },
+          registerClassName() {},
+          registerComposition() {},
+          markCompositionUsed() {},
+          onEndFileScope() {},
+          getIdentOption: () => "short"
+        });
+        setFileScope("rule.css.ts", "esm-data-writes");
+        let code = source;
+        let native: ReturnType<typeof execute> | undefined;
+        try {
+          if (transform) {
+            const transformed = babelTransform(source);
+            modules.set(transformed.result[0], execute(transformed.result[1]));
+            code = transformed.code;
+          } else native = execute(source);
+        } finally {
+          endFileScope();
+          removeAdapter();
+        }
+        const app = native ?? execute(code);
+        if (label === "deferred field read")
+          expect(app.current?.()).toBe("blue");
+        return {
+          color: app.color,
+          cls: rules.get(app.cls),
+          first: app.first && rules.get(app.first),
+          ruleCount: rules.size,
+          marks: mark.mock.calls.length
+        };
+      };
+      const authored = run(false);
+      expect(authored).toEqual({
+        color: "blue",
+        cls: { color: "blue" },
+        first: firstColor && { color: firstColor },
+        ruleCount: firstColor ? 2 : 1,
+        marks
+      });
+      expect(run(true)).toEqual(authored);
+    }
+  );
+
+  it.each([
+    [
+      '{ get color() { return "red"; }, set color(value) {} }',
+      "",
+      'rule.color = "blue"'
+    ],
+    ['{ other: "red" }', "", 'rule.color = "blue"'],
+    ["{ __proto__: { set color(value) {} } }", "", 'rule.color = "blue"'],
+    ['{ color: "red" }', "", 'rule[key] = "blue"'],
+    ['{ color: "red" }', "", "rule.color = getColor()"],
+    ['{ color: "red" }', "saved = keep(rule),", 'rule.color = "blue"'],
+    ['{ color: "red" }', "alias = rule,", 'rule.color = "blue"']
+  ])(
+    "declines an unproved compound write for %s %s %s",
+    (initial, gap, write) => {
+      expect(() =>
+        babelTransform(`import { css } from "@mincho-js/css";
+          const key = "color";
+          function getColor() { return "blue"; }
+          function keep(value) { return value; }
+          const rule = ${initial}, ${gap} changed = (${write});
+          export const cls = css(rule);`)
+      ).toThrow(/Cannot extract/);
+    }
+  );
+});
+
 describe("closed try initializers consumed by finally", () => {
   it("extracts the actual guaranteed preceding native var value", () => {
     const code =

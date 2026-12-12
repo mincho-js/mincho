@@ -16,7 +16,11 @@ import * as vanillaFileScope from "@vanilla-extract/css/fileScope";
 import { addFileScope } from "@vanilla-extract/integration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { compile } from "./compile.js";
-import { resolvedImportPlugin } from "./compileResolution.js";
+import {
+  compilationResolutionOptions,
+  createCompileResolutionObserver,
+  resolvedImportPlugin
+} from "./compileResolution.js";
 import { typescriptPresetPath } from "./babelPreset.js";
 import { CompilationCache } from "./compilationCache.js";
 
@@ -49,6 +53,37 @@ async function scopePackageDirectory(root: string, installed: boolean) {
   if (installed) await fs.mkdir(dir, { recursive: true });
   return dir;
 }
+
+it.skipIf(process.platform === "win32")(
+  "watches the real file selected alongside injected define inputs",
+  async () => {
+    const { root } = await fixture();
+    const real = join(root, "<define:PALETTE>");
+    const unread = join(root, "<define:UNUSED>");
+    await Promise.all([
+      fs.writeFile(real, 'export default "teal"'),
+      fs.writeFile(unread, 'export default "pink"')
+    ]);
+    const filePath = join(root, "entry.js");
+    const result = await compile({
+      cwd: root,
+      filePath,
+      originalPath: filePath,
+      resolverCache: new Map(),
+      contents:
+        'import color from "./<define:PALETTE>"; export const colors = [color, PALETTE.accent];',
+      define: { PALETTE: '{"accent":"navy"}', UNUSED: "[]" }
+    });
+    expect(result.watchFiles).toContain(real);
+    expect(result.watchFiles).not.toContain(unread);
+    const mod = { exports: {} };
+    runInNewContext(result.source, {
+      module: mod,
+      require: createRequire(join(process.cwd(), "package.json"))
+    });
+    expect(mod.exports).toMatchObject({ colors: ["teal", "navy"] });
+  }
+);
 
 describe("caller loaders in child compilation", () => {
   it.each([false, true])(
@@ -175,27 +210,26 @@ describe("caller loaders in child compilation", () => {
       const root = await fs.mkdtemp(join(cacheDir, "esm-file-scope-"));
       roots.push(root);
       const filePath = join(root, "entry.ts");
+      const api = "@vanilla-extract/css/fileScope";
+      const target = createRequire(filePath).resolve(api);
       await fs.writeFile(
         join(root, "helper.ts"),
         `import { hasFileScope } from "@vanilla-extract/css/fileScope";
-      export function dependencyHasScope() { return hasFileScope(); }`
+      import { globalStyle } from "@vanilla-extract/css";
+      export function dependencyHasScope() { return hasFileScope(); }
+      export function paint(color) { globalStyle(".shared-scope", { color }); }`
       );
       const result = await compile({
         cwd: root,
         filePath,
         originalPath: filePath,
         resolverCache: new Map(),
-        resolvedImports: mapped
-          ? {
-              "@vanilla-extract/css/fileScope": createRequire(filePath).resolve(
-                "@vanilla-extract/css/fileScope"
-              )
-            }
-          : undefined,
+        resolvedImports: mapped ? { [api]: target } : undefined,
         contents: `
         import { hasFileScope } from "@vanilla-extract/css/fileScope";
-        import { dependencyHasScope } from "./helper";
+        import { dependencyHasScope, paint } from "./helper";
         export const scoped = () => [hasFileScope(), dependencyHasScope()];
+        export const paintScoped = () => paint(hasFileScope() ? "teal" : "red");
       `,
         esbuild: {
           ...esbuild,
@@ -209,20 +243,35 @@ describe("caller loaders in child compilation", () => {
             })
         }
       });
+      if (mapped) expect(result.source).toContain(pathToFileURL(target).href);
       await fs.writeFile(join(root, "output.mjs"), result.source);
       const runner = join(root, "verify.mjs");
       await fs.writeFile(
         runner,
-        `import { scoped } from "./output.mjs";
+        `import { scoped, paintScoped } from "./output.mjs";
        import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
+       import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
+       import { transformCss } from "@vanilla-extract/css/transformCss";
        const closed = scoped();
+       const cssObjs = [];
+       export const scopes = [];
+       setAdapter({ appendCss(rule, scope) { cssObjs.push(rule); scopes.push(scope); },
+         onEndFileScope() {}, getIdentOption() { return "short"; } });
        setFileScope("shared.css.ts", "esm-fixture");
-       try { process.stdout.write(JSON.stringify([closed, scoped()])); }
-       finally { endFileScope(); }`
+       export let open;
+       try { open = scoped(); paintScoped(); } finally { endFileScope(); removeAdapter(); }
+       export const after = scoped();
+       export const css = transformCss({ cssObjs, localClassNames: [],
+         composedClassLists: [], usedCompositions: [] }).join("");
+       export { closed };`
       );
-      expect(
-        execFileSync(process.execPath, [runner], { encoding: "utf8" })
-      ).toBe("[[false,false],[true,true]]");
+      expect(createRequire(filePath)(runner)).toMatchObject({
+        closed: [false, false],
+        open: [true, true],
+        after: [false, false],
+        scopes: [{ filePath: "shared.css.ts", packageName: "esm-fixture" }],
+        css: expect.stringMatching(/[.]shared-scope\s*\{\s*color:\s*teal;/)
+      });
     }
   );
 
@@ -524,18 +573,22 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
-  async function publicScopeFixture(disk: string, installed = false) {
+  async function publicScopeFixture(
+    disk: string,
+    installed = false,
+    file = "scope.mjs"
+  ) {
     const { root } = await fixture();
     const spec = "@vanilla-extract/css/fileScope";
     const filePath = join(root, "entry.js");
     const dir = await scopePackageDirectory(root, installed);
-    const target = join(dir, "scope.mjs");
+    const target = join(dir, file);
     await fs.writeFile(
       join(dir, "package.json"),
       JSON.stringify({
         name: "@vanilla-extract/css",
         exports: {
-          "./fileScope": { import: "./scope.mjs", require: "./scope.cjs" }
+          "./fileScope": { import: "./" + file, require: "./scope.cjs" }
         }
       })
     );
@@ -939,6 +992,128 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
+  it.each([
+    {
+      name: "SDK pure call",
+      file: "paint.mjs",
+      disk: 'const palette = { color: "red" }; Object.assign(palette, { color: "blue" }); export const color = palette.color;',
+      read: "scope.color",
+      transform: { pure: ["Object.assign"] },
+      ordinary: "blue",
+      configured: "red"
+    },
+    {
+      name: "mangled CommonJS property",
+      file: "palette.cjs",
+      disk: 'exports.tone_ = "blue";',
+      read: "scope.tone_",
+      transform: { mangleProps: /_$/ },
+      ordinary: "blue",
+      configured: "blue"
+    },
+    {
+      name: "mangled ESM object property",
+      file: "palette.mjs",
+      disk: 'export const palette = { tone_: "blue" };',
+      read: "scope.palette.tone_",
+      transform: { mangleProps: /_$/ },
+      ordinary: "blue",
+      configured: "blue"
+    },
+    {
+      name: "child banner binding",
+      file: "paint.mjs",
+      disk: 'export function paint(useTheme) { return useTheme ? THEME : "default-blue"; }',
+      read: 'scope.paint(typeof THEME !== "undefined")',
+      transform: { banner: { js: 'const THEME = "banner-blue";' } },
+      ordinary: "default-blue",
+      configured: "banner-blue"
+    },
+    {
+      name: "child banner initialization effect",
+      file: "tone.mjs",
+      disk: `export const color = globalThis.__minchoTestMappedBannerTone ?? "default-blue";
+        delete globalThis.__minchoTestMappedBannerTone;`,
+      read: "scope.color",
+      transform: {
+        banner: {
+          js: 'globalThis.__minchoTestMappedBannerTone = "banner-blue";'
+        }
+      },
+      ordinary: "default-blue",
+      configured: "banner-blue"
+    }
+  ])("shares a $name across the mapped script boundary", async (row) => {
+    const contents = `import * as scope from "@vanilla-extract/css/fileScope";
+      export const color = ${row.read};
+      export const css = ".swatch { color: " + color + "; }";`;
+    for (const enabled of [false, true]) {
+      // Give each configuration a fresh native module initialization.
+      const { options, target } = await publicScopeFixture(
+        row.disk,
+        false,
+        row.file
+      );
+      const transform = enabled ? row.transform : {};
+      const color = enabled ? row.configured : row.ordinary;
+      const check = async (source: string, label: string) => {
+        const output = join(options.cwd, label + ".mjs");
+        await fs.writeFile(
+          output,
+          'import {createRequire} from "node:module"; const require = createRequire(import.meta.url);\n' +
+            source
+        );
+        expect(createRequire(options.filePath)(output), label).toMatchObject({
+          color,
+          css: `.swatch { color: ${color}; }`
+        });
+      };
+      const stock = await esbuild.build({
+        stdin: { contents, resolveDir: options.cwd },
+        platform: "node",
+        format: "esm",
+        bundle: true,
+        write: false,
+        ...transform
+      });
+      await check(stock.outputFiles[0].text, "stock-" + enabled);
+      const selected = await compile({
+        ...options,
+        contents,
+        plugins: [
+          {
+            name: "child-options",
+            setup(build) {
+              Object.assign(build.initialOptions, transform);
+            }
+          }
+        ]
+      });
+      expect(selected.watchFiles).toContain(target);
+      await check(selected.source, "mincho-" + enabled);
+      expect(selected.source.includes(pathToFileURL(target).href)).toBe(
+        !enabled
+      );
+
+      const observer = createCompileResolutionObserver(options);
+      const sdk = await esbuild.build({
+        ...compilationResolutionOptions(options),
+        stdin: {
+          contents,
+          resolveDir: options.cwd,
+          sourcefile: options.filePath
+        },
+        bundle: true,
+        metafile: true,
+        write: false,
+        ...transform,
+        plugins: [observer.plugin, ...resolvedImportPlugin(options)]
+      });
+      await check(sdk.outputFiles![0]!.text, "sdk-" + enabled);
+      expect(!!observer.finish(sdk.metafile)).toBe(!enabled);
+    }
+  });
+
   it("leaves nested package externals with the physical ESM output issuer", async () => {
     const api = "@vanilla-extract/css/fileScope";
     const token = "fixture-tone";
@@ -1097,6 +1272,110 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
+  it.each([true, false])(
+    "respects leaf call annotations in mapped styles (ignore %s)",
+    async (ignoreAnnotations) => {
+      const { options } = await publicScopeFixture(
+        'export { color } from "./palette.mjs";'
+      );
+      await fs.writeFile(
+        join(options.cwd, "palette.mjs"),
+        'const paint = { tone: "red" }; /* @__PURE__ */ Object.assign(paint, { tone: "blue" }); export const color = paint.tone;'
+      );
+      const contents =
+        'export { color } from "@vanilla-extract/css/fileScope";';
+      const stock = await esbuild.build({
+        stdin: { contents, resolveDir: options.cwd },
+        bundle: true,
+        write: false,
+        platform: "node",
+        format: "esm",
+        ignoreAnnotations
+      });
+      const selected = await compile({
+        ...options,
+        contents,
+        esbuild: {
+          ...esbuild,
+          build: (o) => esbuild.build({ ...o, ignoreAnnotations })
+        }
+      });
+      const color = ignoreAnnotations ? "blue" : "red";
+      for (const [name, source] of [
+        ["stock", stock.outputFiles[0].text],
+        ["mapped", selected.source]
+      ]) {
+        const file = join(options.cwd, name + ".mjs");
+        await fs.writeFile(
+          file,
+          'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);\n' +
+            source
+        );
+        expect(createRequire(options.filePath)(file).color, name).toBe(color);
+      }
+    }
+  );
+
+  it("rechecks a kept or discarded CommonJS initializer in a mapped scope", async () => {
+    const { options, target } = await publicScopeFixture(
+      `module.exports = require("./palette.cjs");
+       module.exports.hasFileScope = () => false;
+       module.exports.setFileScope = module.exports.endFileScope = () => {};`,
+      false,
+      "scope.cjs"
+    );
+    const api = "@vanilla-extract/css/fileScope";
+    expect(createRequire(options.filePath).resolve(api)).toBe(target);
+    useCacheFixtureCwd(options.cwd);
+    const cache = new CompilationCache(),
+      leaf = join(options.cwd, "palette.cjs");
+    cache.configure({ type: "memory" }, options.cwd, "mapped-call");
+    const contents = `export {color} from "${api}";`;
+    const output = join(options.cwd, "output.mjs");
+    const builds = countNativeBuilds();
+    async function read(source: string) {
+      await fs.writeFile(
+        output,
+        'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);\n' +
+          source
+      );
+      const { stdout } = await promisify(execFile)(process.execPath, [
+        "-e",
+        'require("node:fs").writeSync(1, require(process.argv[1]).color());',
+        output
+      ]);
+      return stdout;
+    }
+    for (const kept of [true, false, true]) {
+      await fs.writeFile(
+        leaf,
+        `const palette = { color: "red" };
+        const painted = /*#__PURE__*/ Object.assign(palette, { color: "blue" });
+        function readPainted() { return painted.color; }
+        exports.color = ${kept ? "readPainted" : "() => palette.color"};`
+      );
+      const stock = await esbuild.build({
+        stdin: { contents, resolveDir: options.cwd },
+        platform: "node",
+        format: "esm",
+        bundle: true,
+        write: false
+      });
+      const expected = kept ? "blue" : "red";
+      expect(await read(stock.outputFiles[0].text)).toBe(expected);
+      const before = builds.mock.calls.length;
+      for (let i = 0; i < 2; i++) {
+        cache.begin();
+        const result = await compile({ ...options, contents, cache });
+        await cache.end();
+        expect(result.watchFiles).toContain(leaf);
+        expect(result.source.includes(pathToFileURL(target).href)).toBe(kept);
+        expect(await read(result.source)).toBe(expected);
+      }
+      expect(builds.mock.calls.length - before).toBe(1);
+    }
+  });
+
   it.each(["omit", "ignore", "effectful"] as const)(
     "honors selected leaf side effects in the mapped graph (%s)",
     async (mode) => {
@@ -1213,55 +1492,68 @@ describe("caller loaders in child compilation", () => {
     );
   });
 
-  it.skipIf(
-    !process.allowedNodeEnvironmentFlags.has("--experimental-default-type")
+  it.each(
+    [
+      {
+        flag: "--experimental-default-type=module",
+        scope: 'import "./dep.js"; export const tone=globalThis.observedTone;',
+        files: {
+          "dep.js": 'globalThis.observedTone=require("./value.cjs");',
+          "value.cjs": 'module.exports="green";'
+        }
+      },
+      {
+        flag: "--no-experimental-require-module",
+        scope: 'import tone from "./bridge.cjs"; export {tone};',
+        files: {
+          "bridge.cjs": 'module.exports=require("./paint.mjs").default;',
+          "paint.mjs": 'export default "green";'
+        }
+      },
+      {
+        flag: "--no-experimental-detect-module",
+        scope: 'export {default as tone} from "./untyped.js";',
+        files: { "untyped.js": 'export default "green";' }
+      }
+    ].filter((row) =>
+      process.allowedNodeEnvironmentFlags.has(row.flag.split("=")[0])
+    )
   )(
-    "runs free require in the child when launched with the module default",
-    async () => {
-      const { options, target } = await publicScopeFixture(
-        'import "./dep.js"; export const tone=globalThis.observedTone;'
-      );
+    "runs mapped modules under the active Node loader ($flag)",
+    async ({ flag, scope, files }) => {
+      const { options, target } = await publicScopeFixture(scope);
+      for (const [name, contents] of Object.entries(files))
+        await fs.writeFile(join(options.cwd, name), contents);
+      const output = join(options.cwd, "compiled.mjs");
+      const runner = join(options.cwd, "compile.cjs");
       await fs.writeFile(
-        join(options.cwd, "dep.js"),
-        'globalThis.observedTone=require("./value.cjs");'
-      );
-      await fs.writeFile(
-        join(options.cwd, "value.cjs"),
-        'module.exports="green";'
-      );
-      const flags = ["--experimental-default-type=module"];
-      const file = join(options.cwd, "compiled.mjs");
-      const launcher = join(options.cwd, "compile.cjs");
-      await fs.writeFile(
-        launcher,
+        runner,
         `
-      const {compile}=require(${JSON.stringify(join(process.cwd(), "dist/cjs/index.cjs"))});
-      compile({...JSON.parse(process.argv[2]),resolverCache:new Map()}).then(r=>{
-        require("node:fs").writeFileSync(${JSON.stringify(file)},'import {createRequire} from "node:module";const require=createRequire(import.meta.url);\\n'+r.source);
-      }).catch(e=>{console.error(e);process.exitCode=1;});
-    `
+        const {compile} = require(${JSON.stringify(join(process.cwd(), "dist/cjs/index.cjs"))});
+        compile({...JSON.parse(process.argv[2]),resolverCache:new Map()}).then(result =>
+          require("node:fs").writeFileSync(${JSON.stringify(output)}, 'import {createRequire} from "node:module";const require=createRequire(import.meta.url);\\n'+result.source)
+        ).catch(e=>{console.error(e);process.exitCode=1;});
+      `
       );
-      execFileSync(process.execPath, [
-        ...flags,
-        launcher,
+      await promisify(execFile)(process.execPath, [
+        flag,
+        runner,
         JSON.stringify({
           ...options,
           contents: 'export {tone} from "@vanilla-extract/css/fileScope";'
         })
       ]);
-      const evaluate = (f: string) =>
-        execFileSync(
-          process.execPath,
-          [
-            ...flags,
-            "--input-type=module",
-            "-e",
-            `import(${JSON.stringify(pathToFileURL(f).href)}).then(m=>process.stdout.write(m.tone)).catch(e=>process.stdout.write(e.name))`
-          ],
-          { env: { ...process.env, NODE_OPTIONS: "" }, encoding: "utf8" }
-        );
-      expect(evaluate(target)).toBe("ReferenceError");
-      expect(evaluate(file)).toBe("green");
+      // Execute the emitted module in a clean host with the same loader policy.
+      const check = `import {strict as assert} from "node:assert";
+        await assert.rejects(import(${JSON.stringify(pathToFileURL(target).href)}));
+        assert.equal((await import(${JSON.stringify(pathToFileURL(output).href)})).tone, "green");`;
+      await promisify(execFile)(
+        process.execPath,
+        [flag, "--input-type=module", "-e", check],
+        {
+          env: { ...process.env, NODE_OPTIONS: "" }
+        }
+      );
     }
   );
   it("checks launch authority again on a retained native mapping", async () => {
@@ -1998,6 +2290,78 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
+  it("watches a higher-priority bare CommonJS subpath in the mapped graph", async () => {
+    const { options, target } = await publicScopeFixture(
+      'import color from "./paint.cjs"; export {color};'
+    );
+    const pkg = join(options.cwd, "node_modules", "palette");
+    await fs.mkdir(pkg, { recursive: true });
+    await fs.writeFile(join(pkg, "package.json"), '{"name":"palette"}');
+    await fs.writeFile(join(pkg, "tone.json"), '"red"');
+    await fs.writeFile(
+      join(options.cwd, "paint.cjs"),
+      'module.exports=require("palette/tone")'
+    );
+    await fs.writeFile(
+      options.filePath,
+      'export {color} from "@vanilla-extract/css/fileScope";'
+    );
+    useCacheFixtureCwd(options.cwd);
+    const cache = new CompilationCache();
+    const counter = countNativeBuilds();
+    const compileOptions = {
+      ...options,
+      cache,
+      contents: await fs.readFile(options.filePath, "utf8")
+    };
+    const first = await compile(compileOptions);
+    const watches = [...(first.watchDirs ?? [])];
+    expect(watches).toContain(pkg);
+    first.watchDirs!.length = 0;
+    const warm = await compile(compileOptions);
+    expect(counter).toHaveBeenCalledTimes(1);
+    expect(warm.watchDirs).toEqual(watches);
+    const emitted: string[] = [];
+    const child = await esbuild.context({
+      absWorkingDir: options.cwd,
+      entryPoints: [options.filePath],
+      platform: "node",
+      format: "esm",
+      bundle: true,
+      write: false,
+      plugins: [
+        ...resolvedImportPlugin(options),
+        {
+          name: "observe-output",
+          setup(build) {
+            build.onEnd((result) => {
+              if (!result.errors.length)
+                emitted.push(result.outputFiles![0].text);
+            });
+          }
+        }
+      ]
+    });
+    const preferred = join(pkg, "tone.ts");
+    try {
+      await child.watch();
+      await vi.waitFor(() =>
+        expect(emitted.at(-1)).toContain(pathToFileURL(target).href)
+      );
+      await fs.writeFile(preferred, 'export = "blue";');
+      await vi.waitFor(() => expect(emitted.at(-1)).toContain('"blue"'), {
+        timeout: 3000
+      });
+      await fs.unlink(preferred);
+      await vi.waitFor(
+        () => expect(emitted.at(-1)).toContain(pathToFileURL(target).href),
+        { timeout: 3000 }
+      );
+    } finally {
+      await child.dispose();
+    }
+  });
+
   it("rebuilds the selected local CommonJS link and directory winner", async () => {
     const { options, target } = await publicScopeFixture(
       'import color from "./nested.cjs";export {color};'
@@ -2283,6 +2647,40 @@ describe("caller loaders in child compilation", () => {
     }
   );
 
+  it.each([
+    { target: "es2020" },
+    { supported: { "import-attributes": false } },
+    { target: "es2020", supported: { "import-attributes": true } }
+  ])(
+    "executes the emitted attributed public mapping (%j)",
+    async (transform) => {
+      const { options } = await publicScopeFixture(
+        '{"color":"blue"}',
+        false,
+        "tone.json"
+      );
+      const contents =
+        'import palette from "@vanilla-extract/css/fileScope" with {type:"json"}; export const css=".box { color: "+palette.color+"; }";';
+      const result = await compile({
+        ...options,
+        contents,
+        plugins: [
+          {
+            name: "output-syntax",
+            setup(build) {
+              Object.assign(build.initialOptions, transform);
+            }
+          }
+        ]
+      });
+      const output = join(options.cwd, "compiled.mjs");
+      await fs.writeFile(output, result.source);
+      expect(createRequire(options.filePath)(output).css).toBe(
+        ".box { color: blue; }"
+      );
+    }
+  );
+
   it.each(["native", "mixed"] as const)(
     "interprets each local JSON edge in the %s graph",
     async (mode) => {
@@ -2363,7 +2761,7 @@ describe("caller loaders in child compilation", () => {
       (async()=>{
         const output=[];
         for(const {options,mode,entry,leaf} of rows){
-          const direct=mode==="direct",owned=direct||mode==="owned";
+          const direct=mode.startsWith("direct"),owned=mode==="direct"||mode==="owned";
           let reads=0;
           const {source,watchFiles}=await compile({...options,resolverCache:new Map(),
             ...(owned&&{async readFileBytes(file){if(file===leaf){reads++;return Buffer.from("reader-blue")}return fs.readFile(file)}}),
@@ -2381,7 +2779,7 @@ describe("caller loaders in child compilation", () => {
           output.push({mode,value:compiled.value,external,same:external?compiled.scope===await import(url):null,
             bytes:bytes?[bytes instanceof Uint8Array,Array.from(bytes)]:null,reads,watched:watchFiles.includes(leaf),css});
         }
-        console.log(JSON.stringify(output));
+        await fs.writeFile(process.argv[4], JSON.stringify(output));
       })().catch(error=>{console.error(error);process.exitCode=1});
     `
     );
@@ -2393,11 +2791,11 @@ describe("caller loaders in child compilation", () => {
       for (const mode of [
         "text",
         "mixed",
-        ...(native ? ["owned", "direct"] : [])
+        ...(native ? ["owned", "direct", "direct-unowned"] : [])
       ]) {
         const { options, target } = await publicScopeFixture("");
         const leaf = join(options.cwd, "tone.txt"),
-          direct = mode === "direct";
+          direct = mode.startsWith("direct");
         await fs.writeFile(leaf, "native-blue");
         await fs.writeFile(
           target,
@@ -2427,12 +2825,13 @@ describe("caller loaders in child compilation", () => {
       const env = { ...process.env };
       if (native)
         env.NODE_OPTIONS = [env.NODE_OPTIONS, flag].filter(Boolean).join(" ");
-      const { stdout } = await promisify(execFile)(
+      const receipt = join(root, `result-${native}.json`);
+      await promisify(execFile)(
         process.execPath,
-        [runner, JSON.stringify(rows), native ? "native" : "ordinary"],
+        [runner, JSON.stringify(rows), native ? "native" : "ordinary", receipt],
         { env }
       );
-      const results = JSON.parse(stdout);
+      const results = JSON.parse(await fs.readFile(receipt, "utf8"));
       expect(results).toHaveLength(rows.length);
       for (const [i, { mode }] of rows.entries()) {
         const owned = mode === "owned" || mode === "direct",

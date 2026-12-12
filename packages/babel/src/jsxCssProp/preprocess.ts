@@ -39,6 +39,7 @@ import {
   getCssPropShapeBranchExpression,
   getCssPropShapeExpression,
   getCssPropSidecarHoistabilityRoute,
+  getMixedCssPropRule,
   getStaticCssEvalOwnerFile,
   routeCssPropLowering,
   throwHardPartialEvalDeoptIfNeeded
@@ -422,7 +423,7 @@ function analyzeOpeningElement(
     partialEvalResult
   );
 
-  const cssShapeExpression = getCssPropShapeExpression(partialEvalResult);
+  let cssShapeExpression = getCssPropShapeExpression(partialEvalResult);
   if (
     jsxCssPropImportSource(state.opts.jsxCssProp) === cssModuleName &&
     state.opts.optimize?.runtimeCodegen === true &&
@@ -453,11 +454,40 @@ function analyzeOpeningElement(
     scope: openingElementPath.scope
   });
 
-  const dynamicCssVariableRule = getCssPropDynamicCssVariableRule({
+  let dynamicCssVariableRule = getCssPropDynamicCssVariableRule({
     expression: cssShapeBranchExpression,
     partialEvalResult,
     scope: openingElementPath.scope
   });
+
+  let sidecarHoistability = dynamicCssVariableRule
+    ? ({ kind: "not-candidate" } satisfies CssPropSidecarHoistability)
+    : getCssPropSidecarHoistabilityRoute({
+        partialEvalResult,
+        scope: openingElementPath.scope
+      });
+  const authored = valuePath?.isJSXExpressionContainer()
+    ? valuePath.get("expression")
+    : undefined;
+  if (
+    sidecarHoistability.kind === "unsafe" &&
+    !cssShapeBranchExpression &&
+    partialEvalResult.policy.dynamicLeaves.cssVariables &&
+    jsxCssPropImportSource(state.opts.jsxCssProp) === cssModuleName &&
+    authored?.isObjectExpression() &&
+    authored.node === cssExpression
+  ) {
+    const mixed = getMixedCssPropRule(
+      authored,
+      programPath,
+      getStaticCssEvalOwnerFile(state)
+    );
+    if (mixed) {
+      cssShapeExpression = mixed.expression;
+      dynamicCssVariableRule = mixed.rule;
+      sidecarHoistability = { kind: "not-candidate" };
+    }
+  }
 
   // Token resolvers may transform both the property and its value. Lowering a
   // runtime token directly to a raw CSS variable would bypass that contract.
@@ -469,13 +499,6 @@ function analyzeOpeningElement(
       "Mincho JSX css prop with a custom importSource requires static token values. " +
         "Select complete static style branches, or use React style for runtime values."
     );
-
-  const sidecarHoistability = dynamicCssVariableRule
-    ? ({ kind: "not-candidate" } satisfies CssPropSidecarHoistability)
-    : getCssPropSidecarHoistabilityRoute({
-        partialEvalResult,
-        scope: openingElementPath.scope
-      });
 
   if (dynamicCssVariableRule && styleAttributes.length > 1) {
     throw openingElementPath.buildCodeFrameError(duplicateStyleErrorMessage);

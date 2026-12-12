@@ -2410,6 +2410,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "explicit-tsconfig-caller-tsx-loader",
+    "file": "packages/integration/src/test/tsxView.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\"",
+    "count": 1,
+    "reason": "The caller supplies view.tsx with esbuild's built-in TSX loader so the watch fixture can compare JSX factory changes against a stock esbuild build.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "external-babel-config-rendered-style",
     "file": "packages/integration/src/compileCache.test.ts",
     "type": "warning",
@@ -2424,7 +2434,7 @@
     "file": "packages/integration/src/compileCache.ts",
     "type": "warning",
     "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
-    "source": "if (directory.split(sep).includes(\"node_modules\")) return files;",
+    "source": "else if (!root.directory.split(sep).includes(\"node_modules\")) {",
     "count": 1,
     "reason": "esbuild skips project JSX settings inside the physical node_modules installation. The directory boundary limits which tsconfig inputs can guard publication.",
     "expires": "2026-12-31"
@@ -2647,6 +2657,226 @@
     "source": "const root = \"/fixture/node_modules/preset\";",
     "count": 1,
     "reason": "The simulated host returns an installed package ID so this fixture exercises external module classification and checks only the selected named export. It performs no package filesystem lookup.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-native-provider-order-package-fixture",
+    "file": "packages/babel/src/extraction.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "resolution === \"relative\" ? stage : join(stage, \"node_modules\", preset);",
+    "count": 1,
+    "reason": "Each build and application stage creates its own native package layout and resolves both the preset and its effects subpath to compare packaged and relative ESM initialization order.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-native-live-cx-tsx-fixture",
+    "file": "packages/babel/src/jsxCssProp/runtimeLiveCx.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "The ESM renderer fixture uses esbuild's built-in TSX loader, not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-binding-order-jsx-loader",
+    "file": "packages/babel/src/extractionCalls/providerOrderBindings.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "transformSync(code, { loader: \"jsx\", jsx: \"automatic\" }).code,",
+    "count": 1,
+    "reason": "The test executes the transformed view with esbuild’s built-in JSX parser and automatic JSX runtime to verify the registration order.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-child-tsconfig-installed-settings",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"settings\");",
+    "count": 1,
+    "reason": "The temporary consumer installs a settings package to exercise esbuild’s directory and conditional-export tsconfig selections and invalidate the cache when the selected config changes.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-mapped-cjs-subpath-watch",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(options.cwd, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "The fixture installs palette beside its CommonJS issuer so adding and removing tone.ts changes the native selection for palette/tone and triggers a rebuild.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-commonjs-client-optimizer-cache",
+    "file": "packages/vite/src/commonJsClient.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "cacheDir: join(root, \"node_modules/.vite\"),",
+    "count": 1,
+    "reason": "The test gives Vite a writable cache directory under its temporary root and checks the optimized dependency URL served from that directory.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-linked-disabled-package-fixture",
+    "file": "packages/esbuild/src/linkedStyles.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "? join(packageRoot, \"node_modules\", \"linked-host\")",
+    "count": 1,
+    "reason": "The disabled-file case links a real installed package into the app so stock esbuild’s browser mapping and the emitted class can be compared across browser and Node builds.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-browser-selection-probe-empty-loader",
+    "file": "packages/esbuild/src/plugin.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "b.onLoad({ filter: /.*/ }, () => ({ contents: \"\", loader: \"empty\" }));",
+    "count": 1,
+    "reason": "The native resolution probe uses esbuild’s built-in empty loader to record the selected edge in its metafile without reading the target source.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-disabled-file-loader-ownership",
+    "file": "packages/esbuild/src/plugin.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "(selected.path.includes(\"node_modules\") ||",
+    "count": 1,
+    "reason": "The host has already resolved this file. Its installation path and the include filter determine whether Mincho’s script loader handles it or esbuild supplies the native empty module.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-owned-installed-entry",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "originalPath.split(sep).includes(\"node_modules\");",
+    "count": 1,
+    "reason": "The compiler checks the segments of the supplied entry path to give the host ownership of installed inputs and their source selection.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-default-empty-module-js-loader",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "? { contents: \"export default {}\", loader: \"js\" }",
+    "count": 1,
+    "reason": "The child compiler uses esbuild’s JavaScript loader for the default-export stub selected by Vite for a disabled browser module.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-native-empty-module-loader",
+    "file": "packages/integration/src/compile.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": ": { contents: \"\", loader: \"empty\" };",
+    "count": 1,
+    "reason": "The child compiler uses esbuild’s built-in empty loader to reproduce the native disabled module’s exports.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-dual-condition-lexer-fixture",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"lexer\");",
+    "count": 1,
+    "reason": "The standalone compiler test installs one package with distinct import and require files and verifies both module identities and both watched inputs.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-host-selected-palette-fixture",
+    "file": "packages/integration/src/compileWatch.property.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(cwd, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "The fixture installs palette with package imports and a browser mapping to compare the native host’s selected source and watch files with the child compiler’s.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-linked-conditional-token-fixture",
+    "file": "packages/vite/src/viteRuntime.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(paletteRoot, \"node_modules\", name);",
+    "count": 1,
+    "reason": "The linked palette imports a physical package with browser and Node entries to compare the host-selected value with the color in emitted CSS.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "vite-linked-ssr-external-wrapper-fixture",
+    "file": "packages/vite/src/viteRuntime.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const external = join(paletteRoot, \"node_modules\", wrapper);",
+    "count": 1,
+    "reason": "The SSR fixture installs a sibling external CommonJS wrapper so Node resolves its token dependency independently of Vite’s bundled edge.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-prefix-installed-id",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const base = \"/app/node_modules/provider\";",
+    "count": 1,
+    "reason": "The simulated source provider returns installed-package IDs to exercise prefix ownership while the test supplies the module sources itself.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-application-manifest-boundary",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (dir.endsWith(\"/node_modules\")) return false;",
+    "count": 1,
+    "reason": "The package-name walk stops at the installation boundary so an enclosing consumer manifest cannot identify the selected CSS implementation.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-provider-manifest-watch-boundary",
+    "file": "packages/babel/src/extractionCalls/providerPrefix.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "if (dir.endsWith(\"/node_modules\")) break;",
+    "count": 1,
+    "reason": "The dependency walk records manifests for an observed provider file and stops before collecting manifests from the enclosing consumer.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-provider-order-installed-fixture",
+    "file": "packages/esbuild/src/registeredOrder.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const modules = join(root, \"node_modules\");",
+    "count": 1,
+    "reason": "The fixture installs a provider and an application CSS implementation to execute the selected method and check its receiver, side effects, and thrown value.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "esbuild-provider-order-onload-js",
+    "file": "packages/esbuild/src/registeredOrder.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"js\"",
+    "count": 1,
+    "reason": "The test’s onLoad callback returns JavaScript with esbuild’s built-in js loader to verify the diagnostic when the application supplies different palette code.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-registered-order-tsx-loader",
+    "file": "packages/integration/src/test/registeredOrder.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: \"tsx\",",
+    "count": 1,
+    "reason": "The registration fixture runs the build and application graphs separately using esbuild’s TSX parser and its explicit React.createElement JSX factory.",
     "expires": "2026-12-31"
   }
 ]

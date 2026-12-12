@@ -75,7 +75,8 @@ function collectDynamicCssVariableRule(options: {
   return null;
 }
 
-function collectDirectDynamicCssVariableRule(options: {
+export function collectDirectDynamicCssVariableRule(options: {
+  readonly renderCalls?: ReadonlyMap<t.CallExpression, t.Expression>;
   readonly expression: t.ObjectExpression | t.ArrayExpression;
   readonly scope: NodePath<t.JSXOpeningElement>["scope"];
 }): DynamicCssVariableDirectRule | null {
@@ -83,7 +84,8 @@ function collectDirectDynamicCssVariableRule(options: {
     ? collectDynamicCssVariableObjectExpression({
         expression: options.expression,
         declarationName: null,
-        scope: options.scope
+        scope: options.scope,
+        renderCalls: options.renderCalls
       })
     : collectDynamicCssVariableArrayExpression({
         expression: options.expression,
@@ -96,6 +98,7 @@ function collectDirectDynamicCssVariableRule(options: {
 
   return {
     kind: "direct",
+    renderCalls: options.renderCalls,
     fragment: {
       kind: "static-fragment",
       expression: result.expression,
@@ -185,6 +188,7 @@ type DynamicCssVariableArrayWalkResult = {
 };
 
 function collectDynamicCssVariableObjectExpression(options: {
+  readonly renderCalls?: ReadonlyMap<t.CallExpression, t.Expression>;
   readonly expression: t.ObjectExpression;
   readonly declarationName: string | null;
   readonly consumption?: "self" | "condition" | "blocked";
@@ -264,7 +268,8 @@ function collectDynamicCssVariableObjectExpression(options: {
 
     const valueFragment = collectDynamicCssVariableValueFragment({
       expression: property.value,
-      scope: options.scope
+      scope: options.scope,
+      renderCalls: options.renderCalls
     });
 
     if (!leafPropertyName || !valueFragment) {
@@ -905,10 +910,35 @@ function getLeafDeclarationName(options: {
 }
 
 export function collectDynamicCssVariableValueFragment(options: {
+  readonly renderCalls?: ReadonlyMap<t.CallExpression, t.Expression>;
   readonly expression: t.Expression;
   readonly scope: NodePath<t.JSXOpeningElement>["scope"];
 }): DynamicCssVariableValueFragment | null {
   const expression = unwrapTransparentCssRuleExpression(options.expression);
+
+  if (t.isCallExpression(expression)) {
+    const returned = options.renderCalls?.get(expression);
+    if (returned) {
+      const color = t.isStringLiteral(returned)
+        ? returned.value
+        : t.isTemplateLiteral(returned) && returned.expressions.length === 0
+          ? returned.quasis[0]?.value.cooked
+          : undefined;
+      const call = t.cloneNode(expression);
+      if (color != null && priority.test(color))
+        return {
+          kind: "important-value",
+          value: {
+            kind: "direct-value",
+            expression: t.sequenceExpression([
+              call,
+              t.stringLiteral(color.replace(priority, ""))
+            ])
+          }
+        };
+      return { kind: "direct-value", expression: call };
+    }
+  }
 
   const withoutPriority = stripDynamicCssPriority(expression);
   if (withoutPriority) {
@@ -1022,10 +1052,11 @@ function collectDynamicCssVariableSuffixValueFragment(options: {
   };
 }
 
+const priority = /\s*!important\s*$/i;
+
 function stripDynamicCssPriority(
   expression: t.Expression
 ): t.Expression | undefined {
-  const priority = /\s*!important\s*$/i;
   if (
     t.isBinaryExpression(expression, { operator: "+" }) &&
     t.isStringLiteral(expression.right) &&
@@ -1231,10 +1262,10 @@ function isSupportedDynamicCssVariableDirectValueExpression(options: {
     return false;
   }
 
-  return isSupportedDynamicCssVariableCallExpression({
-    expression,
-    scope: options.scope
-  });
+  return (
+    classifyDynamicCssVariableCall({ expression, scope: options.scope }) ===
+    "render"
+  );
 }
 
 function isSupportedDynamicCssVariableReferenceExpression(options: {
@@ -1275,14 +1306,15 @@ function isSidecarOwnedDynamicCssVariableReferenceExpression(options: {
   );
 }
 
-function isSupportedDynamicCssVariableCallExpression(options: {
+export function classifyDynamicCssVariableCall(options: {
   readonly expression: t.CallExpression;
   readonly scope: NodePath<t.JSXOpeningElement>["scope"];
-}): boolean {
+}): "unsupported" | "sidecar" | "render" {
   const root = t.isExpression(options.expression.callee)
     ? getDirectReferenceRootIdentifier(options.expression.callee)
     : null;
-  if (root && isImportedBindingIdentifier(options.scope, root)) return false;
+  if (root && isImportedBindingIdentifier(options.scope, root))
+    return "unsupported";
 
   if (
     !t.isExpression(options.expression.callee) ||
@@ -1291,7 +1323,7 @@ function isSupportedDynamicCssVariableCallExpression(options: {
       scope: options.scope
     })
   ) {
-    return false;
+    return "unsupported";
   }
 
   if (
@@ -1306,10 +1338,12 @@ function isSupportedDynamicCssVariableCallExpression(options: {
       );
     })
   ) {
-    return false;
+    return "unsupported";
   }
 
-  return !isSidecarSafeDynamicCssVariableValueExpression(options);
+  return isSidecarSafeDynamicCssVariableValueExpression(options)
+    ? "sidecar"
+    : "render";
 }
 
 function isSupportedDynamicCssVariableArithmeticBinaryOperator(

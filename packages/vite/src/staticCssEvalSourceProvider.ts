@@ -38,13 +38,41 @@ import { commonJsRuntimeId } from "./commonJs.js";
 
 type PluginContext = Rollup.PluginContext;
 
+// Only Vite's exact transport ID identifies an optimizer generation. Keep
+// additional queries and ordinary physical paths under their host's policy.
+export function viteOptimizerRequest(
+  optimizer: DevEnvironment["depsOptimizer"],
+  id: string
+) {
+  if (!optimizer?.isOptimizedDepFile(id)) return;
+  const parts = /^([^?#]+)\?v=[^&#?]+$/.exec(id);
+  if (!parts) return;
+  const { metadata } = optimizer;
+  const entries = metadata.depInfoList.filter((info) => info.file === parts[1]);
+  const entry = entries.length === 1 ? entries[0] : undefined;
+  if (!entry?.browserHash || optimizer.getOptimizedDepId(entry) !== id)
+    return { published: false };
+  return {
+    source: entry.src,
+    published:
+      !entry.processing &&
+      (metadata.optimized[entry.id] === entry ||
+        metadata.chunks[entry.id] === entry)
+  };
+}
+
 export function createViteStaticCssEvalSourceProvider(
   pluginContext: PluginContext,
   ownerId: string,
   ownerSource: string | undefined,
   rootRealpath: string,
-  devEnvironment?: DevEnvironment
+  devEnvironment?: DevEnvironment,
+  runtimeOwnerId?: string
 ): StaticCssEvalSourceProvider {
+  const optimizer =
+    devEnvironment?.config?.consumer === "client"
+      ? devEnvironment.depsOptimizer
+      : undefined;
   return {
     async resolve(importerId, importPath, options) {
       // Vite's client output wraps virtual ids as browser URLs. Resolve the
@@ -106,6 +134,9 @@ export function createViteStaticCssEvalSourceProvider(
           : createUnsupportedStaticCssEvalResolution(importPath);
       }
 
+      const optimized = viteOptimizerRequest(optimizer, resolved.id);
+      if (optimized && !optimized.published) return null;
+
       const fileId = normalizeStaticCssEvalFileId(resolved.id, rootRealpath);
       const resolvedRealpath = await getExistingRealpath(fileId);
 
@@ -131,6 +162,8 @@ export function createViteStaticCssEvalSourceProvider(
         rootRealpath,
         stat
       });
+      // Keep the version on the load key across the resolve/load boundary.
+      if (optimized) metadata.normalizedPathKey = resolved.id;
       // Local source outside the root still belongs to Vite's module graph.
       // A native require wrapper would keep it in Node's cache across HMR.
       const localSource =
@@ -140,21 +173,38 @@ export function createViteStaticCssEvalSourceProvider(
             hasNodeModulesSegment(file) || /(^|[\\/])\.yarn[\\/]/.test(file)
         );
 
-      return {
+      const resolution: StaticCssEvalSourceResolution = {
         id: metadata.resolvedFile,
         ...metadata,
-        consumerRuntimeId: resolved.id,
-        ...(options?.kind === "require" &&
-        metadata.sourceKind === "package-source" &&
-        !localSource
-          ? {
-              commonJsRuntimeId: commonJsRuntimeId(
-                metadata.resolvedFile,
-                importPath
-              )
-            }
-          : {})
+        consumerRuntimeId: resolved.id
       };
+      if (
+        options?.kind !== "require" ||
+        metadata.sourceKind !== "package-source" ||
+        localSource
+      )
+        return resolution;
+
+      if (
+        devEnvironment?.config?.consumer === "client" &&
+        typeof devEnvironment.pluginContainer?.resolveId === "function" &&
+        /^[\w@][^\\:?#\0]*$/.test(importPath)
+      ) {
+        resolution.commonJsEsmImport = {
+          exact: commonJsRuntimeId(resolved.id, importPath, "esm")
+        };
+        // Vite keys explicit file includes by file even when both conditions select it.
+        if (
+          importerId === runtimeOwnerId &&
+          !devEnvironment.config.optimizeDeps?.include?.includes(resolved.id)
+        )
+          resolution.commonJsEsmImport.bareTarget = resolved.id;
+      }
+      resolution.commonJsRuntimeId = commonJsRuntimeId(
+        metadata.resolvedFile,
+        importPath
+      );
+      return resolution;
     },
 
     async load(id: string) {
@@ -220,6 +270,8 @@ export function createViteStaticCssEvalSourceProvider(
           : null;
       }
 
+      const optimized = viteOptimizerRequest(optimizer, id);
+      if (optimized && !optimized.published) return null;
       const realpath = await getExistingRealpath(fileId);
       if (!realpath) {
         return null;
@@ -247,6 +299,10 @@ export function createViteStaticCssEvalSourceProvider(
         rootRealpath,
         stat
       });
+      if (optimized) {
+        if (!viteOptimizerRequest(optimizer, id)?.published) return null;
+        metadata.normalizedPathKey = id;
+      }
 
       const source = getViteStaticCssEvalStaticDataSource({
         id,

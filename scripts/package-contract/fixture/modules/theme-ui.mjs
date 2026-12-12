@@ -8,6 +8,7 @@ import { build } from "vite";
 import { minchoVitePlugin } from "@mincho-js/vite";
 import { vanillaExtractPlugin } from "@vanilla-extract/vite-plugin";
 import { buildWithMincho } from "@mincho-js/esbuild";
+import "./theme-ui-sparse.mjs";
 
 const require = createRequire(import.meta.url);
 

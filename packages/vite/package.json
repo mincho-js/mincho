@@ -96,6 +96,7 @@
   "devDependencies": {
     "@jridgewell/trace-mapping": "catalog:",
     "@mincho-js/debug-log": "workspace:^",
+    "@tanstack/oracles": "catalog:",
     "@types/babel__core": "catalog:",
     "@types/css-tree": "catalog:",
     "@types/node": "catalog:",
@@ -105,6 +106,7 @@
     "@vanilla-extract/sprinkles": "catalog:",
     "@vanilla-extract/vite-plugin": "catalog:",
     "eslint-config-custom": "workspace:^",
+    "fast-check": "catalog:",
     "prettier-config-custom": "workspace:^",
     "tsconfig-custom": "workspace:^",
     "typescript": "catalog:",

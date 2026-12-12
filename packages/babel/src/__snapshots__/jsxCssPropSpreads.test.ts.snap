@@ -2,7 +2,7 @@
 
 exports[`minchoBabelPlugin > aggregates multiple spreads and className before inline object css prop 1`] = `
 [
-  "extracted_17cnpin.css.ts",
+  "extracted_41tc0f.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css({
   color: "red"
@@ -12,7 +12,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > aggregates multiple spreads and className before inline object css prop 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_17cnpin.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_41tc0f.css.ts";
 import { cx as _cx } from "@mincho-js/css/classname";
 const a = {
   id: "a"
@@ -37,7 +37,7 @@ function App() {
 
 exports[`minchoBabelPlugin > aggregates spread props before explicit class-value css prop 1`] = `
 [
-  "extracted_48djc5.css.ts",
+  "extracted_n26xtq.css.ts",
   "",
 ]
 `;
@@ -65,7 +65,7 @@ function App() {
 
 exports[`minchoBabelPlugin > leaves spread-only runtime css props untransformed 1`] = `
 [
-  "extracted_1dre7mx.css.ts",
+  "extracted_4nlq0k.css.ts",
   "",
 ]
 `;
