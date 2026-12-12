@@ -417,6 +417,199 @@ describe("selected compound CommonJS declarators", () => {
   );
 });
 
+describe("ESM own data writes before css", () => {
+  function run(source: string, transform: boolean, debug = false) {
+    const rules = new Map<string, object>();
+    const mark = vi.fn();
+    const modules = new Map<string, unknown>([["@mincho-js/css", { css }]]);
+    const execute = (code: string) => {
+      const app = { exports: {} as Record<string, string> };
+      new Function(
+        "module",
+        "exports",
+        "require",
+        "mark",
+        compileModule(code, { format: "cjs" }).code
+      )(app, app.exports, (id: string) => modules.get(id), mark);
+      return app.exports;
+    };
+    setAdapter({
+      appendCss(block) {
+        if (block.type === "local")
+          rules.set(block.selector, { ...block.rule });
+      },
+      registerClassName() {},
+      registerComposition() {},
+      markCompositionUsed() {},
+      onEndFileScope() {},
+      getIdentOption: () => (debug ? "debug" : "short")
+    });
+    setFileScope("rule.css.ts", "esm-data-writes");
+    try {
+      let code = source;
+      if (transform) {
+        const transformed = babelTransform(source);
+        modules.set(transformed.result[0], execute(transformed.result[1]));
+        code = transformed.code;
+      }
+      const app = execute(code);
+      return {
+        color: app.color,
+        cls: rules.get(app.cls!),
+        first: rules.get(app.first!),
+        ruleCount: rules.size,
+        marks: mark.mock.calls.length,
+        ...(debug && {
+          firstLabeled: app.first?.includes("button") ?? false,
+          lastLabeled: app.cls?.includes("button")
+        })
+      };
+    } finally {
+      endFileScope();
+      removeAdapter();
+    }
+  }
+
+  it.each([
+    ["direct literal", 'const rule = { color: "blue" };', 0],
+    [
+      "derived literal",
+      'const base = { color: "red" }, rule = { ...base, color: "blue" };',
+      0
+    ],
+    ["standalone effect", 'mark(); const rule = { color: "blue" };', 1],
+    [
+      "compound initializer",
+      'const rule = { color: "red" }, changed = (rule.color = "blue"); mark();',
+      1
+    ],
+    [
+      "standalone write",
+      'const rule = { color: "red" }; mark(); rule.color = "blue";',
+      1
+    ],
+    [
+      "two snapshots",
+      'const rule = { color: "red" }; export const first = css(rule); rule.color = "blue";',
+      0
+    ],
+    [
+      "successive writes",
+      'const rule = { color: "red" }, changed = (rule.color = "green"); rule.color = "blue";',
+      0
+    ]
+  ] as const)(
+    "links the exported class to the authored rule for %s",
+    (label, setup, marks) => {
+      const source = `import { css } from "@mincho-js/css";
+      ${setup}
+      export const color = rule.color;
+      export const cls = css(rule);`;
+      const authored = run(source, false);
+      expect(authored).toEqual({
+        color: "blue",
+        cls: { color: "blue" },
+        first: label === "two snapshots" ? { color: "red" } : undefined,
+        ruleCount: label === "two snapshots" ? 2 : 1,
+        marks
+      });
+      expect(run(source, true)).toEqual(authored);
+    }
+  );
+
+  it.each([
+    ["single label", "", 'paint(rule, "button")'],
+    ["first label", 'paint(rule, "button")', "paint(rule)"],
+    ["second label", "paint(rule)", 'paint(rule, "button")'],
+    ["both labels", 'paint(rule, "button")', 'paint(rule, "button")']
+  ])("links the class at each write boundary with %s", (_, first, last) => {
+    const source = `import { css as paint } from "@mincho-js/css";
+      const rule = { color: "red" };
+      ${first ? `export const first = ${first};` : ""}
+      rule.color = "blue";
+      export const color = rule.color;
+      export const cls = ${last};`;
+    const authored = run(source, false, true);
+    expect(authored).toEqual({
+      color: "blue",
+      first: first ? { color: "red" } : undefined,
+      cls: { color: "blue" },
+      ruleCount: first ? 2 : 1,
+      marks: 0,
+      firstLabeled: first.includes("button"),
+      lastLabeled: last.includes("button")
+    });
+    expect(run(source, true, true)).toEqual(authored);
+  });
+
+  it("allows a later labeled sibling when replaying an earlier write", () => {
+    const source = `import { css } from "@mincho-js/css";
+      const rule = { color: "red" };
+      rule.color = "green";
+      export const first = css(rule);
+      rule.color = "blue";
+      export const cls = css(rule, "button");`;
+    expect(run(source, true)).toMatchObject({
+      first: { color: "green" },
+      cls: { color: "blue" },
+      ruleCount: 2
+    });
+  });
+
+  it("evaluates a mutating debug argument exactly once", () => {
+    const source = `import { css } from "@mincho-js/css";
+      const rule = { color: "red" };
+      rule.color = "blue";
+      function label() { mark(); rule.color = "green"; return "button"; }
+      export const cls = css(rule, label());`;
+    const authored = run(source, false);
+    expect(authored).toMatchObject({ cls: { color: "green" }, marks: 1 });
+    expect(run(source, true)).toEqual(authored);
+  });
+
+  it.each([
+    'import { css } from "foreign"; css(rule, "button");',
+    'function css(value) { value.color = "green"; } css(rule, "button");',
+    "paint(rule, mark());",
+    'paint(rule, ...["button"]);',
+    'paint(rule, "button", mark());'
+  ])("declines a rule exposed to an unproved sibling: %s", (sibling) => {
+    expect(() =>
+      babelTransform(`import { css as paint } from "@mincho-js/css";
+        const rule = { color: "red" };
+        rule.color = "blue";
+        ${sibling}
+        export const cls = paint(rule, "button");`)
+    ).toThrow(/captures runtime binding rule/);
+  });
+
+  it.each([
+    [
+      '{ get color() { return "red"; }, set color(value) {} }',
+      "",
+      'rule.color = "blue"'
+    ],
+    ['{ other: "red" }', "", 'rule.color = "blue"'],
+    ["{ __proto__: { set color(value) {} } }", "", 'rule.color = "blue"'],
+    ['{ color: "red" }', "", 'rule[key] = "blue"'],
+    ['{ color: "red" }', "", "rule.color = getColor()"],
+    ['{ color: "red" }', "saved = keep(rule),", 'rule.color = "blue"'],
+    ['{ color: "red" }', "alias = rule,", 'rule.color = "blue"']
+  ])(
+    "declines an unproved compound write for %s %s %s",
+    (initial, gap, write) => {
+      expect(() =>
+        babelTransform(`import { css } from "@mincho-js/css";
+          const key = "color";
+          function getColor() { return "blue"; }
+          function keep(value) { return value; }
+          const rule = ${initial}, ${gap} changed = (${write});
+          export const cls = css(rule);`)
+      ).toThrow(/Cannot extract/);
+    }
+  );
+});
+
 describe("closed try initializers consumed by finally", () => {
   it("extracts the actual guaranteed preceding native var value", () => {
     const code =
