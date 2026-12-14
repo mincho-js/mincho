@@ -1613,6 +1613,7 @@ describe("configured JSX callable values", () => {
           "/fixture/preset.ts": {
             exports: {},
             esModule: true,
+            stableNamedBindings: ["cx"],
             unknownExports: ['["css"]', '["cx"]', '["rules"]']
           },
           "/fixture/theme.css.ts": {
@@ -7023,19 +7024,29 @@ describe("configured JSX callable values", () => {
           extractCalls: { "custom-preset": ["css", "rules", "cx"] }
         }
       );
-      const values = executeSidecar(result[1], {
+      const modules = {
         "@mincho-js/css": { mincho$ },
+        "@mincho-js/css/classname": { cx },
         [source]: definition
-      });
-
-      expect(values).toEqual([definition.cx]);
-      expect(code).not.toContain("custom-preset");
+      };
+      const sidecar = executeModule(result[1], modules);
+      const { Box } = executeModule(code, {
+        ...modules,
+        [result[0]]: sidecar
+      }) as {
+        Box(props: { active: boolean; base: string; selected: string }): {
+          props: { className: string };
+        };
+      };
+      if (source === "./theme.css.js")
+        expect(Object.values(sidecar)).toEqual([definition.cx]);
       expect(result[1]).not.toContain("active");
-      const runtimeCx = values[0] as typeof definition.cx;
-      expect(runtimeCx(wide, false)).toBe(wide);
-      expect(runtimeCx(wide, narrowLeft)).toBe(
-        definition.cx(definition.css({ paddingRight: 12 }), narrowLeft)
-      );
+      expect(
+        Box({ active: false, base: wide, selected: narrowLeft }).props.className
+      ).toBe(wide);
+      expect(
+        Box({ active: true, base: wide, selected: narrowLeft }).props.className
+      ).toBe(definition.cx(definition.css({ paddingRight: 12 }), narrowLeft));
     }
   );
 
@@ -7213,6 +7224,7 @@ describe("configured JSX callable values", () => {
         "./theme.css.js": { recipe }
       });
       const runtime = executeModule(code, {
+        "custom-preset": { cx: definition.cx },
         "@mincho-js/css/classname": { cx },
         [result[0]]: sidecar
       });
@@ -7359,6 +7371,7 @@ describe("configured JSX callable values", () => {
       });
       getClass.mockClear();
       const runtime = executeModule(code, {
+        "custom-preset": { cx: definition.cx },
         "@mincho-js/css/classname": { cx },
         [result[0]]: sidecar
       });
