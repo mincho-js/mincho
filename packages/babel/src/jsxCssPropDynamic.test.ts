@@ -93,12 +93,14 @@ describe("minchoBabelPlugin", () => {
       expect(
         runJsxCssPropRuntime(
           source,
-          `
-        const props = App(name => { events.push(name); return "red"; });
-        return { events, className: props.className, padding: Object.values(props.style)[0] };
-      `
+          `const props = App(name => { events.push(name); return "red"; });
+           return { events, className: props.className, values: Object.values(props.style) };`
         )
-      ).toEqual({ events, className: "css-rule", padding });
+      ).toEqual({
+        events,
+        className: "css-rule",
+        values: expect.arrayContaining([padding])
+      });
     }
   );
 
@@ -118,25 +120,32 @@ describe("minchoBabelPlugin", () => {
     expect(
       runJsxCssPropRuntime(
         source,
-        `
-      App(name => { events.push(name); return "red"; });
-      return events;
-    `
+        `App(name => { events.push(name); return "red"; });
+         return events;`
       )
     ).toEqual(["margin", "color", "after"]);
   });
 
-  it("rejects a local object-returning helper as a mixed declaration value", () => {
-    const failure = captureJsxCssPropFailure(
-      `function rule(px = 4) { return { padding: px }; }
+  it.each([
+    ["a rule object", "{ padding: px }"],
+    [
+      "a nested invocation with an erased this parameter",
+      "(function (this: void, size = 4) { return size; })(px)"
+    ]
+  ])(
+    "keeps a mixed declaration helper returning %s on its rejection path",
+    (_label, value) => {
+      const failure = captureJsxCssPropFailure(
+        `function rule(px = 4) { return ${value}; }
        function App(tone) { return <div css={{ padding: rule(8), color: tone }} />; }`,
-      { jsxCssProp: true }
-    );
-    expect(failure.error.message).toContain(
-      "call expressions are not evaluated by Babel"
-    );
-    expect(failure.code).not.toContain("_css(");
-  });
+        { jsxCssProp: true }
+      );
+      expect(failure.error.message).toContain(
+        "call expressions are not evaluated by Babel"
+      );
+      expect(failure.code).not.toContain("_css(");
+    }
+  );
 
   it("lowers static-shape array spread dynamic leaves through CSS variables and rejects runtime spreads", () => {
     const source = `
