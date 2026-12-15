@@ -74,6 +74,16 @@ esbuild use their existing resolver and source loader, including aliases.
 Babel alone uses Node/PnP resolution with TypeScript source extensions; it does
 not infer bundler-only aliases.
 
+Standalone Babel models stock Node package imports, including workers and
+Yarn's matching PnP preload and ESM loader. This assumes that launch options
+and the working directory used for relative preloads are unchanged. The
+`--trace-deprecation` and `--trace-uncaught` flags preserve package selection.
+Unrecognized flags, launch configuration files, custom loader flags and
+preserved symlink identities leave selection unresolved. A registered build-only call
+can then remain unsafe at runtime. Hosts that change resolution or rewrite
+launch inputs need to supply the actual module selection through the integration
+layer. Babel cannot detect all changes made before it loads.
+
 Calls inside the registered factory's own module are extracted too, including
 local bindings reached through renamed exports or re-exports. Shadowed names
 remain untouched, and implementation bodies retain the protection described below.

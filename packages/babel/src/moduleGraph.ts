@@ -80,6 +80,7 @@ export type ModuleGraphRequest =
       runtimeOnly?: true;
       /** Request direct lexical binding declarations, never value provenance. */
       bindingSlotsOnly?: true;
+      registrationOrder?: true;
     }
   | { kind: "token-reference"; id: string; name?: string; value?: string };
 
@@ -2412,6 +2413,7 @@ export function createModuleGraph(
     resolutions,
     exportDemands,
     objectExportOrigins,
+    authoringCallContract,
     load,
     resolveImport,
     importTarget,

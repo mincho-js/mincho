@@ -2660,6 +2660,16 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "babel-native-provider-order-package-fixture",
+    "file": "packages/babel/src/extractionCalls.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "resolution === \"relative\" ? root : join(root, \"node_modules\", preset);",
+    "count": 1,
+    "reason": "The isolated fixture builds a native Node package layout to compare packaged and relative ESM initialization order; it verifies both imports with require.resolve.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "babel-native-live-cx-tsx-fixture",
     "file": "packages/babel/src/jsxCssProp/runtimeLiveCx.test.ts",
     "type": "warning",
@@ -2667,6 +2677,16 @@
     "source": "loader: \"tsx\",",
     "count": 1,
     "reason": "The ESM renderer fixture uses esbuild's built-in TSX loader, not a Webpack loader package.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-node-launch-loader-option",
+    "file": "packages/babel/src/extractionCalls/packageImport.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "loader: repeated,",
+    "count": 1,
+    "reason": "This Node parseArgs descriptor accepts repeated --loader arguments to verify the PnP launch conditions. It never loads a Webpack plugin.",
     "expires": "2026-12-31"
   }
 ]

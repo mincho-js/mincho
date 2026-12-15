@@ -12,6 +12,13 @@ export type SourceInvocationResult =
   | { readonly kind: "argument"; readonly index: number };
 
 export interface PreparedExtractCalls {
+  /** One independent publication. The import itself remains effectful. */
+  readonly configuredStyle?: {
+    readonly source: string;
+    readonly name: string;
+    readonly effect: string;
+    readonly start: number;
+  };
   /** Final loaded-graph snapshot, never a per-export intrinsic approval. */
   readonly arrayMapIntrinsics?: {
     readonly intact: boolean;
@@ -44,8 +51,13 @@ export interface PreparedExtractCalls {
       {
         readonly exports: Readonly<Record<string, string>>;
         readonly esModule: boolean;
+        /** Entire host-selected module is only closed data publications. */
+        readonly literalModule?: "esm" | "cjs";
+        readonly styleProviders?: readonly string[];
         /** Stable producer binding only. The value and its properties may mutate. */
         readonly stableNamedBindings?: readonly string[];
+        /** Initialized direct ESM exports usable when crossing an owner prefix. */
+        readonly prefixBindings?: Readonly<Record<string, "primitive">>;
         readonly unknownExports?: readonly string[];
         /** Known allocation, but properties/captures may reach another owner. */
         readonly unknownContents?: readonly string[];
@@ -83,6 +95,7 @@ export interface PreparedExtractCalls {
 }
 
 export interface ExtractCallsAnalysisOptions {
+  readonly configuredEntryImport?: string;
   readonly extractCalls: ExtractCalls;
   readonly root: string;
   readonly filename: string;

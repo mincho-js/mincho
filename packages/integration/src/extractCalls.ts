@@ -91,6 +91,7 @@ export function retainRuntimeSourceDependencies(
   };
 
   return async (id, request) => {
+    if (request?.purpose === "registered-order" && !provider) return undefined;
     const runtime = await (request === undefined
       ? runtimeSource(id)
       : runtimeSource(id, request));
@@ -104,6 +105,8 @@ export function retainRuntimeSourceDependencies(
     // a virtual authoringId absent from emitted edges remain the host's watch/
     // version responsibility, just like any other erased transform input.
     if (
+      // The order proof checks the selected factory and its endpoint together.
+      request?.purpose === "registered-order" ||
       request?.purpose === "registered-binding-slots" ||
       request?.purpose === "commonjs-runtime-order" ||
       request?.purpose === "intrinsic-effects" ||

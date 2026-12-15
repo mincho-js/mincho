@@ -171,6 +171,29 @@ describe("nested preset extraction exports", () => {
     }
   );
 
+  it.each([
+    ["own data", "const {active} = {active:true};", true],
+    ["nested", "const {flags:{active}} = {flags:{active:true}};", true],
+    ["getter", "const {active} = {get active(){return observe()}};", false],
+    ["opaque", "const {active} = settings;", false],
+    ["reached default", "const {active = observe()} = {};", false],
+    ["early call", 'render("early");', false]
+  ] as const)(
+    "preserves provider order across %s before a deferred merger",
+    (_name, prefix, extracted) => {
+      const { code, result } = babelTransform(
+        `import {css, cx} from "test-preset";
+        ${prefix}
+        export const chip = css({color:"orchid"});
+        export function render(extra) { return cx(chip, extra); }`,
+        { extractCalls: { "test-preset": ["css", "cx"] } }
+      );
+      expect(result[1].includes("orchid")).toBe(extracted);
+      expect(code.includes("orchid")).toBe(!extracted);
+      expect(code).toContain("cx(chip, extra)");
+    }
+  );
+
   it("leaves a provider call after a preceding fallible declarator", () => {
     const { code, result } = transformInitializer(`
       function readColor() { throw new Error("no color"); }

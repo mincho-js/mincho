@@ -2254,3 +2254,68 @@ it("resolves a registered authoring alias from its component importer", async ()
   expect(transitiveRequests).toContain(normalizePath(red));
   expect(transitiveRequests).not.toContain(normalizePath(entry));
 });
+
+it.each(["authored write", "configured call", "transformed write"] as const)(
+  "guards configured factory order for a %s",
+  async (mode) => {
+    const { root } = await fixture();
+    const entry = resolve(root, "entry.ts");
+    const config = resolve(root, "babel.config.cjs");
+    const effect = resolve(root, "effect.js");
+    await Promise.all([
+      writeFile(
+        entry,
+        (mode === "authored write" ? 'import "./effect.js";' : "") +
+          'import { make } from "./preset.ts"; export const className = make({ color: "red" });'
+      ),
+      writeFile(
+        resolve(root, "preset.ts"),
+        'import { style } from "@vanilla-extract/css"; export function make(rule) { return style(rule); }'
+      ),
+      writeFile(
+        effect,
+        mode === "configured call"
+          ? "globalThis.record();"
+          : "globalThis.ready = true;"
+      ),
+      writeFile(
+        config,
+        `module.exports = { plugins: [({ types: t }) => ({
+          pre(file) {
+            if (${mode !== "authored write"} && file.opts.filename === ${JSON.stringify(entry)})
+              file.ast.program.body.unshift(t.importDeclaration([], t.stringLiteral("./effect.js")));
+          },
+          visitor: {}
+        })] };`
+      )
+    ]);
+    await expect(
+      build({
+        root,
+        configFile: false,
+        logLevel: "silent",
+        plugins: [
+          minchoVitePlugin({
+            extractCalls: { "./preset.ts": ["make"] },
+            babel: { cwd: root, babelrc: false, configFile: config }
+          }),
+          {
+            name: "change-effect-after-source",
+            enforce: "post",
+            transform(code, id) {
+              if (id === effect && mode === "transformed write")
+                return code + "\nglobalThis.record();";
+            }
+          }
+        ],
+        build: {
+          write: false,
+          cssCodeSplit: true,
+          lib: { entry, formats: ["es"] }
+        }
+      })
+    ).rejects.toThrow(
+      /build-time provider .*make: unproven initialization order/
+    );
+  }
+);

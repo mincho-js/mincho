@@ -1043,6 +1043,7 @@ function createMinchoViteEnvironmentPlugin(
   };
 
   const staticCssEvalProjectEngine = new internalMinchoProjectEngine();
+  const preloadedLibraryEntries = new Set<string>();
   const libraryCssSidecarContracts = new Map<
     string,
     LibraryCssSidecarContract
@@ -2110,6 +2111,7 @@ function createMinchoViteEnvironmentPlugin(
         abortOutputLinkers(new Error("Vite started a new build generation"));
         validatedUnsplitCssByDirectory.clear();
 
+        preloadedLibraryEntries.clear();
         if (config.command === "build" && config.build.lib && this.load) {
           const entry = config.build.lib.entry;
           if (entry === undefined) return;
@@ -2120,6 +2122,20 @@ function createMinchoViteEnvironmentPlugin(
               : Array.isArray(entry)
                 ? entry
                 : Object.values(entry);
+
+          // Preloading can run transform before Rollup sets isEntry. Only
+          // resolved final inputs can establish the entry boundary.
+          if (
+            input &&
+            (_options?.extractCalls || _options?.babel?.extractCalls)
+          )
+            for (const id of Object.values(input.input)) {
+              const root = await this.resolve(id, undefined, {
+                isEntry: true,
+                skipSelf: false
+              });
+              if (root && !root.external) preloadedLibraryEntries.add(root.id);
+            }
 
           // Resolving imports does not finish their transforms. Load the full
           // graph before another entry can serialize a shared preset.
@@ -3287,6 +3303,14 @@ function createMinchoViteEnvironmentPlugin(
               (this.environment.config?.consumer ?? "unknown")
             : "legacy",
           staticCssEvalProjectEngine,
+          ...(babelOptions?.extractCalls && {
+            providerRoot:
+              config.command === "build" &&
+              (this.getModuleInfo?.(id)?.isEntry ||
+                preloadedLibraryEntries.has(id))
+                ? ("entry" as const)
+                : ("open" as const)
+          }),
           consumerRuntimeSource: async (moduleId, request) => {
             const orderOnly = request?.purpose === "commonjs-runtime-order";
             // This host does not provide a final owner view before its own
@@ -3303,6 +3327,8 @@ function createMinchoViteEnvironmentPlugin(
               getScriptLoader(hostPath) !== undefined &&
               (request?.purpose === "intrinsic-runtime" ||
                 request?.purpose === "registered-binding-slots" ||
+                (config.command === "build" &&
+                  request?.purpose === "registered-order") ||
                 (!hasNodeModulesSegment(hostPath) &&
                   !/(^|[\\/])\.yarn[\\/]/.test(hostPath))) &&
               !hostPath.endsWith(".vanilla.js");
