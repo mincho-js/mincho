@@ -3811,7 +3811,9 @@ describe("published preset results", () => {
         export function view(other) { return ${merge ? "cx(label, other)" : 'label + " " + other'}; }`;
       // The temporary consumer uses the workspace's actual CSS implementation.
       const cssModule = pathToFileURL(
-        createRequire(import.meta.url).resolve("@mincho-js/css")
+        createRequire(join(process.cwd(), "package.json")).resolve(
+          "@mincho-js/css"
+        )
       ).href;
       const files = {
         "cell.mjs": `export const palette = { color: "red" };
