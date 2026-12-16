@@ -1,5 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { types as t, type PluginObj } from "@babel/core";
+import {
+  generate as generateCss,
+  parse as parseCss,
+  type CssNode
+} from "css-tree";
 import { pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import {
@@ -90,10 +95,19 @@ const roots: string[] = [];
 const servers: ViteDevServer[] = [];
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map((server) => server.close()));
-  await Promise.all(
+  const closed = await Promise.allSettled(
+    servers.splice(0).map(async (server) => server.close())
+  );
+  const removed = await Promise.allSettled(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
   );
+  const errors: unknown[] = [];
+  for (const result of [...closed, ...removed]) {
+    if (result.status === "rejected") errors.push(result.reason);
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1)
+    throw new AggregateError(errors, "Fixture cleanup failed");
 });
 
 async function createFixture(files: Record<string, string>) {
@@ -184,6 +198,74 @@ const cjsInitializationSource =
   'const init=require("./init.cjs"); const {css}=require("@mincho-js/css"); const ref=require("./later.cjs"); exports.className=css({color:"red"}); exports.read=()=>[init.ready&&ref.ok,globalThis.__minchoRuntimeOrder];';
 const cjsRuntimeDependentSource =
   'const m=require("./marker.cjs"); const {cx}=require("@mincho-js/css"); exports.ok=m.marker&&typeof cx==="function";';
+
+function classRuleDeclarations(cls: string, css: string) {
+  expect(cls).toMatch(/^[\w-]+$/);
+  const rules: { property: string; value: string; important: boolean }[][] = [];
+  let conditionalColor = false;
+  function visit(node: CssNode, unconditional: boolean) {
+    if (node.type === "StyleSheet") {
+      node.children.forEach((child) => visit(child, unconditional));
+    } else if (node.type === "Atrule") {
+      node.block?.children.forEach((child) =>
+        visit(child, unconditional && node.name.toLowerCase() === "layer")
+      );
+    } else if (node.type === "Rule") {
+      let matches = false;
+      if (node.prelude.type === "SelectorList") {
+        node.prelude.children.forEach((selector) => {
+          if (generateCss(selector) === `.${cls}`) matches = true;
+        });
+      }
+      const declarations: (typeof rules)[number] = [];
+      node.block.children.forEach((child) => {
+        if (matches && child.type === "Declaration") {
+          declarations.push({
+            property: child.property,
+            value: generateCss(child.value),
+            important: !!child.important
+          });
+        }
+        visit(child, false);
+      });
+      if (matches) {
+        if (unconditional) rules.push(declarations);
+        else if (declarations.some((entry) => entry.property === "color")) {
+          conditionalColor = true;
+        }
+      }
+    }
+  }
+  visit(parseCss(css), true);
+  return conditionalColor ? [] : rules;
+}
+
+it("reads only a unique unconditional class color", () => {
+  expect(linkedColor("token", ".token { color: red; }")).toBe("red");
+  expect(
+    linkedColor("token", "@layer base { .peer,.token { color: red; } }")
+  ).toBe("red");
+  for (const css of [
+    ".parent .token { color: red; }",
+    ".parent { .token { color: red; } }",
+    ".token { @supports (display: grid) { color: red; } }",
+    ".token:hover { color: red; }",
+    "@media not all { .token { color: red; } }",
+    ".token { color: red; } @media not all { .token { color: blue; } }",
+    ".token { background-color: red; }",
+    ".token { color: red; color: blue; }",
+    ".token { color: red; } .token { color: blue; }"
+  ]) {
+    expect(linkedColor("token", css)).toBeUndefined();
+  }
+});
+
+function linkedColor(cls: string, css: string) {
+  const colors = classRuleDeclarations(cls, css)
+    .flat()
+    .filter((entry) => entry.property === "color");
+  return colors.length === 1 ? colors[0]?.value : undefined;
+}
 
 async function commonJsInitializationFixture(
   reciprocal = false,
@@ -719,6 +801,36 @@ it.each([
     expect(generated).toHaveBeenCalledTimes(configuredGenerator ? 1 : 0);
   }
 );
+
+it("recovers an SSR runtime load with the exported class and initialization order", async () => {
+  const { root, later, plugins } = await commonJsInitializationFixture();
+  let loads = 0;
+  const server = await createFixtureServer(root, [
+    {
+      name: "temporarily-unavailable-palette",
+      load(id) {
+        if (id === later && this.environment.name === "ssr" && ++loads === 1)
+          throw new Error("palette temporarily unavailable");
+      }
+    },
+    ...plugins
+  ]);
+  const env = server.environments.ssr!;
+  await expect(env.transformRequest("/src/later.cjs")).rejects.toThrow(
+    "palette temporarily unavailable"
+  );
+  const app = await server.ssrLoadModule("/src/main.cjs");
+  const output = await readCssPropOutput(env, "/src/main.cjs");
+  expect(loads).toBe(2);
+  expect(app.read()).toEqual([true, ["css-package", "observer"]]);
+  const rules = classRuleDeclarations(app.className, output.css);
+  expect(rules).toHaveLength(1);
+  const declaration = { property: "color", value: "red", important: false };
+  expect(rules[0]?.[0]).toEqual(declaration);
+  expect(rules[0]?.filter((entry) => entry.property === "color")).toEqual([
+    declaration
+  ]);
+});
 
 it("retains order when the second live CommonJS child proves eager runtime use", async () => {
   const { root, main, later, calls, plugins, source } =

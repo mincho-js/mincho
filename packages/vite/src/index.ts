@@ -82,9 +82,9 @@ import { createLibraryCssLinker } from "./libraryCssLinker.js";
 import { createPackageGraphAnalysis } from "./packageGraphAnalysis.js";
 import {
   createViteClientIntrinsicObserver,
-  createViteStaticCssEvalSourceProvider,
-  loadViteTransformedModuleSource
+  createViteStaticCssEvalSourceProvider
 } from "./staticCssEvalSourceProvider.js";
+import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
 import { commonJsRuntimePrefix, commonJsRuntimeRequest } from "./commonJs.js";
 import { createCssSharing } from "./cssSharing.js";
 import { createDistChunkCss } from "./distChunkCss.js";
@@ -94,7 +94,10 @@ import {
   validateAppCssOptions,
   type MinchoAppCssOptions
 } from "./appCss.js";
-import { createJsxRuntimeGuardPlugins } from "./jsxRuntimeGuards.js";
+import {
+  createJsxRuntimeGuardPlugins,
+  jsxTransparentCssTransforms
+} from "./jsxRuntimeGuards.js";
 
 type PluginContext = Rollup.PluginContext;
 
@@ -541,6 +544,7 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
     }
   } satisfies Plugin;
 
+  const ssrRuntime = createSsrRuntimeSourceObserver();
   let config: ResolvedConfig;
   let server: ViteDevServer | undefined;
   let hasUserAliases = false;
@@ -676,6 +680,14 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
           aliases.unshift(nativeCssAssetAlias);
         }
         const hostPlugins = config.plugins;
+        if (
+          Array.isArray(hostPlugins) &&
+          Object.isExtensible(hostPlugins) &&
+          !hostPlugins.includes(ssrRuntime.terminal)
+        ) {
+          hostPlugins.unshift(ssrRuntime.input);
+          hostPlugins.push(ssrRuntime.terminal);
+        }
         const capture = Array.isArray(hostPlugins)
           ? cssCaptureIndex(hostPlugins)
           : -1;
@@ -707,6 +719,11 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
       // Providers may resolve different CSS in client and SSR environments.
       // Extraction, dependency, and virtual CSS state belong to one environment.
       const intrinsicObserver = createViteClientIntrinsicObserver();
+      const serverRuntime =
+        config.command === "serve" && environment.config.consumer === "server"
+          ? ssrRuntime
+          : undefined;
+      serverRuntime?.issuers.add(intrinsicObserver.issuer);
       const {
         plugin: environmentPlugin,
         processedCssGuard,
@@ -719,7 +736,8 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
         environment.name,
         sharedAnalysis,
         environment.config.consumer,
-        intrinsicObserver
+        intrinsicObserver,
+        serverRuntime
       );
 
       await environmentPlugin.configResolved(
@@ -733,13 +751,15 @@ export function minchoVitePlugin(_options?: MinchoVitePluginOptions) {
       if (server) environmentPlugin.configureServer(server);
       else pendingServerPlugins.add(environmentPlugin);
 
-      if (config.command === "serve")
+      if (config.command === "serve") {
+        jsxTransparentCssTransforms.add(directCssGuard);
         devCssGuards.set(environment.name, {
           processedCssGuard,
           captureLoadedOriginFreeCss,
           resolvePublishedAsset,
           directCssGuard
         });
+      }
 
       return [environmentPlugin, intrinsicObserver.issuer];
     }
@@ -752,7 +772,8 @@ function createMinchoViteEnvironmentPlugin(
   environment = "client",
   sharedAnalysis?: { parser: InternalSourceAstCache; owners: Set<symbol> },
   consumer = "client",
-  intrinsicObserver?: ReturnType<typeof createViteClientIntrinsicObserver>
+  intrinsicObserver?: ReturnType<typeof createViteClientIntrinsicObserver>,
+  ssrRuntime?: ReturnType<typeof createSsrRuntimeSourceObserver>
 ) {
   let hasUserAliases = false;
   const execution = new InternalCompilationExecution(
@@ -2564,6 +2585,7 @@ function createMinchoViteEnvironmentPlugin(
         }
         const cached = cssState.getCss(virtualCssId);
         if (cached !== undefined) {
+          ssrRuntime?.observedWatchlessLoad(this, plugin);
           return cssResponse(cached);
         }
 
@@ -3368,13 +3390,17 @@ function createMinchoViteEnvironmentPlugin(
                 : undefined);
             const authoringId = runtimeOwner ?? moduleFile;
             const watchFiles = new Set<string>([authoringId]);
+            const ssrRead =
+              !orderOnly &&
+              this.environment?.mode === "dev" &&
+              this.environment.config.consumer === "server";
+            let published: (() => boolean) | undefined;
             const collectWatches = () => {
-              // Dev's module graph includes load/transform addWatchFile inputs,
-              // even when the host erases their imports. getWatchFiles instead
-              // returns every module's watches in the environment. Rollup's
-              // build API does not expose those per-module transform inputs;
-              // retain its conservative watch set until it can attribute them.
-              if (!orderOnly && this.environment?.mode !== "dev")
+              // Rollup exposes build-wide watches. In dev, keep the graph's
+              // scoped watches, widening only an unverified SSR receipt to
+              // include inputs the graph might not have attributed.
+              if (ssrRead && published?.()) return [...watchFiles].sort();
+              if ((!orderOnly && this.environment?.mode !== "dev") || ssrRead)
                 for (const file of this.getWatchFiles?.() ?? [])
                   watchFiles.add(file);
 
@@ -3443,16 +3469,13 @@ function createMinchoViteEnvironmentPlugin(
                       return this.environment.transformRequest(moduleId);
                     }
 
-                    // SSR's execution wrapper no longer has ESM exports. Reuse
-                    // the host's complete plugin pipeline before that wrapper.
-                    const result = await loadViteTransformedModuleSource(
+                    const observed = await ssrRuntime?.read(
+                      this.environment,
                       moduleId,
-                      this,
-                      this.environment
+                      watchFiles
                     );
-                    for (const file of result?.watchFiles ?? [])
-                      watchFiles.add(file);
-                    return { code: result?.sourceText ?? result?.source };
+                    published = observed?.current;
+                    return observed;
                   }),
                 // Runtime source is optional proof. Break a reciprocal wait by
                 // declining it, while the host finishes both real transforms.
@@ -3645,6 +3668,8 @@ function createMinchoViteEnvironmentPlugin(
                     : undefined;
                 }
               );
+              if (ssrRead && (!current() || !published?.()))
+                return { watchFiles: collectWatches(), authoringId };
               const version = JSON.stringify([
                 key,
                 rootRealpath,
@@ -3667,6 +3692,7 @@ function createMinchoViteEnvironmentPlugin(
                       }) =>
                         view.sourceHash === sourceHash &&
                         view.version === version &&
+                        (!ssrRead || published?.() === true) &&
                         intrinsicReceipt.validate(view.source)
                     }
                   : {}),

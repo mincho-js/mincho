@@ -16,6 +16,9 @@ const safeNativeTail = new Set([
   "vite:client-inject"
 ]);
 
+// This Mincho hook validates CSS and encodes import URLs. It cannot change JSX props.
+export const jsxTransparentCssTransforms = new WeakSet<Plugin>();
+
 const digest = (source: string) =>
   createHash("sha256").update(source).digest("hex");
 
@@ -28,8 +31,7 @@ export function createJsxRuntimeGuardPlugins(
 } {
   const originals = new Map<string, Map<string, boolean | undefined>>();
   let enabled = false;
-  let lastTransform = true;
-  let injectsNodeEnv = false;
+  let buildOrder: readonly Plugin[] | undefined;
   const evidence: Plugin = {
     name: "mincho:jsx-runtime-provenance",
     enforce: "pre",
@@ -79,37 +81,34 @@ export function createJsxRuntimeGuardPlugins(
     enforce: "post",
 
     configResolved(config) {
-      injectsNodeEnv = false;
-
-      const index = config.plugins.indexOf(guard);
-      lastTransform =
-        index !== -1 &&
-        !config.plugins.some((plugin, position) => {
-          const transform = plugin.transform;
-          if (!transform || plugin === guard) return false;
-
-          const order =
-            typeof transform === "object" ? transform.order : undefined;
-
-          const follows =
-            order === "post" || (position > index && order !== "pre");
-
-          if (follows && plugin.name === "vite:client-inject")
-            injectsNodeEnv = true;
-
-          return follows && !safeNativeTail.has(plugin.name);
-        });
+      if (config.command === "build")
+        buildOrder = config.getSortedPlugins("transform");
     },
 
     transform(source, id) {
-      if (
-        !enabled ||
-        !lastTransform ||
-        !guardedRuntime.test(source) ||
-        // Serve-mode define expressions are substituted by a later native hook.
-        (injectsNodeEnv && source.includes("process.env.NODE_ENV"))
-      )
-        return null;
+      if (!enabled || !guardedRuntime.test(source)) return null;
+
+      // Serve plugins may apply to just one environment or supply a different
+      // hook there. Use the same ordering as this transform's Vite container.
+      const order =
+        this.environment?.mode === "dev"
+          ? this.environment.pluginContainer.getSortedPlugins("transform")
+          : buildOrder;
+      if (!order) return null;
+      const index = order.indexOf(guard);
+      if (index === -1) return null;
+      for (const plugin of order.slice(index + 1)) {
+        if (
+          !safeNativeTail.has(plugin.name) &&
+          !jsxTransparentCssTransforms.has(plugin)
+        )
+          return null;
+        if (
+          plugin.name === "vite:client-inject" &&
+          source.includes("process.env.NODE_ENV")
+        )
+          return null;
+      }
 
       const records = originals.get(
         `${this.environment?.name ?? "client"}:${id}`
