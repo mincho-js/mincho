@@ -27,6 +27,8 @@ export interface PluginOptions {
   stageCommonJsRuntimeRequests?: boolean;
   /** @internal Integration can reconcile stable dead imports after generation. */
   stageEsmGeneratorImports?: boolean;
+  /** @internal Preserve authored declaration names in property-mangled sidecars. */
+  preserveCssKeys?: boolean;
   result: [string, string];
 
   /** Additional build-time calls; local files are relative to the Babel root. */

@@ -475,6 +475,8 @@ export type BabelOptions = Omit<
 
   /** @internal Vite dist-chunk private-resource proof, independent of JS folding. */
   privateRecipes?: boolean;
+  /** @internal The host mangles JS properties during sidecar compilation. */
+  preserveCssKeys?: boolean;
   extractCalls?: PluginOptions["extractCalls"];
   jsxCssProp?: PluginOptions["jsxCssProp"];
   bundleSize?: PluginOptions["bundleSize"];
@@ -817,6 +819,7 @@ export async function transformSourceUncached(
     compilationContext: _compilationContext,
     privateRecipes: _privateRecipes,
     providerRoot,
+    preserveCssKeys,
     diagnostics,
     extractCalls: configuredExtractCalls,
     jsxCssProp = false,
@@ -901,6 +904,7 @@ export async function transformSourceUncached(
   const options: PluginOptions = {
     ...(commonJsToEsm ? { stageCommonJsRuntimeRequests: true } : {}),
     stageEsmGeneratorImports: true,
+    preserveCssKeys,
     result: ["", ""],
     diagnostics,
     jsxCssProp,

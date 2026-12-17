@@ -54,6 +54,8 @@ async function inspectTransformEligibility(
       facts.sources.some((source) =>
         /^@(?:mincho-js|vanilla-extract)\//.test(source)
       ) ||
+      (typeof jsxCssProp === "object" &&
+        facts.sources.includes(jsxCssProp.importSource)) ||
       (jsxCssProp && facts.cssJsx) ||
       (optimize?.staticRecipes !== false && facts.calls) ||
       (optimize?.runtimeCodegen === true && facts.calls) ||

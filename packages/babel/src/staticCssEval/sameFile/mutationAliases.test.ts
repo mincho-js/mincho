@@ -2717,6 +2717,25 @@ describe("css prop alias mutation diagnostics", () => {
         false
       ],
       [
+        "standalone read selects the captured getter",
+        returnedObject + "const holder=make(style); holder.label;",
+        ["getter"],
+        true
+      ],
+      [
+        "standalone data read leaves its sibling getter dormant",
+        returnedObject + "const holder=make(style); holder.data;",
+        [],
+        false
+      ],
+      [
+        "a deferred standalone getter read stays dormant",
+        returnedObject +
+          "const holder=make(style); function later(){holder.label;}",
+        [],
+        false
+      ],
+      [
         "holding the returned object leaves its getter dormant",
         returnedObject + "const held = make(style);",
         [],
