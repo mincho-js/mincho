@@ -474,65 +474,8 @@ function preserveObjectDynamicLeafValues(
   const properties: t.ObjectExpression["properties"] = [];
   let reducedIndex = 0;
 
-  for (
-    let rawIndex = 0;
-    rawIndex < rawExpression.properties.length;
-    rawIndex += 1
-  ) {
-    const rawProperty = rawExpression.properties[rawIndex];
-
+  for (const rawProperty of rawExpression.properties) {
     if (!rawProperty) {
-      continue;
-    }
-
-    if (t.isSpreadElement(rawProperty)) {
-      const nextRawKey = getNextRawObjectPropertyKeyName(
-        rawExpression.properties,
-        rawIndex + 1
-      );
-
-      if (!nextRawKey) {
-        const spreadPropertyCount = Math.max(
-          0,
-          reducedExpression.properties.length -
-            reducedIndex -
-            countRemainingRawObjectProperties(
-              rawExpression.properties,
-              rawIndex + 1
-            )
-        );
-
-        for (let index = 0; index < spreadPropertyCount; index += 1) {
-          const reducedProperty = reducedExpression.properties[reducedIndex];
-
-          if (reducedProperty) {
-            properties.push(t.cloneNode(reducedProperty));
-          }
-
-          reducedIndex += 1;
-        }
-
-        continue;
-      }
-
-      while (reducedIndex < reducedExpression.properties.length) {
-        const reducedProperty = reducedExpression.properties[reducedIndex];
-
-        if (
-          reducedProperty &&
-          t.isObjectProperty(reducedProperty) &&
-          getStaticObjectPropertyKeyName(reducedProperty.key) === nextRawKey
-        ) {
-          break;
-        }
-
-        if (reducedProperty) {
-          properties.push(t.cloneNode(reducedProperty));
-        }
-
-        reducedIndex += 1;
-      }
-
       continue;
     }
 
@@ -651,38 +594,6 @@ function preserveArrayDynamicLeafValues(
   }
 
   return t.arrayExpression(elements);
-}
-
-function getNextRawObjectPropertyKeyName(
-  properties: t.ObjectExpression["properties"],
-  startIndex: number
-): string | null {
-  for (let index = startIndex; index < properties.length; index += 1) {
-    const property = properties[index];
-
-    if (property && t.isObjectProperty(property) && !property.computed) {
-      return getStaticObjectPropertyKeyName(property.key);
-    }
-  }
-
-  return null;
-}
-
-function countRemainingRawObjectProperties(
-  properties: t.ObjectExpression["properties"],
-  startIndex: number
-): number {
-  let count = 0;
-
-  for (let index = startIndex; index < properties.length; index += 1) {
-    const property = properties[index];
-
-    if (property && !t.isSpreadElement(property)) {
-      count += 1;
-    }
-  }
-
-  return count;
 }
 
 function countRemainingRawArrayElements(
