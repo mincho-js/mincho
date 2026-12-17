@@ -702,6 +702,13 @@ export function runJsxCssPropRuntime(
     optimize: { runtimeCodegen }
   });
 
+  return executeJsxCssPropRuntime(code, returnStatement);
+}
+
+export function executeJsxCssPropRuntime(
+  code: string,
+  returnStatement: string
+): unknown {
   const result = transformSync(code, {
     plugins: [jsxRuntimeTransformPlugin()],
     presets: [typescriptPresetPath],

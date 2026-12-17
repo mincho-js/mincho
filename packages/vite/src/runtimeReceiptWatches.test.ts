@@ -22,15 +22,22 @@ vi.mock("@mincho-js/integration", async (original) => {
       options: Parameters<typeof integration.babelTransformSource>[0]
     ) {
       if (options.source.includes("receipt-owner")) {
-        receipts.set(
-          options.filename,
-          await options.babel?.consumerRuntimeSource?.(
-            join(
-              dirname(options.filename),
-              basename(options.filename).replace(/^owner-/, "runtime-")
-            )
-          )
-        );
+        const sibling = (prefix: string) =>
+          join(
+            dirname(options.filename),
+            basename(options.filename).replace(/^owner-/, prefix)
+          );
+        const read = options.babel?.consumerRuntimeSource;
+        const runtime = sibling("runtime-");
+        receipts.set(options.filename, await read?.(runtime));
+        const targetId = sibling("leaf-");
+        expect(
+          await read?.(runtime, { purpose: "commonjs-runtime-order", targetId })
+        ).toMatchObject({
+          authoringId: runtime,
+          eagerRuntimeModuleIds: [targetId],
+          watchFiles: expect.arrayContaining([runtime])
+        });
       }
       return { code: options.source, result: ["", ""] };
     }
@@ -111,7 +118,7 @@ it.each([
         const environment = server.environments[environmentName]!;
         await Promise.all(
           ["a", "b"].map((name) =>
-            environment.transformRequest(join(root, `leaf-${name}.ts`))
+            environment.transformRequest(`/leaf-${name}.ts`)
           )
         );
         await environment.transformRequest(join(root, "owner-b.ts"));

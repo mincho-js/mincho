@@ -83,6 +83,28 @@ describe("adapter transform eligibility", () => {
     ).toBe(false);
   });
 
+  it("preserves ordinary CSS calls imported from the configured JSX source", async () => {
+    const options = {
+      filename: "/app.ts",
+      source:
+        'import {css as paint} from "test-preset"; export const value=paint({color:"red"});',
+      babel: {
+        ...babel,
+        compilationCache: new CompilationCache(),
+        jsxCssProp: { importSource: "test-preset" },
+        optimize: { staticRecipes: false, runtimeCodegen: false }
+      }
+    };
+    expect((await babelTransformSource(options)).result[1]).toBeTruthy();
+    expect(await canSkipMinchoTransform(options)).toBe(false);
+    expect(
+      await canSkipMinchoTransform({
+        ...options,
+        babel: { ...options.babel, jsxCssProp: false }
+      })
+    ).toBe(true);
+  });
+
   it("does not skip user plugins or configured extraction registrations", async () => {
     const options = { filename: "/plain.ts", source: "export const x = 1;" };
 

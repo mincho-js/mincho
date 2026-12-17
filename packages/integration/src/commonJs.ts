@@ -20,7 +20,11 @@ import {
 } from "@mincho-js/babel";
 import { readFile } from "node:fs/promises";
 import { isBuiltin } from "node:module";
-import type { BabelOptions, StaticCssEvalSourceProvider } from "./babel.js";
+import type {
+  BabelOptions,
+  StaticCssEvalSourceProvider,
+  StaticCssEvalSourceResolution
+} from "./babel.js";
 import { cacheDigest, type CompilationCache } from "./compilationCache.js";
 
 type Description = ReturnType<typeof internalInspectCommonJs>;
@@ -392,6 +396,10 @@ export async function transformCommonJsToEsm(options: {
 
   const modules = new Map<string, Module>([[owner.id, owner]]);
   const resolutions = new Map<string, Module | null>();
+  const esmRuntimeImports = new Map<
+    string,
+    NonNullable<StaticCssEvalSourceResolution["commonJsEsmImport"]>
+  >();
 
   async function resolveModule(
     importer: string,
@@ -411,6 +419,14 @@ export async function transformCommonJsToEsm(options: {
     const resolved = await options.provider?.resolve(importer, source, {
       kind
     });
+    // Runtime spelling belongs to the issuer and specifier, even when two
+    // requests share the same physical module and parsed description.
+    if (
+      importer === owner.id &&
+      kind === "require" &&
+      resolved?.commonJsEsmImport
+    )
+      esmRuntimeImports.set(source, resolved.commonJsEsmImport);
 
     for (const file of resolved?.watchFiles ?? [])
       options.dependencies.add(file);
@@ -522,12 +538,16 @@ export async function transformCommonJsToEsm(options: {
     }
 
     // Configured parser plugins describe the owner. An explicitly typed
-    // on-disk dependency chooses TypeScript independently of owner Flow.
+    // dependency selects its own TS/TSX grammar independently of the owner.
     const syntaxPath = resolved?.realpath ?? resolved?.resolvedFile ?? id;
     const dependencyParserPlugins = /\.(?:[cm]?ts|tsx)$/i.test(syntaxPath)
       ? options.parserPlugins?.filter((plugin) => {
           const name = typeof plugin === "string" ? plugin : plugin[0];
-          return name !== "flow" && name !== "flowComments";
+          return (
+            name !== "flow" &&
+            name !== "flowComments" &&
+            (name !== "jsx" || /\.tsx$/i.test(syntaxPath))
+          );
         })
       : options.parserPlugins;
     const module = {
@@ -723,12 +743,28 @@ export async function transformCommonJsToEsm(options: {
 
   for (const source of owner.description.requires) {
     const dependency = await resolveModule(owner.id, source);
+    const namespace = esmRuntimeImports.get(source);
+    let id = dependency?.id ?? source;
+    if (dependency?.description.exportsObject)
+      id = dependency.commonJsRuntimeId ?? id;
+    else if (dependency && !dependency.description.commonjs && namespace) {
+      id = namespace.exact;
+      if (namespace.bareTarget !== undefined) {
+        // Only a surviving namespace import needs the alternate condition.
+        // A require-only package can have no resolvable import condition.
+        let imported;
+        try {
+          imported = await options.provider?.resolve(owner.id, source, {
+            kind: "import"
+          });
+        } catch {
+          // Keep the proven require selection.
+        }
+        if (imported?.consumerRuntimeId === namespace.bareTarget) id = source;
+      }
+    }
     imports[source] = {
-      id:
-        (dependency?.description.exportsObject &&
-          dependency.commonJsRuntimeId) ||
-        dependency?.id ||
-        source,
+      id,
       commonjs: dependency
         ? dependency.description.exportsObject || /\.json$/.test(dependency.id)
         : false

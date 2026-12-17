@@ -191,7 +191,8 @@ export const defaultBreakpoints = [
 
 /** Preserve the named Mincho conditions while accepting Theme UI breakpoint arrays. */
 export function breakpointEntries(
-  breakpoints: readonly string[] | Readonly<Record<string, string>>
+  breakpoints:
+    readonly (string | undefined)[] | Readonly<Record<string, string>>
 ) {
   return Array.isArray(breakpoints)
     ? breakpoints.flatMap((value, index) =>
@@ -213,7 +214,7 @@ export function breakpointQuery(value: string): string {
     );
   }
 
-  if (/^@media\s/i.test(query)) return query.replace(/^@media\s+/i, "");
+  if (/^@media(?=[\s(])/i.test(query)) return query.slice(6).trimStart();
 
   const isLength = /^(?:[+-]?(?:\d|\.\d)|(?:calc|min|max|clamp|env)\()/i.test(
     query

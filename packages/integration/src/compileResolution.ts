@@ -88,8 +88,29 @@ export function isNativeChildCompiler({ esbuild }: ResolverOptions): boolean {
   );
 }
 
-function dropsChildCode(options: BuildOptions): boolean {
-  return Boolean(options.drop?.length || options.dropLabels?.length);
+function requiresChildScriptTransform(options: BuildOptions): boolean {
+  return Boolean(
+    options.drop?.length ||
+    options.dropLabels?.length ||
+    options.mangleProps ||
+    options.pure?.length
+  );
+}
+
+// An external data module only works if the output keeps its import attribute.
+// Leave target-dependent lowering to esbuild unless the caller forces support.
+function preservesImportAttributes(
+  options: BuildOptions,
+  kind: OnResolveArgs["kind"]
+) {
+  const latest = [options.target ?? []]
+    .flat()
+    .every((target) => target === "esnext");
+  return (
+    (options.supported?.["import-attributes"] ?? latest) &&
+    (kind !== "dynamic-import" ||
+      (options.supported?.["dynamic-import"] ?? latest))
+  );
 }
 
 /** Compilation and proof replay must use the same native resolver settings. */
@@ -613,12 +634,70 @@ export function localGraphResolver(options: BuildOptions) {
   };
 }
 
+const parseBanner = (js: string) =>
+  parseSync(js, { babelrc: false, configFile: false, sourceType: "module" })
+    ?.program;
+let createRequireBanner: t.Program | undefined;
+
+// Native dependencies initialize before the banner. For the known Node shim,
+// the graph walk checks whether a dependency can observe either local binding.
+function independentBannerBindings(
+  js: string
+): ReadonlySet<string> | undefined {
+  try {
+    const program = parseBanner(js);
+    if (!program) return;
+    if (
+      !program.body.length &&
+      !program.directives.length &&
+      !program.interpreter
+    )
+      return new Set();
+    createRequireBanner ??= parseBanner(
+      'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);'
+    );
+    if (
+      createRequireBanner &&
+      t.isNodesEquivalent(program, createRequireBanner)
+    )
+      return new Set(["createRequire", "require"]);
+  } catch {
+    // A banner can also be a fragment. Keep unproved setup in the child.
+  }
+}
+
+// CommonJS exports its namespace as a unit. Check local tree shaking with
+// the active compiler on the very bytes we watch, without executing a module
+// or invoking another build's resolve/load hooks.
+async function sameCommonJsCallOutput(build: PluginBuild, source: string) {
+  const options = build.initialOptions;
+  const print = (ignoreAnnotations: boolean) =>
+    build.esbuild.transform(source, {
+      platform: "node",
+      format: "cjs",
+      target: options.target,
+      supported: options.supported,
+      tsconfigRaw: options.tsconfigRaw,
+      treeShaking: options.treeShaking ?? true,
+      minify: options.minify,
+      minifySyntax: options.minifySyntax,
+      minifyIdentifiers: options.minifyIdentifiers,
+      // Omit printed PURE markers when comparing the executable code.
+      minifyWhitespace: true,
+      keepNames: options.keepNames,
+      ignoreAnnotations
+    });
+  const [honored, ignored] = await Promise.all([print(false), print(true)]);
+  return honored.code === ignored.code;
+}
+
 async function mappedLocalImports(
   entry: string,
   options: BuildOptions,
   resolveLocal: ReturnType<typeof localGraphResolver>["select"],
   readBytes: boolean,
   launch: ReturnType<typeof nodeLaunch>,
+  keepsCommonJsCalls: (source: string) => Promise<boolean>,
   hostHook?: (kind: "resolve" | "load", path: string) => boolean
 ) {
   const preserveNativeLinks = launch.preserveSymlinks !== false;
@@ -670,7 +749,9 @@ async function mappedLocalImports(
       files.set(file, null);
     }
   }
-  let needsChild = false;
+  const banner = options.banner?.js;
+  const bannerBindings = banner ? independentBannerBindings(banner) : undefined;
+  let needsChild = !!banner && !bannerBindings;
   // Node imposes the nearest explicit package type even when this script has
   // no require calls. Cache manifest lookup across scripts in this traversal.
   const packageTypes = new Map<
@@ -725,10 +806,23 @@ async function mappedLocalImports(
     const bytes = await manifestBytes(manifest);
     if (!bytes) return;
     const target = createRequire(issuer).resolve(spec);
-    if (commonjs) return target;
     const exports = JSON.parse(
       bytes.toString("utf8").replace(/^\uFEFF/, "")
     ).exports;
+    const subpath = spec.slice(name.length + 1);
+    if (commonjs) {
+      // Without an exports map Node probes the bare subpath just like a
+      // relative require. A preferred extension can appear beside the winner.
+      if (exports == null && subpath) {
+        const candidate = resolve(dirname(manifest), subpath);
+        watchDirs.add(dirname(candidate));
+        if (target.startsWith(candidate + sep)) {
+          watchDirs.add(candidate);
+          await manifestBytes(join(candidate, "package.json"));
+        }
+      }
+      return target;
+    }
     const key = "." + spec.slice(name.length);
     const entry =
       typeof exports === "string" && key === "." ? exports : exports?.[key];
@@ -767,7 +861,8 @@ async function mappedLocalImports(
       const bytes = await boundedBytes(path);
       if (!parse) continue;
       scriptFiles.push(target);
-      const ast = parseSync(bytes.toString("utf8"), {
+      const source = bytes.toString("utf8");
+      const ast = parseSync(source, {
         babelrc: false,
         configFile: false,
         sourceType: "unambiguous",
@@ -782,8 +877,23 @@ async function mappedLocalImports(
         break;
       }
       const explicitFormat = await scriptFormat(path);
+      const comments = options.ignoreAnnotations ? undefined : ast.comments;
       if (
-        explicitFormat === "commonjs" &&
+        comments?.some((c) => /[@#]__NO_SIDE_EFFECTS__/.test(c.value)) ||
+        (comments?.some((c) => /[@#]__PURE__/.test(c.value)) &&
+          (ast.program.sourceType !== "script" ||
+            explicitFormat === "module" ||
+            (explicitFormat === "unspecified" &&
+              launch.defaultModule !== false) ||
+            !(await keepsCommonJsCalls(source))))
+      ) {
+        needsChild = true;
+        break;
+      }
+      if (
+        // Untyped .js can be interpreted as CJS when syntax detection is
+        // disabled. Only an explicit ESM format guarantees this source loads.
+        explicitFormat !== "module" &&
         ast.program.sourceType === "module"
       ) {
         needsChild = true;
@@ -824,8 +934,27 @@ async function mappedLocalImports(
         if (
           t.isCallExpression(node) &&
           t.isIdentifier(node.callee, { name: "require" })
-        )
+        ) {
           checkRequire = true;
+          // The require check below proves that esbuild resolves these calls
+          // inside the bundle. Their callee never reads a banner binding.
+          if (
+            bannerBindings?.size &&
+            node.arguments.length === 1 &&
+            t.isStringLiteral(node.arguments[0]) &&
+            !Module.isBuiltin(node.arguments[0].value)
+          )
+            return t.traverseFast.skip;
+        }
+        // A matching identifier or direct eval may read the banner's scope.
+        if (
+          bannerBindings?.size &&
+          t.isIdentifier(node) &&
+          (bannerBindings.has(node.name) || node.name === "eval")
+        ) {
+          needsChild = true;
+          return t.traverseFast.stop;
+        }
         if (
           needsChild ||
           !(
@@ -999,6 +1128,19 @@ async function mappedLocalImports(
             break;
           }
           const physical = await realpath(selected.path);
+          if (
+            !process.features.require_module &&
+            extname(physical) !== ".json"
+          ) {
+            const format = await scriptFormat(physical);
+            if (
+              format === "module" ||
+              (format === "unspecified" && launch.defaultModule !== false)
+            ) {
+              needsChild = true;
+              break;
+            }
+          }
           if (!relative) {
             const local = await bareTarget(spec, path, true);
             if (!local || local !== selected.path) {
@@ -1162,7 +1304,8 @@ export function resolvedImportPlugin(
   async function localInputs(
     path: string,
     buildOptions: BuildOptions,
-    launch: ReturnType<typeof nodeLaunch>
+    launch: ReturnType<typeof nodeLaunch>,
+    keepsCommonJsCalls: (source: string) => Promise<boolean>
   ) {
     const resolver = localGraphResolver(buildOptions);
     const graph = await mappedLocalImports(
@@ -1171,6 +1314,7 @@ export function resolvedImportPlugin(
       resolver.select,
       readers.callerReadsBytes,
       launch,
+      keepsCommonJsCalls,
       hostHook
     ).finally(() => resolver.dispose());
     return {
@@ -1309,13 +1453,18 @@ export function resolvedImportPlugin(
                 build.initialOptions.platform !== "node" ||
                 Object.keys(build.initialOptions.define ?? {}).length > 0 ||
                 (mode === "script" &&
-                  (dropsChildCode(build.initialOptions) ||
+                  (requiresChildScriptTransform(build.initialOptions) ||
                     (resolve(mapping) !== path &&
                       launch.preserveSymlinks !== false) ||
                     build.initialOptions.inject?.some(
                       (file) => !isOfficialInject?.(file)
                     ))) ||
-                (attributed && !launch.known) ||
+                (attributed &&
+                  (!launch.known ||
+                    !preservesImportAttributes(
+                      build.initialOptions,
+                      args.kind
+                    ))) ||
                 mode === "child" ||
                 (mode === "text" && !(await supportsNativeText()))
               : attributed);
@@ -1371,7 +1520,16 @@ export function resolvedImportPlugin(
             local = await (localImports ??= localInputs(
               path,
               build.initialOptions,
-              launch
+              launch,
+              async (source) => {
+                if (!runtime) return false;
+                const { imported, required } = await getNativeTargets();
+                return (
+                  imported === path &&
+                  required === path &&
+                  sameCommonJsCallOutput(build, source)
+                );
+              }
             ));
             child = local.needsChild;
             if (child) runtime = path === (await getNativeTargets()).required;
@@ -1470,14 +1628,26 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
       build.onStart(() => {
         started = true;
         esm = build.initialOptions.format === "esm";
+        // Replay builds with the standard transform options and no JS banner.
         if (
           signature(build.initialOptions) !== expectedContext ||
-          dropsChildCode(build.initialOptions)
+          requiresChildScriptTransform(build.initialOptions) ||
+          build.initialOptions.banner?.js
         )
           unknown = true;
       });
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (args.pluginData === resolving || unknown) return;
+        if (
+          args.path === "@vanilla-extract/css/fileScope" &&
+          options.resolvedImports?.[args.path] &&
+          (build.initialOptions.ignoreAnnotations ||
+            (Object.keys(args.with).length > 0 &&
+              !preservesImportAttributes(build.initialOptions, args.kind)))
+        ) {
+          unknown = true;
+          return;
+        }
         if (args.pluginData != null || !["file", ""].includes(args.namespace)) {
           unknown = true;
           return;

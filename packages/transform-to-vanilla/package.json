@@ -63,9 +63,11 @@
   "prettier": "prettier-config-custom",
   "devDependencies": {
     "@mincho-js/debug-log": "workspace:^",
+    "@tanstack/oracles": "catalog:",
     "@types/node": "catalog:",
     "@vanilla-extract/css": "catalog:",
     "eslint-config-custom": "workspace:^",
+    "fast-check": "catalog:",
     "prettier-config-custom": "workspace:^",
     "tsconfig-custom": "workspace:^",
     "tslib": "catalog:",

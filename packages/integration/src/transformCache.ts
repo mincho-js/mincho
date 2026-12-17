@@ -46,14 +46,16 @@ function digest(value: unknown): string {
   return cacheDigest(JSON.stringify(value) ?? "undefined");
 }
 
-function runtimeDigest(value: ConsumerRuntimeSource | undefined): string {
+function runtimeDigest(
+  value: ConsumerRuntimeSource | undefined,
+  validated = hasValidatedPatternIntrinsicEffects(value)
+): string {
   return digest(
     value && {
       ...value,
-      validatedPatternIntrinsicEffects:
-        hasValidatedPatternIntrinsicEffects(value),
-      // Observe actual emitted bytes even if a host reuses its declared version.
-      sourceHash:
+      validatedPatternIntrinsicEffects: validated,
+      // Compare emitted bytes independently of the declared sourceHash and version.
+      source:
         typeof value.source === "string"
           ? cacheDigest(value.source)
           : undefined,
@@ -160,7 +162,7 @@ async function transformWithInputs(
     options.inputSourceMap,
     options.commonJsToEsm,
     babel,
-    consumerRuntimeSource ? "consumer-runtime/v1" : undefined,
+    consumerRuntimeSource ? "consumer-runtime/v2" : undefined,
     process.env.NODE_ENV,
     process.env.BABEL_ENV
   ])}`;
@@ -246,10 +248,11 @@ async function transformWithInputs(
             )
               cacheable = false;
 
+            const validated = hasValidatedPatternIntrinsicEffects(value);
             observations.push({
               kind: "consumer-runtime",
               args,
-              digest: runtimeDigest(value),
+              digest: runtimeDigest(value, validated),
               files
             });
 
@@ -260,7 +263,24 @@ async function transformWithInputs(
               cacheable = false;
             }
 
-            return value;
+            if (value?.source === undefined) return value;
+            const validate = value.validatesPatternIntrinsicEffects;
+            if (!validate) return value;
+            // The consumer may validate again after the fingerprint await.
+            // Only retain the result if it used the same authority as the key.
+            return {
+              ...value,
+              validatesPatternIntrinsicEffects(view) {
+                try {
+                  const current = validate(view);
+                  if (current !== validated) cacheable = false;
+                  return current;
+                } catch (error) {
+                  cacheable = false;
+                  throw error;
+                }
+              }
+            };
           } catch (error) {
             cacheable = false;
 

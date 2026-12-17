@@ -2,7 +2,7 @@
 
 exports[`minchoBabelPlugin > already exported 1`] = `
 [
-  "extracted_1etlg14.css.ts",
+  "extracted_1cnzu0f.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: 'red'
@@ -12,14 +12,14 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > already exported 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1etlg14.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1cnzu0f.css.ts";
 export const red = _$mincho$$red2;
 console.log(red);"
 `;
 
 exports[`minchoBabelPlugin > arrow function bindings 1`] = `
 [
-  "extracted_3jiior.css.ts",
+  "extracted_uhbv6b.css.ts",
   "import { style } from '@mincho-js/css';
 const utility = {
   gap: size => ({
@@ -34,7 +34,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > arrow function bindings 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_3jiior.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_uhbv6b.css.ts";
 const utility = {
   gap: size => ({
     gap: size
@@ -46,7 +46,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > arrow function bindings 3`] = `
 [
-  "extracted_9iej5n.css.ts",
+  "extracted_1b6ovl4.css.ts",
   "import { style } from '@mincho-js/css';
 const getStyles = color => ({
   color
@@ -59,7 +59,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > arrow function bindings 4`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_9iej5n.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1b6ovl4.css.ts";
 const getStyles = color => ({
   color
 });
@@ -69,7 +69,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > binding ordering 1`] = `
 [
-  "extracted_ha0lh4.css.ts",
+  "extracted_1enbfjm.css.ts",
   "import { style } from '@mincho-js/css';
 const color = 'red';
 export var _$mincho$$red = style({
@@ -80,7 +80,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > binding ordering 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_ha0lh4.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1enbfjm.css.ts";
 const color = 'red';
 const red = _$mincho$$red2;
 const longClass = \`abc \${red}\`;
@@ -89,7 +89,7 @@ console.log(longClass);"
 
 exports[`minchoBabelPlugin > export default style 1`] = `
 [
-  "extracted_w4qxwb.css.ts",
+  "extracted_13wgh39.css.ts",
   "import { style } from "@mincho-js/css";
 export var _$mincho$$unknown = style({
   color: "red"
@@ -99,13 +99,13 @@ var _$mincho$$unknown2 = _$mincho$$unknown;",
 `;
 
 exports[`minchoBabelPlugin > export default style 2`] = `
-"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_w4qxwb.css.ts";
+"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_13wgh39.css.ts";
 export default _$mincho$$unknown2;"
 `;
 
 exports[`minchoBabelPlugin > extracts $mincho function 1`] = `
 [
-  "extracted_10rbtgw.css.ts",
+  "extracted_154oym5.css.ts",
   "import { mincho$ } from '@mincho-js/css';
 export var _$mincho$$red = mincho$(() => {
   return 2 + 2;
@@ -115,14 +115,14 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > extracts $mincho function 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_10rbtgw.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_154oym5.css.ts";
 const red = _$mincho$$red2;
 console.log(red);"
 `;
 
 exports[`minchoBabelPlugin > extracts style function 1`] = `
 [
-  "extracted_scbqxm.css.ts",
+  "extracted_1rmmf4b.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: "red"
@@ -132,14 +132,14 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > extracts style function 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_scbqxm.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1rmmf4b.css.ts";
 const red = _$mincho$$red2;
 console.log(red);"
 `;
 
 exports[`minchoBabelPlugin > function declaration bindings 1`] = `
 [
-  "extracted_vn4szn.css.ts",
+  "extracted_xq4b7s.css.ts",
   "import { style } from '@mincho-js/css';
 function getColor() {
   return 'red';
@@ -152,7 +152,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > function declaration bindings 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_vn4szn.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_xq4b7s.css.ts";
 function getColor() {
   return 'red';
 }
@@ -162,7 +162,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > function declaration bindings 3`] = `
 [
-  "extracted_10et0ti.css.ts",
+  "extracted_1whgihe.css.ts",
   "import { style } from '@mincho-js/css';
 function getStyles(color) {
   return {
@@ -177,7 +177,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > function declaration bindings 4`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_10et0ti.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1whgihe.css.ts";
 function getStyles(color) {
   return {
     color
@@ -189,7 +189,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > global styles 1`] = `
 [
-  "extracted_dk6d8j.css.ts",
+  "extracted_1s8r5br.css.ts",
   "import { globalStyle } from '@mincho-js/css';
 export var _$mincho$$unknown = globalStyle('html, body', {
   color: 'red'
@@ -199,13 +199,13 @@ var _$mincho$$unknown2 = _$mincho$$unknown;",
 `;
 
 exports[`minchoBabelPlugin > global styles 2`] = `
-"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_dk6d8j.css.ts";
+"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_1s8r5br.css.ts";
 _$mincho$$unknown2;"
 `;
 
 exports[`minchoBabelPlugin > hoisting same variable name in different scope 1`] = `
 [
-  "extracted_tdajrt.css.ts",
+  "extracted_1ys6c6e.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: 'red'
@@ -219,7 +219,7 @@ var _$mincho$$red4 = _$mincho$$red3;",
 `;
 
 exports[`minchoBabelPlugin > hoisting same variable name in different scope 2`] = `
-"import { _$mincho$$red as _$mincho$$red2, _$mincho$$red3 as _$mincho$$red4 } from "extracted_tdajrt.css.ts";
+"import { _$mincho$$red as _$mincho$$red2, _$mincho$$red3 as _$mincho$$red4 } from "extracted_1ys6c6e.css.ts";
 const red = _$mincho$$red2;
 console.log(red);
 function SomeComponent() {
@@ -230,7 +230,7 @@ function SomeComponent() {
 
 exports[`minchoBabelPlugin > hoists array member 1`] = `
 [
-  "extracted_vj95yp.css.ts",
+  "extracted_a7acsw.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$arr = style({
   color: "red"
@@ -244,14 +244,14 @@ var _$mincho$$arr4 = _$mincho$$arr3;",
 `;
 
 exports[`minchoBabelPlugin > hoists array member 2`] = `
-"import { _$mincho$$arr as _$mincho$$arr2, _$mincho$$arr3 as _$mincho$$arr4 } from "extracted_vj95yp.css.ts";
+"import { _$mincho$$arr as _$mincho$$arr2, _$mincho$$arr3 as _$mincho$$arr4 } from "extracted_a7acsw.css.ts";
 const arr = [1, 2, _$mincho$$arr2, 4, _$mincho$$arr4];
 console.log(arr);"
 `;
 
 exports[`minchoBabelPlugin > hoists inline expression 1`] = `
 [
-  "extracted_1czbiel.css.ts",
+  "extracted_ji1knm.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$str = style({
   color: "red"
@@ -261,14 +261,14 @@ var _$mincho$$str2 = _$mincho$$str;",
 `;
 
 exports[`minchoBabelPlugin > hoists inline expression 2`] = `
-"import { _$mincho$$str as _$mincho$$str2 } from "extracted_1czbiel.css.ts";
+"import { _$mincho$$str as _$mincho$$str2 } from "extracted_ji1knm.css.ts";
 const str = \`abc \${_$mincho$$str2}\`;
 console.log(str);"
 `;
 
 exports[`minchoBabelPlugin > hoists object property 1`] = `
 [
-  "extracted_1ejonqt.css.ts",
+  "extracted_10bpa21.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$key = style({
   color: "red"
@@ -278,7 +278,7 @@ var _$mincho$$key2 = _$mincho$$key;",
 `;
 
 exports[`minchoBabelPlugin > hoists object property 2`] = `
-"import { _$mincho$$key as _$mincho$$key2 } from "extracted_1ejonqt.css.ts";
+"import { _$mincho$$key as _$mincho$$key2 } from "extracted_10bpa21.css.ts";
 const obj = {
   nested: {
     key: _$mincho$$key2
@@ -289,7 +289,7 @@ console.log(obj);"
 
 exports[`minchoBabelPlugin > inside block scope 1`] = `
 [
-  "extracted_tt1y80.css.ts",
+  "extracted_dtf751.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: 'red'
@@ -299,7 +299,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > inside block scope 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_tt1y80.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_dtf751.css.ts";
 {
   const red = _$mincho$$red2;
   console.log(red);
@@ -308,7 +308,7 @@ exports[`minchoBabelPlugin > inside block scope 2`] = `
 
 exports[`minchoBabelPlugin > inside jsx expression 1`] = `
 [
-  "extracted_u92xlr.css.ts",
+  "extracted_zpv1u2.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$App = style({
   color: 'red'
@@ -318,7 +318,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > inside jsx expression 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_u92xlr.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_zpv1u2.css.ts";
 function App() {
   return <div class={_$mincho$$App2}>Hello</div>;
 }
@@ -327,7 +327,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > mincho-ignore doesn't extract expression 1`] = `
 [
-  "extracted_x37u6f.css.ts",
+  "extracted_yv50p4.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: "red"
@@ -337,14 +337,14 @@ var /* mincho-ignore */_$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > mincho-ignore doesn't extract expression 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_x37u6f.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_yv50p4.css.ts";
 const red = /* mincho-ignore */_$mincho$$red2;
 console.log(red);"
 `;
 
 exports[`minchoBabelPlugin > mincho-ignore on parent node 1`] = `
 [
-  "extracted_1ria1l2.css.ts",
+  "extracted_1t9kpp2.css.ts",
   "import { globalStyle } from '@mincho-js/css';
 
 /* mincho-ignore */
@@ -356,13 +356,13 @@ var _$mincho$$unknown2 = _$mincho$$unknown;",
 `;
 
 exports[`minchoBabelPlugin > mincho-ignore on parent node 2`] = `
-"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_1ria1l2.css.ts";
+"import { _$mincho$$unknown as _$mincho$$unknown2 } from "extracted_1t9kpp2.css.ts";
 /* mincho-ignore */_$mincho$$unknown2;"
 `;
 
 exports[`minchoBabelPlugin > move bindings along with extracted style 1`] = `
 [
-  "extracted_1ps44e0.css.ts",
+  "extracted_pkfq7d.css.ts",
   "import { style } from '@mincho-js/css';
 const redColor = 'red';
 export var _$mincho$$red = style({
@@ -373,7 +373,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > move bindings along with extracted style 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1ps44e0.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_pkfq7d.css.ts";
 const redColor = 'red';
 const red = _$mincho$$red2;
 console.log(red);"
@@ -381,7 +381,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > multiple variable declarators in one declaration 1`] = `
 [
-  "extracted_qqccj2.css.ts",
+  "extracted_j752hv.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$red = style({
   color: 'red'
@@ -399,7 +399,7 @@ var _$mincho$$green2 = _$mincho$$green;",
 `;
 
 exports[`minchoBabelPlugin > multiple variable declarators in one declaration 2`] = `
-"import { _$mincho$$red as _$mincho$$red2, _$mincho$$blue as _$mincho$$blue2, _$mincho$$green as _$mincho$$green2 } from "extracted_qqccj2.css.ts";
+"import { _$mincho$$red as _$mincho$$red2, _$mincho$$blue as _$mincho$$blue2, _$mincho$$green as _$mincho$$green2 } from "extracted_j752hv.css.ts";
 const red = _$mincho$$red2,
   blue = _$mincho$$blue2,
   green = _$mincho$$green2;
@@ -408,7 +408,7 @@ console.log(red, blue, green);"
 
 exports[`minchoBabelPlugin > nested bindings 1`] = `
 [
-  "extracted_1xp9y13.css.ts",
+  "extracted_3pycs.css.ts",
   "import { style } from '@mincho-js/css';
 const theme = {
   color: 'red'
@@ -423,7 +423,7 @@ var _$mincho$$red2 = _$mincho$$red;",
 `;
 
 exports[`minchoBabelPlugin > nested bindings 2`] = `
-"import { _$mincho$$red as _$mincho$$red2 } from "extracted_1xp9y13.css.ts";
+"import { _$mincho$$red as _$mincho$$red2 } from "extracted_3pycs.css.ts";
 const theme = {
   color: 'red'
 };
@@ -435,7 +435,7 @@ console.log(red);"
 
 exports[`minchoBabelPlugin > non-Mincho styled calls are ignored 1`] = `
 [
-  "extracted_17gu07x.css.ts",
+  "extracted_1538eqa.css.ts",
   "",
 ]
 `;
@@ -453,7 +453,7 @@ console.log(Button, Link);"
 
 exports[`minchoBabelPlugin > react styled components get converted to runtime 1`] = `
 [
-  "extracted_1q59b9y.css.ts",
+  "extracted_or8ws.css.ts",
   "import { rules as _rules } from "@mincho-js/css";
 export var _$mincho$$Button = _rules({
   base: {
@@ -471,7 +471,7 @@ var _$mincho$$Link2 = _$mincho$$Link;",
 `;
 
 exports[`minchoBabelPlugin > react styled components get converted to runtime 2`] = `
-"import { _$mincho$$Button as _$mincho$$Button2, _$mincho$$Link as _$mincho$$Link2 } from "extracted_1q59b9y.css.ts";
+"import { _$mincho$$Button as _$mincho$$Button2, _$mincho$$Link as _$mincho$$Link2 } from "extracted_or8ws.css.ts";
 import { $$styled as _$$styled } from "@mincho-js/react/runtime";
 const Button = /* @__PURE__ */_$$styled("button", _$mincho$$Button2);
 const Link = /* @__PURE__ */_$$styled("a", _$mincho$$Link2);
@@ -480,7 +480,7 @@ console.log(Button, Link);"
 
 exports[`minchoBabelPlugin > same binding in multiple declarations 1`] = `
 [
-  "extracted_141089g.css.ts",
+  "extracted_1jymluf.css.ts",
   "import { style } from '@mincho-js/css';
 const color = 'red';
 export var _$mincho$$foreground = style({
@@ -495,7 +495,7 @@ var _$mincho$$background2 = _$mincho$$background;",
 `;
 
 exports[`minchoBabelPlugin > same binding in multiple declarations 2`] = `
-"import { _$mincho$$foreground as _$mincho$$foreground2, _$mincho$$background as _$mincho$$background2 } from "extracted_141089g.css.ts";
+"import { _$mincho$$foreground as _$mincho$$foreground2, _$mincho$$background as _$mincho$$background2 } from "extracted_1jymluf.css.ts";
 const color = 'red';
 const foreground = _$mincho$$foreground2;
 const background = _$mincho$$background2;

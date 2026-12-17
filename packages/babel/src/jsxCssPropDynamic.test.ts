@@ -1,9 +1,20 @@
+import { transformSync as transformJsx } from "esbuild";
+import { executeModule } from "./testUtils/executeModule.js";
+import * as mincho from "@mincho-js/css";
+import { vx } from "@mincho-js/transform-runtime";
+import {
+  mockAdapter,
+  removeAdapter,
+  setAdapter
+} from "@vanilla-extract/css/adapter";
+import { endFileScope, setFileScope } from "@vanilla-extract/css/fileScope";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { STATIC_CSS_EVAL_LIMITS } from "./staticCssEval/types.js";
 import {
   babelTransform,
   captureJsxCssPropFailure,
+  executeJsxCssPropRuntime,
   collectDynamicCssVariableRuleSnapshot,
   createUnsupportedReexportStaticCssEvalProvider,
   jsxCssPropErrorMessages,
@@ -42,6 +53,273 @@ describe("minchoBabelPlugin", () => {
     expect(code).not.toContain("ix");
     expect(code).not.toMatch(/vx[^\n]+from "@mincho-js\/css"/);
   });
+
+  it.each([
+    ["padding: spacing(8), color: tone", 8, "px = 4"],
+    ["color: tone, padding: spacing(8)", 8, "px = 4"],
+    ["padding: spacing(), color: tone", 4, "px = 4"],
+    ["padding: spacing(8, undefined), color: tone", 8, "px = 4, unused = 1"]
+  ])(
+    "keeps a local spacing call alongside a render-time color (%s)",
+    (declarations, padding, params) => {
+      const source = `
+        function spacing(${params}) { return px; }
+        const App = ({ tone }: { tone: string }) => <div css={{ ${declarations} }} />;
+      `;
+      const { code, result } = babelTransform(source, {
+        jsxCssProp: true,
+        optimize: { pureFunctions: true }
+      });
+
+      expect(result[1]).toMatch(new RegExp(`\\bpadding: ${padding}\\s*[,}]`));
+      expect(result[1]).toMatch(/color: _\$mincho\$\$App\w*ColorVar/);
+      expect(code).toContain('_vx(tone, "px", true)');
+      expect(
+        executeJsxCssPropRuntime(code, 'return App({ tone: "red" });')
+      ).toEqual({
+        className: "css-rule",
+        style: { "css-rule": "red" }
+      });
+    }
+  );
+
+  it.each([
+    ["8", "10px", 0],
+    ["", "15px", 1]
+  ] as const)(
+    "keeps arithmetic with a supplied or reached browser default at render (%s)",
+    (argument, padding, reads) => {
+      const { code, result } = babelTransform(
+        `
+          function spacing(px = window.size) { return px; }
+          const App = ({ tone }) =>
+            <div css={{ color: tone, padding: spacing(${argument}) + 2 }} />;
+        `,
+        { jsxCssProp: true, optimize: { pureFunctions: true } }
+      );
+      expect(result[1]).toMatch(/padding: .*PaddingVar/);
+      expect(result[1]).not.toContain("window.size");
+      expect(
+        executeJsxCssPropRuntime(
+          code,
+          `let reads = 0;
+           const window = { get size() { reads++; return 13; } };
+           const props = App({ tone: "teal" });
+           return { reads, values: Object.values(props.style) };`
+        )
+      ).toEqual({ reads, values: expect.arrayContaining([padding]) });
+    }
+  );
+
+  it("links signed spacing calls to the rendered class alongside binary operands", () => {
+    const { code, result } = babelTransform(
+      `
+        function spacing(px = window.size) { return px; }
+        function App(tone) {
+          return <div css={{
+            color: tone,
+            marginLeft: -spacing(8),
+            marginRight: +spacing(8),
+            marginTop: spacing(8) + 2,
+            marginBottom: spacing() + 2
+          }} />;
+        }
+      `,
+      { jsxCssProp: true, optimize: { pureFunctions: true } }
+    );
+    const rules = new Map<string, object>();
+    setAdapter({
+      ...mockAdapter,
+      appendCss(block) {
+        if (block.type === "local") rules.set(block.selector, block.rule);
+      }
+    });
+    setFileScope("spacing.css.ts", "spacing");
+    let sheet;
+    try {
+      sheet = executeModule(result[1], { "@mincho-js/css": mincho });
+    } finally {
+      endFileScope();
+      removeAdapter();
+    }
+    const app = renderDynamicRule(
+      `${code}
+       export let reads = 0;
+       const window = { get size() { reads++; return 13; } };
+       export const props = App("teal");`,
+      result[0],
+      sheet
+    );
+    const { className, style } = app.props as {
+      className: string;
+      style: Record<string, string>;
+    };
+    const values = Object.entries(rules.get(className)!).map(([key, ref]) => [
+      key,
+      style[mincho.getVarName(ref)]
+    ]);
+    expect(Object.fromEntries(values)).toEqual({
+      color: "teal",
+      marginLeft: "-8px",
+      marginRight: "8px",
+      marginTop: "10px",
+      marginBottom: "15px"
+    });
+    expect(app.reads).toBe(1);
+  });
+
+  it.each([
+    ["8", '(n + 1) + "px"', "9px", 0],
+    ["", '(n + 1) + "px"', "14px", 1],
+    ["8", "n", "8px", 0]
+  ] as const)(
+    "keeps spacing(%s) inside a render-local formatter returning %s",
+    (argument, value, padding, reads) => {
+      const { code, result } = babelTransform(
+        `
+          function spacing(px = window.size) { return px; }
+          function App(tone) {
+            function format(n) { return ${value}; }
+            return <div css={{ color: tone, padding: format(spacing(${argument})) }} />;
+          }
+        `,
+        { jsxCssProp: true, optimize: { pureFunctions: true } }
+      );
+      const runtime = `${code}
+        export let reads = 0;
+        const window = { get size() { reads++; return 13; } };
+        export const props = App("purple");`;
+      const { app, rule } = executeDynamicRule(runtime, result);
+      expect(rule).toEqual({ color: "var(--v1)", padding: "var(--v2)" });
+      expect(app.props).toEqual({
+        className: "box",
+        style: { "--v1": "purple", "--v2": padding }
+      });
+      expect(app.reads).toBe(reads);
+    }
+  );
+
+  it("does not pass a sidecar rule object through a render-local helper", () => {
+    const failure = captureJsxCssPropFailure(
+      `function spacing(px = window.size) { return { padding: px }; }
+       function App(tone) {
+         function identity(value) { return value; }
+         return <div css={{ color: tone, padding: identity(spacing(8)) }} />;
+       }`,
+      { jsxCssProp: true }
+    );
+    expect(failure.error.message).toMatch(
+      /Mincho JSX css prop|Cannot statically evaluate/
+    );
+    expect(failure.code).not.toContain("_css(");
+  });
+
+  it("reads a shadowed undefined argument in a mixed declaration at render", () => {
+    const source = `
+      function spacing(px = 4, unused = 1) { return px; }
+      function App(read, undefined) {
+        return <div css={{color: read(), padding: spacing(undefined, 1)}} />;
+      }
+    `;
+    expect(
+      runJsxCssPropRuntime(
+        source,
+        'return Object.values(App(() => "red", 12).style);'
+      )
+    ).toContain("12px");
+  });
+
+  it.each([
+    ["8", "8px", ["color", "after"]],
+    ["", "4px", ["color", "default", "after"]]
+  ] as const)(
+    "preserves default evaluation in a mixed declaration call spacing(%s)",
+    (argument, padding, events) => {
+      const source = `
+        const events = [];
+        function readDefault() { events.push("default"); return 4; }
+        function spacing(px = readDefault()) { return px; }
+        function App(read) {
+          return <div css={{ color: read("color"), padding: spacing(${argument}) }}
+            title={read("after")} />;
+        }
+      `;
+      expect(
+        runJsxCssPropRuntime(
+          source,
+          `const props = App(name => { events.push(name); return "red"; });
+           return { events, className: props.className, values: Object.values(props.style) };`
+        )
+      ).toEqual({
+        events,
+        className: "css-rule",
+        values: expect.arrayContaining([padding])
+      });
+    }
+  );
+
+  it("evaluates an effectful sibling helper once before later CSS and JSX reads", () => {
+    const source = `
+      const events = [];
+      function spacing(px = 4) { return px; }
+      function margin(px) { events.push("margin"); return px; }
+      function App(read) {
+        return <div css={{ padding: spacing(8), margin: margin(3), color: read("color") }}
+          title={read("after")} />;
+      }
+    `;
+    const { result } = babelTransform(source, { jsxCssProp: true });
+    expect(result[1]).toMatch(/\bpadding: 8\s*[,}]/);
+    expect(result[1]).not.toContain("margin(3)");
+    expect(
+      runJsxCssPropRuntime(
+        source,
+        `App(name => { events.push(name); return "red"; });
+         return events;`
+      )
+    ).toEqual(["margin", "color", "after"]);
+  });
+
+  it.each([
+    ["a rule object", "px = 4", "{ padding: px }", "8"],
+    [
+      "a nested invocation with an erased this parameter",
+      "px = 4",
+      "(function (this: void, size = 4) { return size; })(px)",
+      "8"
+    ],
+    [
+      "a rule object after a skipped default",
+      "px = window.size, unused = 1",
+      "{ padding: px }",
+      "8"
+    ],
+    [
+      "the object from a reached default",
+      "first = window.size, px = {}",
+      "px",
+      "8, undefined"
+    ],
+    [
+      "a value supplied through spread",
+      "px = window.size, unused = 1",
+      "px",
+      "...[8]"
+    ]
+  ])(
+    "keeps a mixed declaration helper returning %s on its rejection path",
+    (_label, params, value, args) => {
+      const failure = captureJsxCssPropFailure(
+        `function rule(${params}) { return ${value}; }
+       function App(tone) { return <div css={{ padding: rule(${args}), color: tone }} />; }`,
+        { jsxCssProp: true }
+      );
+      expect(failure.error.message).toContain(
+        "call expressions are not evaluated by Babel"
+      );
+      expect(failure.code).not.toContain("_css(");
+    }
+  );
 
   it("lowers static-shape array spread dynamic leaves through CSS variables and rejects runtime spreads", () => {
     const source = `
@@ -3127,3 +3405,52 @@ it.each(["{}", "{name:undefined}", "{__proto__:null}"])(
     else expect(run().result[1]).toContain("getStyles");
   }
 );
+
+function executeDynamicRule(code: string, result: [string, string]) {
+  let next = 0;
+  let rule: Record<string, string> = {};
+  const css = {
+    createVar: () => `var(--v${++next})`,
+    getVarName: (variable: string) => variable.slice(4, -1),
+    css: (value: Record<string, string>) => {
+      rule = value;
+      return "box";
+    }
+  };
+  const sheet = executeModule(result[1], { "@mincho-js/css": css });
+  return { app: renderDynamicRule(code, result[0], sheet), rule };
+}
+
+function renderDynamicRule(code: string, id: string, sheet: object) {
+  return executeModule(
+    transformJsx(code, { loader: "jsx", jsx: "automatic" }).code,
+    {
+      [id]: sheet,
+      "@mincho-js/transform-runtime": { vx },
+      "react/jsx-runtime": { jsx: (_tag: string, props: object) => props }
+    }
+  );
+}
+
+it("retains a supplied important return value and applies priority at the declaration", () => {
+  const source = `
+    export const events=[];
+    function readDefault(){ events.push("default"); return "purple"; }
+    function color(value = readDefault()){return value;}
+    export function App(props){ return <div css={{padding:props.gap,color:color("red !important")}}/>; }
+  `;
+  const { code, result } = babelTransform(source, { jsxCssProp: true });
+  expect(result[1]).toMatch(/color:[^\n]*!important/);
+  expect(code.match(/\bcolor\("red !important"\)/g)).toHaveLength(1);
+  const { app, rule } = executeDynamicRule(code, result);
+  const view = (
+    app.App as (props: { gap: number }) => {
+      className: string;
+      style: Record<string, string>;
+    }
+  )({ gap: 4 });
+  expect(view.className).toBe("box");
+  expect(view.style).toEqual({ "--v1": "4px", "--v2": "red" });
+  expect(rule).toEqual({ padding: "var(--v1)", color: "var(--v2) !important" });
+  expect(app.events).toEqual([]);
+});

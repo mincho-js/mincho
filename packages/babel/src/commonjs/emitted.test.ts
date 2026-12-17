@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve } from "node:path/posix";
 import { transformSync } from "@babel/core";
 import { describe, expect, it } from "vitest";
 import { commonJsToEsmPlugin, inspectCommonJs } from "./esm.js";
@@ -138,6 +138,127 @@ describe("host-emitted CommonJS publications", () => {
       const projected = snapshot["className"];
       export { projected as className };`;
   }
+
+  const earlyDefault = (kind: string) =>
+    wrapper()
+      .replace("export default snapshot;", "")
+      .replace(
+        "const snapshot =",
+        `export default snapshot; ${kind} snapshot =`
+      );
+  it.each([
+    ["early var default", earlyDefault("var"), "undefined"],
+    ["early const default", earlyDefault("const"), "ReferenceError"],
+    [
+      "destructured snapshot",
+      wrapper('out.nested = {className:"blue"};').replace(
+        "const snapshot =",
+        "const {nested: snapshot} ="
+      ),
+      "blue"
+    ],
+    [
+      "destructured module",
+      wrapper().replace("var box =", "var {exports: box} ="),
+      "TypeError"
+    ],
+    [
+      "reversed declarators",
+      wrapper().replace(
+        "box = { exports: {} }, out = box.exports",
+        "out = box.exports, box = { exports: {} }"
+      ),
+      "TypeError"
+    ]
+  ])("recovers no slot from a wrapper with %s", async (_, source, expected) => {
+    const url = "data:text/javascript," + encodeURIComponent(source);
+    const observed = await import(/* @vite-ignore */ url).then(
+      (module) => String(module.default?.className),
+      (error: Error) => error.name
+    );
+    expect(observed).toBe(expected);
+    expect(
+      inspectEmittedCommonJs(parseModuleProgram("/host.js", source), "/host.js")
+    ).toBeUndefined();
+  });
+
+  it.each([
+    ["late", "var captured = tone; var tone = 'red';"],
+    ["early", "var tone = 'red'; var captured = tone;"]
+  ])(
+    "resolves published values at the actual read with %s initialization",
+    async (order, declarations) => {
+      const source = wrapper().replace(
+        'out.className = "class";',
+        declarations + " out.className = captured;"
+      );
+      const actual = await import(
+        /* @vite-ignore */ "data:text/javascript," + encodeURIComponent(source)
+      );
+      const { graph, run } = graphFor(source, true);
+      const target = run(
+        graph.resolveExport(
+          run(graph.load("/helper.cjs")),
+          "className",
+          new Set()
+        )
+      );
+      const node = target && !("external" in target) && target.path.node;
+      if (order === "late") {
+        expect(actual.className).toBeUndefined();
+        expect(
+          node && node.type === "StringLiteral" && node.value === "red"
+        ).toBeFalsy();
+      } else {
+        expect(actual.className).toBe("red");
+        expect(node).toMatchObject({ type: "StringLiteral", value: "red" });
+      }
+    }
+  );
+
+  it("declines a class projection when module evaluation throws before publication", async () => {
+    const source = wrapper().replace(
+      "const snapshot",
+      'throw new Error("before publication"); const snapshot'
+    );
+    await expect(
+      import(
+        /* @vite-ignore */ "data:text/javascript," + encodeURIComponent(source)
+      )
+    ).rejects.toThrow("before publication");
+    const { graph, run } = graphFor(source, true);
+    const target = run(
+      graph.resolveExport(
+        run(graph.load("/helper.cjs")),
+        "className",
+        new Set()
+      )
+    );
+    expect(
+      target &&
+        !("external" in target) &&
+        target.path.isStringLiteral({ value: "class" })
+    ).toBeFalsy();
+    expect(
+      inspectEmittedCommonJs(
+        parseModuleProgram("/helper.cjs", source),
+        "/helper.cjs"
+      )
+    ).toBeUndefined();
+  });
+
+  it("allows an earlier module initializer in a separate declaration", () => {
+    const source = wrapper().replace(
+      ", out = box.exports",
+      "; var out = box.exports"
+    );
+    expect(
+      inspectEmittedCommonJs(
+        parseModuleProgram("/host.js", source),
+        "/host.js"
+      )?.exports.has("className")
+    ).toBe(true);
+  });
 
   it("uses binding identity independently of emitter names", () => {
     expect(

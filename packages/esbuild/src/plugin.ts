@@ -806,6 +806,25 @@ function createMinchoEsbuildPlugin(
           : sidecarOwners.get(path)?.parserPlugins;
         const assetWatchFiles = new Set<string>();
         const assetBridge = assets.createCompileBridge(assetWatchFiles);
+        const plugins = [assetBridge.plugin];
+        const { mangleProps, mangleQuoted, reserveProps, mangleCache } =
+          build.initialOptions;
+        if (mangleProps) {
+          // Property selection can change a style value. Apply the same rules
+          // on both sides of the child bundle. The extra plugin bypasses
+          // cached child output, including results from another mangle cache.
+          plugins.push({
+            name: "mincho-child-property-mangling",
+            setup(child) {
+              Object.assign(child.initialOptions, {
+                mangleProps,
+                mangleQuoted,
+                reserveProps,
+                mangleCache
+              });
+            }
+          });
+        }
         const {
           source,
           watchFiles = [],
@@ -820,7 +839,7 @@ function createMinchoEsbuildPlugin(
           cwd: build.initialOptions.absWorkingDir,
           loader: assets.getCompileLoaders(),
           alias: origin ? setupAliases?.alias : build.initialOptions.alias,
-          plugins: [assetBridge.plugin],
+          plugins,
           cacheBridge: origin
             ? {
                 ...assetBridge.cacheBridge,
@@ -1103,6 +1122,7 @@ function createMinchoEsbuildPlugin(
           source,
           loader,
           babel: {
+            ...(build.initialOptions.mangleProps && { preserveCssKeys: true }),
             jsxCssProp,
             extractCalls,
             optimize,
@@ -3590,6 +3610,13 @@ if (import.meta.vitest) {
               fixture.entryPath,
               "./styles"
             );
+            expect(
+              await sourceProvider.resolve(
+                `esbuild:fixture:${fixture.entryPath}?rev=2`,
+                "./styles",
+                { kind: "require" }
+              )
+            ).toEqual(captured.resolution);
 
             if (!captured.resolution?.normalizedPathKey) {
               throw new Error("Expected canonical esbuild source resolution");
@@ -3614,17 +3641,17 @@ if (import.meta.vitest) {
         );
 
         const emptyResolveResult = createStaticCssEvalResolveResult("");
+        const resolveStyles = vi.fn(async (source: string) =>
+          source === "./styles"
+            ? createStaticCssEvalResolveResult(
+                `/@fs${fixture.stylesPath}?import#hmr`
+              )
+            : emptyResolveResult
+        );
         const harness = createBuildHarness({
           absWorkingDir: fixture.root,
           plugin: minchoEsbuildPlugin({ jsxCssProp: true }),
-
-          async resolve(source) {
-            return source === "./styles"
-              ? createStaticCssEvalResolveResult(
-                  `/@fs${fixture.stylesPath}?import#hmr`
-                )
-              : emptyResolveResult;
-          }
+          resolve: resolveStyles
         });
 
         const scriptLoadResult = (await harness.loadScript({
@@ -3636,6 +3663,17 @@ if (import.meta.vitest) {
         );
 
         const canonicalModuleId = `${stylesRealpath}?import#hmr`;
+        for (const [namespace, kind] of [
+          ["file", "import-statement"],
+          ["fixture", "require-call"]
+        ]) {
+          expect(resolveStyles).toHaveBeenCalledWith("./styles", {
+            importer: fixture.entryPath,
+            namespace,
+            kind,
+            resolveDir: dirname(fixture.entryPath)
+          });
+        }
         const resolution = captured.resolution;
         const loadedSource = captured.loadedSource;
 
