@@ -1,0 +1,14 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "index.html",
+        "src/index.css",
+        "src/assets/react.svg",
+        "public/**"
+      ]
+    }
+  }
+}
