@@ -2,7 +2,7 @@
 
 exports[`minchoBabelPlugin > accepts enabled jsx css prop mode when JSX has no css prop 1`] = `
 [
-  "extracted_1vdysta.css.ts",
+  "extracted_1tz1bm5.css.ts",
   "import { style } from '@mincho-js/css';
 export var _$mincho$$App = style({
   color: "red"
@@ -12,7 +12,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > accepts enabled jsx css prop mode when JSX has no css prop 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_1vdysta.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_1tz1bm5.css.ts";
 function App() {
   return <div class={_$mincho$$App2}>Hello</div>;
 }"
@@ -20,7 +20,7 @@ function App() {
 
 exports[`minchoBabelPlugin > classifies first-level primitive jsx css prop array branches 1`] = `
 [
-  "extracted_1mfmy2m.css.ts",
+  "extracted_1s0fjfc.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css(["base", "active"]);
 var _$mincho$$App2 = _$mincho$$App;
@@ -30,7 +30,7 @@ var _$mincho$$App4 = _$mincho$$App3;",
 `;
 
 exports[`minchoBabelPlugin > classifies first-level primitive jsx css prop array branches 2`] = `
-"import { _$mincho$$App as _$mincho$$App2, _$mincho$$App3 as _$mincho$$App4 } from "extracted_1mfmy2m.css.ts";
+"import { _$mincho$$App as _$mincho$$App2, _$mincho$$App3 as _$mincho$$App4 } from "extracted_1s0fjfc.css.ts";
 import { cx as _cx } from "@mincho-js/css/classname";
 const activeClass = "active-class";
 const styles = {
@@ -71,7 +71,7 @@ function App() {
 
 exports[`minchoBabelPlugin > direct-emits string-literal class-value jsx css props 1`] = `
 [
-  "extracted_fd2g76.css.ts",
+  "extracted_o898am.css.ts",
   "",
 ]
 `;
@@ -99,7 +99,7 @@ function App() {
 
 exports[`minchoBabelPlugin > extracts first-level CSS-rule branch array branches through cx 1`] = `
 [
-  "extracted_1evk0ii.css.ts",
+  "extracted_yr7t9t.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css({
   color: "red"
@@ -173,7 +173,7 @@ var _$mincho$$App32 = _$mincho$$App31;",
 `;
 
 exports[`minchoBabelPlugin > extracts first-level CSS-rule branch array branches through cx 2`] = `
-"import { _$mincho$$App as _$mincho$$App2, _$mincho$$App3 as _$mincho$$App4, _$mincho$$App5 as _$mincho$$App6, _$mincho$$App7 as _$mincho$$App8, _$mincho$$App9 as _$mincho$$App0, _$mincho$$App1 as _$mincho$$App10, _$mincho$$App11 as _$mincho$$App12, _$mincho$$App13 as _$mincho$$App14, _$mincho$$App15 as _$mincho$$App16, _$mincho$$App17 as _$mincho$$App18, _$mincho$$App19 as _$mincho$$App20, _$mincho$$App21 as _$mincho$$App22, _$mincho$$App23 as _$mincho$$App24, _$mincho$$App25 as _$mincho$$App26, _$mincho$$App27 as _$mincho$$App28, _$mincho$$App29 as _$mincho$$App30, _$mincho$$App31 as _$mincho$$App32 } from "extracted_1evk0ii.css.ts";
+"import { _$mincho$$App as _$mincho$$App2, _$mincho$$App3 as _$mincho$$App4, _$mincho$$App5 as _$mincho$$App6, _$mincho$$App7 as _$mincho$$App8, _$mincho$$App9 as _$mincho$$App0, _$mincho$$App1 as _$mincho$$App10, _$mincho$$App11 as _$mincho$$App12, _$mincho$$App13 as _$mincho$$App14, _$mincho$$App15 as _$mincho$$App16, _$mincho$$App17 as _$mincho$$App18, _$mincho$$App19 as _$mincho$$App20, _$mincho$$App21 as _$mincho$$App22, _$mincho$$App23 as _$mincho$$App24, _$mincho$$App25 as _$mincho$$App26, _$mincho$$App27 as _$mincho$$App28, _$mincho$$App29 as _$mincho$$App30, _$mincho$$App31 as _$mincho$$App32 } from "extracted_yr7t9t.css.ts";
 import { cx as _cx } from "@mincho-js/css/classname";
 const activeClass = "active-class";
 const condition = true;
@@ -202,7 +202,7 @@ function App() {
 
 exports[`minchoBabelPlugin > keeps mixed literal class-value jsx css props in direct and cx modes 1`] = `
 [
-  "extracted_ihi0ar.css.ts",
+  "extracted_15s59g.css.ts",
   "",
 ]
 `;
@@ -220,7 +220,7 @@ function App() {
 
 exports[`minchoBabelPlugin > keeps non-string literal class-value jsx css props through cx 1`] = `
 [
-  "extracted_gvqbk7.css.ts",
+  "extracted_vr8wv5.css.ts",
   "",
 ]
 `;
@@ -239,7 +239,7 @@ function App() {
 
 exports[`minchoBabelPlugin > leaves jsx css prop unchanged when css prop lowering is disabled 1`] = `
 [
-  "extracted_1a9gei1.css.ts",
+  "extracted_prk03d.css.ts",
   "",
 ]
 `;
@@ -254,7 +254,7 @@ exports[`minchoBabelPlugin > leaves jsx css prop unchanged when css prop lowerin
 
 exports[`minchoBabelPlugin > lowers array literal jsx css prop through css rule mode 1`] = `
 [
-  "extracted_1e65177.css.ts",
+  "extracted_yikz12.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css(["base", {
   color: "red"
@@ -264,7 +264,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > lowers array literal jsx css prop through css rule mode 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_1e65177.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_yikz12.css.ts";
 function App() {
   return <div className={_$mincho$$App2} />;
 }"
@@ -272,7 +272,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers explicit cx array and dictionary class values through class-value mode 1`] = `
 [
-  "extracted_g1q7fc.css.ts",
+  "extracted_6qp9x7.css.ts",
   "",
 ]
 `;
@@ -296,7 +296,7 @@ function App() {
 
 exports[`minchoBabelPlugin > lowers inline object jsx css prop through css rule mode 1`] = `
 [
-  "extracted_1a9gei1.css.ts",
+  "extracted_prk03d.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css({
   color: "red"
@@ -306,7 +306,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > lowers inline object jsx css prop through css rule mode 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_1a9gei1.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_prk03d.css.ts";
 function App() {
   return <div className={_$mincho$$App2} />;
 }"
@@ -314,7 +314,7 @@ function App() {
 
 exports[`minchoBabelPlugin > merges expression className before class-value css prop 1`] = `
 [
-  "extracted_i8fczg.css.ts",
+  "extracted_1ks9ho2.css.ts",
   "",
 ]
 `;
@@ -332,7 +332,7 @@ function App() {
 
 exports[`minchoBabelPlugin > merges string literal className before generated css rule class 1`] = `
 [
-  "extracted_ucbrq2.css.ts",
+  "extracted_77pzb6.css.ts",
   "import { css as _css } from "@mincho-js/css";
 export var _$mincho$$App = _css({
   color: "red"
@@ -342,7 +342,7 @@ var _$mincho$$App2 = _$mincho$$App;",
 `;
 
 exports[`minchoBabelPlugin > merges string literal className before generated css rule class 2`] = `
-"import { _$mincho$$App as _$mincho$$App2 } from "extracted_ucbrq2.css.ts";
+"import { _$mincho$$App as _$mincho$$App2 } from "extracted_77pzb6.css.ts";
 import { cx as _cx } from "@mincho-js/css/classname";
 function App() {
   return <div className={_cx("base", _$mincho$$App2)} />;

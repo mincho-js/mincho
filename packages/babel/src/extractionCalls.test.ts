@@ -1971,6 +1971,128 @@ describe("extractCalls configuration", () => {
     }
   );
 
+  it("publishes the captured require before both registered factory calls", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./import.cjs";
+        const cjs = require("./require.cjs");
+        export const imported = make();
+        export const required = cjs.make();`,
+      "import.cjs": 'exports.make = () => "red";',
+      "require.cjs": 'exports.make = () => "blue";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./import.cjs": ["make"],
+      "./require.cjs": ["make"]
+    });
+    const events: string[] = [];
+    const modules = {
+      "./import.cjs": {
+        make() {
+          events.push("imported call");
+          return "red";
+        }
+      },
+      get "./require.cjs"() {
+        events.push("require");
+        return {
+          make() {
+            events.push("required call");
+            return "blue";
+          }
+        };
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values }))
+    ).toMatchObject({
+      imported: "red",
+      required: "blue"
+    });
+    expect(events).toEqual(["require", "imported call", "required call"]);
+  });
+
+  it.each([
+    [
+      "import",
+      'import { make } from "./factory.cjs"; export const value = make();'
+    ],
+    [
+      "require",
+      'const cjs = require("./factory.cjs"); export const value = cjs.make();'
+    ]
+  ])("publishes the single %s factory call", (_kind, entry) => {
+    const project = fixture({
+      "entry.js": entry,
+      "factory.cjs": 'exports.make = () => "ready";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"]
+    });
+    const modules = { "./factory.cjs": { make: () => "ready" } };
+    const values = executeModule(source, modules);
+    expect(Object.values(values)).toContain("ready");
+    expect(executeModule(code, { ...modules, [sidecar]: values }).value).toBe(
+      "ready"
+    );
+  });
+
+  it("keeps an unowned loader and its following invocation in authored order", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./factory.cjs";
+        const unused = require("./other.cjs");
+        export const value = make();`,
+      "factory.cjs": 'exports.make = () => "ready";',
+      "other.cjs": 'exports.make = () => "other";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"],
+      "./other.cjs": ["make"]
+    });
+    let loaded = false;
+    const modules = {
+      "./factory.cjs": { make: () => (loaded ? "after load" : "before load") },
+      get "./other.cjs"() {
+        loaded = true;
+        return {};
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(loaded).toBe(false);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values })).value
+    ).toBe("after load");
+  });
+
+  it.each([
+    ["escaped receiver", "observe(cjs);", /Escaped CommonJS namespace/],
+    ["unknown prefix", "observe();", /Unproven provider invocation order/]
+  ] as const)(
+    "rejects a mixed publication with an %s",
+    (_name, prefix, diagnostic) => {
+      const project = fixture({
+        "entry.js": `import { make } from "./factory.cjs";
+        const cjs = require("./factory.cjs");
+        ${prefix}
+        export const imported = make();
+        export const required = cjs.make();`,
+        "factory.cjs": 'exports.make = () => "red";'
+      });
+      expect(() =>
+        project.transform("entry.js", { "./factory.cjs": ["make"] })
+      ).toThrow(diagnostic);
+    }
+  );
+
   it.each(["import", "require"])(
     "checks mixed %s mutations conservatively even for independent entries",
     (kind) => {

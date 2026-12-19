@@ -2690,6 +2690,36 @@
     "expires": "2026-12-31"
   },
   {
+    "id": "integration-child-tsconfig-installed-settings",
+    "file": "packages/integration/src/compileCache.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(root, \"node_modules\", \"settings\");",
+    "count": 1,
+    "reason": "The temporary consumer installs a settings package to exercise esbuild’s directory and conditional-export tsconfig selections and invalidate the cache when the selected config changes.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "integration-mapped-cjs-subpath-watch",
+    "file": "packages/integration/src/compilePlugins.test.ts",
+    "type": "warning",
+    "message": "Strings should avoid referencing the node_modules directory (prefer require.resolve)",
+    "source": "const pkg = join(options.cwd, \"node_modules\", \"palette\");",
+    "count": 1,
+    "reason": "The fixture installs palette beside its CommonJS issuer so adding and removing tone.ts changes the native selection for palette/tone and triggers a rebuild.",
+    "expires": "2026-12-31"
+  },
+  {
+    "id": "babel-priority-return-jsx-loader",
+    "file": "packages/babel/src/jsxCssPropDynamic.test.ts",
+    "type": "warning",
+    "message": "Webpack configs from non-private packages should avoid referencing loaders without require.resolve",
+    "source": "transformJsx(code, { loader: \"jsx\", jsx: \"automatic\" }).code,",
+    "count": 1,
+    "reason": "The test runs the generated application with esbuild’s built-in JSX parser and checks its class and variable values against the sidecar’s important declaration.",
+    "expires": "2026-12-31"
+  },
+  {
     "id": "babel-node-launch-loader-option",
     "file": "packages/babel/src/extractionCalls/packageImport.ts",
     "type": "warning",

@@ -766,18 +766,20 @@ export function planEvaluation(
     } else if (!["===", "!=="].includes(path.node.operator)) {
       steps.push(...(orderedValueConversionSteps(path) ?? []));
       const { operator, left, right } = path.node;
-      const dividend = t.isExpression(left)
+      const leftOperand = t.isExpression(left)
         ? unwrapTransparentCssRuleExpression(left)
         : left;
-      const divisor = unwrapTransparentCssRuleExpression(right);
-      // A coercion receipt does not make BigInt division or remainder by zero
-      // complete. This bounded check inspects only literal operands.
-      if (
+      const rightOperand = unwrapTransparentCssRuleExpression(right);
+      // Successful operand conversion does not imply that the numeric operation completes.
+      const zeroBigIntDivisor =
         (operator === "/" || operator === "%") &&
-        t.isBigIntLiteral(dividend) &&
-        t.isBigIntLiteral(divisor) &&
-        /^(?:0[xob])?0+$/i.test(divisor.value.replaceAll("_", ""))
-      ) {
+        t.isBigIntLiteral(leftOperand) &&
+        t.isBigIntLiteral(rightOperand) &&
+        /^(?:0[xob])?0+$/i.test(rightOperand.value.replaceAll("_", ""));
+      const unsignedBigIntShift =
+        operator === ">>>" &&
+        (t.isBigIntLiteral(leftOperand) || t.isBigIntLiteral(rightOperand));
+      if (zeroBigIntDivisor || unsignedBigIntShift) {
         steps.push({ kind: "abrupt", path });
         plan.result = { kind: "unknown" };
       }

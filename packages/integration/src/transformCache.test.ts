@@ -520,11 +520,12 @@ describe("Babel transform cache", () => {
         await writeFile(dependency, "red");
         let color = "red";
         let context = "client";
+        let declaredHash = "unchanged-host-hash";
         const runtimeSource = vi.fn<
           NonNullable<BabelOptions["consumerRuntimeSource"]>
         >(async (id) => ({
           source: `export const color = "${color}:${id.endsWith("?require") ? "require" : "import"}";`,
-          sourceHash: "unchanged-host-hash",
+          sourceHash: declaredHash,
           version: context,
           watchFiles: [dependency]
         }));
@@ -541,7 +542,7 @@ describe("Babel transform cache", () => {
           const required = await runtime("/virtual/theme.css.ts?require");
 
           return {
-            code: `${imported?.source}\n${required?.source}`,
+            code: `${imported?.source}\n${required?.source}\n// receipt ${imported && "sourceHash" in imported ? imported.sourceHash : ""}`,
             result: ["", ""] as [string, string]
           };
         });
@@ -572,6 +573,9 @@ describe("Babel transform cache", () => {
         await writeFile(dependency, "changed transitive input");
         await run();
         expect(transform).toHaveBeenCalledTimes(4);
+        declaredHash = "revised-host-hash";
+        expect((await run()).code).toContain("// receipt revised-host-hash");
+        expect(transform).toHaveBeenCalledTimes(5);
         expect(runtimeSource).toHaveBeenCalledWith(
           "/virtual/theme.css.ts?import"
         );

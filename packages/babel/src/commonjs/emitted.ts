@@ -1,5 +1,6 @@
 import { types as t, type NodePath } from "@babel/core";
 import type { Binding } from "@babel/traverse";
+import { initializationDominatesRead } from "../extractionCalls/evaluation.js";
 import { hasDynamicScope } from "../optimizations/dynamicScope.js";
 import { hasObservablePrototypeMutation } from "../optimizations/recipeMetadata.js";
 import { commonJsExports } from "./modules.js";
@@ -16,6 +17,7 @@ interface EmittedCommonJs {
 function declaration(binding: Binding | undefined) {
   return binding?.constant &&
     binding.path.isVariableDeclarator() &&
+    binding.path.node.id === binding.identifier &&
     binding.path.parentPath.parentPath?.isProgram()
     ? binding.path
     : undefined;
@@ -45,6 +47,7 @@ export function inspectEmittedCommonJs(
   if (hasDynamicScope(program) || hasObservablePrototypeMutation(program))
     return;
   const body = program.get("body");
+  if (body.some((statement) => statement.isThrowStatement())) return;
   const exported = body.find((path) => path.isExportDefaultDeclaration());
   if (!exported?.isExportDefaultDeclaration()) return;
   const value = exported.get("declaration");
@@ -83,11 +86,13 @@ export function inspectEmittedCommonJs(
     (path) => path.node !== moduleObject.node
   );
   if (moduleReads.length !== 1) return;
-  const aliasInit = moduleReads[0]!.parentPath;
+  const moduleRead = moduleReads[0]!;
+  const aliasInit = moduleRead.parentPath;
   if (
+    !moduleRead.isIdentifier() ||
     !aliasInit?.isMemberExpression() ||
     memberName(aliasInit) !== "exports" ||
-    aliasInit.get("object").node !== moduleReads[0]!.node
+    aliasInit.get("object").node !== moduleRead.node
   )
     return;
   const aliasDeclaration = aliasInit.parentPath;
@@ -108,7 +113,12 @@ export function inspectEmittedCommonJs(
     );
   const start = position(aliasDeclaration);
   const end = position(snapshot);
-  if (start < 0 || end <= start || position(moduleDeclaration) !== start)
+  if (
+    start < 0 ||
+    end <= start ||
+    !initializationDominatesRead(snapshot, value) ||
+    !initializationDominatesRead(moduleDeclaration, moduleRead)
+  )
     return;
 
   const publications = new Set<t.Node>();

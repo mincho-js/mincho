@@ -139,7 +139,7 @@ export function prepareCompilerClassStrategies(
 
   if (!calls.length) return;
 
-  const wrappers = new Set(calls.map(({ extract }) => extract.node));
+  const wrappers = new Set<t.Node>(calls.map(({ extract }) => extract.node));
 
   // A configured extraction API is a barrier when it is called in this file.
   // Merely configuring one elsewhere must not disable independent private styles.
@@ -152,10 +152,10 @@ export function prepareCompilerClassStrategies(
         closedStyles = false;
     },
 
-    CallExpression(path) {
+    "CallExpression|OptionalCallExpression"(path) {
       if (definitions.has(path.node) || wrappers.has(path.node)) return;
 
-      const callee = path.get("callee");
+      const callee = path.get("callee") as NodePath<t.Node>;
       const reference = getModuleReference(callee);
 
       if (

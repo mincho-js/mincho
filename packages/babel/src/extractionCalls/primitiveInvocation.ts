@@ -221,7 +221,11 @@ export function hasPrimitiveInvocationResult(
  * Object arguments are not fresh and receive no ownership or alias permission.
  */
 export function describeArgumentPrimitiveInvocation(
-  path: NodePath<t.Node | null | undefined>
+  path: NodePath<t.Node | null | undefined>,
+  invocation?: {
+    readonly skippedDefaults: ReadonlySet<t.AssignmentPattern>;
+    readonly source: RuntimeSourceEvidence;
+  }
 ): { kind: "argument-primitive"; index: number } | undefined {
   if (
     (!path.isFunctionDeclaration() &&
@@ -230,8 +234,20 @@ export function describeArgumentPrimitiveInvocation(
       !path.isObjectMethod()) ||
     path.node.async ||
     path.node.generator ||
-    (path.isObjectMethod() && path.node.kind !== "method") ||
-    !path.node.params.every(
+    (path.isObjectMethod() && path.node.kind !== "method")
+  )
+    return;
+  // A reached default can rewrite another parameter through direct eval.
+  if (
+    invocation &&
+    (!invocation.source.bindingsCurrent || invocation.source.hasGlobalEval)
+  )
+    return;
+  const params = path.node.params.map((parameter) =>
+    t.isAssignmentPattern(parameter) && invocation ? parameter.left : parameter
+  );
+  if (
+    !params.every(
       (parameter) =>
         t.isIdentifier(parameter) &&
         !["eval", "arguments"].includes(parameter.name)
@@ -248,9 +264,9 @@ export function describeArgumentPrimitiveInvocation(
       : undefined;
   if (!result?.isIdentifier()) return;
   const binding = result.scope.getBinding(result.node.name);
-  const offset = runtimeParameterOffset(path.node.params);
+  const offset = runtimeParameterOffset(params);
   if (offset === undefined) return;
-  const runtimeParameters = path.node.params.slice(offset);
+  const runtimeParameters = params.slice(offset);
   const index = runtimeParameters.findIndex((parameter) =>
     t.isIdentifier(parameter, { name: result.node.name })
   );
@@ -260,6 +276,11 @@ export function describeArgumentPrimitiveInvocation(
     binding.kind !== "param" ||
     binding.scope !== path.scope
   )
+    return;
+  // For an exact invocation, only the returned binding must receive its
+  // actual argument. Other defaults still execute at the original call site.
+  const formal = path.node.params[offset + index];
+  if (t.isAssignmentPattern(formal) && !invocation?.skippedDefaults.has(formal))
     return;
   return { kind: "argument-primitive", index };
 }

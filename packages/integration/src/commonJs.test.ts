@@ -532,6 +532,25 @@ it.each(["export { Example };", "module.exports = Example;"])(
   }
 );
 
+it("uses a plain TS dependency's grammar below a TSX CommonJS owner", async () => {
+  const result = await babelTransformSource({
+    filename: "/project/entry.tsx",
+    source: 'module.exports = require("./helper.ts");',
+    commonJsToEsm: true,
+    babel: {
+      configFile: false,
+      babelrc: false,
+      parserOpts: { plugins: ["jsx"] },
+      staticCssEvalSourceProvider: {
+        resolve: () => ({ id: "/project/helper.ts" }),
+        load: () => ({ sourceText: "exports.size = <number>4;" })
+      }
+    }
+  });
+  expect(result.code).toContain('from "/project/helper.ts"');
+  expect(result.code).toContain("size");
+});
+
 it("uses configured syntax while inspecting required modules", async () => {
   const result = await babelTransformSource({
     filename: "/project/entry.js",

@@ -3,6 +3,7 @@ import { runInNewContext } from "node:vm";
 import { parseSync, traverse, type NodePath, types as t } from "@babel/core";
 import { describe, expect, it, vi } from "vitest";
 import { parseModuleProgram } from "../moduleGraph.js";
+import { collectRuntimeSourceEvidence } from "../optimizations/runtimeSourceReference.js";
 import {
   hasPrimitiveInvocationResult,
   describeArgumentPrimitiveInvocation
@@ -81,6 +82,33 @@ function argumentContract(source: string) {
   );
 }
 describe("conditional argument primitive result", () => {
+  it.each([
+    ["1", "px", "number", 0],
+    ["{}", "unused", "object", undefined],
+    ["1", "{ padding: px }", "object", undefined],
+    ["(px = {})", "px", "object", undefined],
+    ["eval('px = {}')", "px", "object", undefined]
+  ] as const)(
+    "checks the actual return with a reached default %s and return %s",
+    (otherDefault, returned, type, slot) => {
+      const source = `function factory(px = {}, unused = ${otherDefault}) { return ${returned}; }`;
+      const program = parseModuleProgram("/fixture/provider.ts", source);
+      const fn = program.scope.getBinding("factory")!.path;
+      if (!fn.isFunctionDeclaration()) throw new Error("expected a function");
+      const first = fn.node.params[0];
+      if (!t.isAssignmentPattern(first)) throw new Error("expected a default");
+      expect(typeof runInNewContext(`${source}; factory(8, undefined)`)).toBe(
+        type
+      );
+      expect(
+        describeArgumentPrimitiveInvocation(fn, {
+          skippedDefaults: new Set([first]),
+          source: collectRuntimeSourceEvidence(program)
+        })?.index
+      ).toBe(slot);
+      expect(describeArgumentPrimitiveInvocation(fn)).toBeUndefined();
+    }
+  );
   it.each([
     ["const factory = value => value", 0],
     ["function factory(first, second) { return second; }", 1],

@@ -8,7 +8,10 @@ import {
 } from "../extractionCalls/replayAnalysis.js";
 import { mathBindingIdentityProof } from "../extractionCalls/mathResult.js";
 import { patternSelectionEnvironment } from "./patternExpressions.js";
-import { isSidecarSafeFunctionLike } from "./sidecarFunctionSafety.js";
+import {
+  isSidecarSafeFunctionLike,
+  suppliedParameterDefaults
+} from "./sidecarFunctionSafety.js";
 import {
   hasSidecarBranch,
   isSidecarRuleCallExpression,
@@ -37,6 +40,7 @@ export type SidecarSafetyState = {
   readonly onUnprovenBinding?: () => void;
   readonly unmodifiedBindings?: ReadonlySet<SidecarBinding>;
   readonly visiting: ReadonlySet<SidecarBinding>;
+  readonly checkingCallDefaults?: boolean;
   readonly localNames: ReadonlySet<string>;
   readonly analysis?: ReplayAnalysis;
 };
@@ -282,7 +286,8 @@ function isSidecarSafeCall(
 ): boolean {
   return (
     t.isExpression(expression.callee) &&
-    isSidecarSafeExpression(expression.callee, state) &&
+    (isSidecarSafeExpression(expression.callee, state) ||
+      isSafeWithSuppliedArguments(expression, state)) &&
     expression.arguments.every((argument, index) => {
       if (t.isSpreadElement(argument))
         return isSidecarSafeIterableSpread(argument.argument, state);
@@ -294,6 +299,50 @@ function isSidecarSafeCall(
           isProvenClosedBinaryArgument(authored, state))
       );
     })
+  );
+}
+
+// An unconditional proof above also handles recursive helpers. When a
+// default needs a particular argument, re-entry cannot reuse that proof.
+function isSafeWithSuppliedArguments(
+  call: t.CallExpression | t.OptionalCallExpression,
+  state: SidecarSafetyState
+) {
+  if (
+    !call.arguments.length ||
+    !t.isIdentifier(call.callee) ||
+    state.localNames.has(call.callee.name)
+  )
+    return false;
+  const binding = state.scope.getBinding(call.callee.name);
+  if (!binding?.constant || state.visiting.has(binding)) return false;
+  const fn =
+    binding.path.isVariableDeclarator() &&
+    binding.path.node.id === binding.identifier &&
+    binding.path.parentPath.isVariableDeclaration({ kind: "const" })
+      ? binding.path.get("init")
+      : binding.path;
+  if (!(
+    fn.isFunctionDeclaration() ||
+    fn.isFunctionExpression() ||
+    fn.isArrowFunctionExpression()
+  ))
+    return false;
+  const skipped = suppliedParameterDefaults(fn.node, call.arguments);
+  return (
+    skipped.size > 0 &&
+    isSidecarSafeFunctionLike(
+      fn.node,
+      {
+        ...state,
+        scope: binding.scope,
+        localNames: new Set(),
+        checkingCallDefaults: true,
+        visiting: new Set(state.visiting).add(binding)
+      },
+      isSidecarSafeExpression,
+      skipped
+    )
   );
 }
 
@@ -377,7 +426,7 @@ function isSidecarSafeBinding(
   state: SidecarSafetyState
 ): boolean {
   if (state.visiting.has(binding)) {
-    return true;
+    return !state.checkingCallDefaults;
   }
 
   if (
