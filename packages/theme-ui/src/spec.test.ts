@@ -74,6 +74,86 @@ describe("Theme Spec bindings", () => {
     void invalid;
   });
 
+  it("constrains indexed groups to the keys their leaves publish", () => {
+    const [, vars] = theme(tokens);
+    type Color = typeof vars.colors.primary;
+    const main = vars.colors.primary;
+    const grouped: Record<string, { main: Color }> = { brand: { main } };
+    const flat = themeSpec({ colors: grouped }).properties.color;
+
+    expect(flat["brand.main"]).toBe(main);
+    expect(flat).not.toHaveProperty("brand");
+    expectTypeOf<"brand.main">().toExtend<keyof typeof flat>();
+    expectTypeOf<"brand">().not.toExtend<keyof typeof flat>();
+
+    const scalar: Record<string, Color> = { brand: main };
+    const defaults: Record<string, { main: Color; __default: Color }> = {
+      brand: { main, __default: vars.colors.secondary }
+    };
+    expect(themeSpec({ colors: scalar }).properties.color.brand).toBe(main);
+    expect(themeSpec({ colors: defaults }).properties.color.brand).toBe(
+      vars.colors.secondary
+    );
+  });
+
+  it("retains numeric keys of indexed scalar and defaulted token scales", () => {
+    const [, vars] = theme(tokens);
+    type Value = (typeof vars.space)[0];
+    const space: { [key: string]: Value; [key: number]: Value } = {
+      1: vars.space[1],
+      compact: vars.space[2]
+    };
+    const spec = themeSpec({ space });
+    expectTypeOf<number>().toExtend<keyof typeof spec.properties.padding>();
+    expectTypeOf<string>().toExtend<keyof typeof spec.properties.padding>();
+    expect(defineRules(spec).css.raw({ padding: 1, gap: "compact" })).toEqual({
+      padding: vars.space[1],
+      gap: vars.space[2]
+    });
+
+    type Group = { __default: Value; large: Value };
+    const defaults: { [key: string]: Group; [key: number]: Group } = {
+      1: { __default: vars.space[1], large: vars.space[3] }
+    };
+    const grouped = themeSpec({ space: defaults });
+    expectTypeOf<number>().toExtend<keyof typeof grouped.properties.padding>();
+    expect(
+      defineRules(grouped).css.raw({ padding: 1, gap: "1.large" })
+    ).toEqual({
+      padding: vars.space[1],
+      gap: vars.space[3]
+    });
+  });
+
+  it("binds scalar-or-group tokens and skips absent nested values", () => {
+    const [, vars] = theme(tokens);
+    type Color = typeof vars.colors.primary;
+    const bind = (brand: Color | { main: Color }) => {
+      const colors: { brand: typeof brand; missing?: Color } = {
+        brand,
+        missing: undefined
+      };
+      return themeSpec({ colors }).properties.color;
+    };
+    expect(bind(vars.colors.primary).brand).toBe(vars.colors.primary);
+    expect(bind({ main: vars.colors.primary })["brand.main"]).toBe(
+      vars.colors.primary
+    );
+  });
+
+  it("exposes optional breakpoint tuple positions only when present", () => {
+    const bind = (points: readonly [string, string?]) =>
+      themeSpec({}, points).conditions;
+    expect(bind(["40em"]).md).toBeUndefined();
+    const conditions = bind(["40em", "52em"]);
+    expect(conditions.md).toEqual({ "@media": "screen and (min-width: 52em)" });
+    expectTypeOf(conditions.sm).toEqualTypeOf<{ "@media": string }>();
+    expectTypeOf(conditions.md).toEqualTypeOf<
+      { "@media": string } | undefined
+    >();
+    expectTypeOf<Extract<"lg", keyof typeof conditions>>().toBeNever();
+  });
+
   it("retains array aliases and bounds fixed tuple indices", () => {
     const [, vars] = theme(tokens);
     const space = Object.assign([vars.space[0], vars.space[1]], {
@@ -240,26 +320,29 @@ describe("Theme Spec bindings", () => {
     });
   });
 
-  it("uses named responsive conditions and preserves complete media queries", () => {
-    const [, vars] = theme(tokens);
-    const definition = defineRules(
-      themeSpec(vars, {
-        wide: "@media (min-width: 56em) and (orientation: landscape)"
-      })
-    );
-    expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
-      "@media": {
-        "(min-width: 56em) and (orientation: landscape)": {
-          paddingLeft: vars.space[2],
-          paddingRight: vars.space[2]
+  it.each(["@media ", "@media", "@MEDIA"])(
+    "uses named responsive conditions and preserves complete media queries (%s)",
+    (prefix) => {
+      const [, vars] = theme(tokens);
+      const definition = defineRules(
+        themeSpec(vars, {
+          wide: `${prefix}(min-width: 56em) and (orientation: landscape)`
+        })
+      );
+      expect(definition.css.raw({ _wide: { px: 2 } })).toEqual({
+        "@media": {
+          "(min-width: 56em) and (orientation: landscape)": {
+            paddingLeft: vars.space[2],
+            paddingRight: vars.space[2]
+          }
         }
-      }
-    });
+      });
 
-    expect(() => themeSpec(vars, { blank: " " })).toThrow(
-      "Empty Theme UI breakpoint"
-    );
-  });
+      expect(() => themeSpec(vars, { blank: " " })).toThrow(
+        "Empty Theme UI breakpoint"
+      );
+    }
+  );
 
   it("distinguishes length breakpoints from unprefixed media conditions", () => {
     const [, vars] = theme(tokens);
