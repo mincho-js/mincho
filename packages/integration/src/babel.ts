@@ -30,6 +30,8 @@ import {
   type MinchoCompilationMetadata,
   type InternalRuntimeCandidates,
   type InternalPreparedExtractCalls,
+  internalVerifyRuleInput,
+  internalResolveExtractCallsFile,
   internalCollectRuntimeCandidates,
   internalCollectStaticCssEvalCjsRequireBindings,
   internalGetStaticCssEvalLiteralRequireImportPath,
@@ -208,6 +210,7 @@ export interface StaticCssEvalSourceProvider {
 /** @internal An AST-observed edge, not a filename-only intrinsic assertion. */
 export type IntrinsicEffectRequest =
   | { purpose: "registered-binding-slots" }
+  /** Selected executable bytes for a bounded registration and its literal prefix. */
   | { purpose: "registered-order" }
   | { purpose: "commonjs-runtime-order"; targetId: string }
   | {
@@ -230,6 +233,7 @@ export type IntrinsicEffectRequest =
 /** @internal The consumer surface observed from the host's existing transform. */
 export type ConsumerRuntimeSource =
   | {
+      nativeProviderInput?: true;
       source: string;
       sourceHash: string;
       version: string;
@@ -302,6 +306,26 @@ export class BabelTransformError extends Error {
     this.cause = cause;
     this.staticCssEval = staticCssEval;
   }
+}
+
+function missingOwnerSyntax(
+  cause: unknown,
+  plugins: NonNullable<BabelOptions["parserOpts"]>["plugins"]
+): boolean {
+  if (
+    !(cause instanceof Error) ||
+    !("code" in cause) ||
+    cause.code !== "BABEL_PARSE_ERROR" ||
+    !("missingPlugin" in cause) ||
+    !Array.isArray(cause.missingPlugin)
+  )
+    return false;
+  const missing = cause.missingPlugin;
+  return (
+    plugins?.some((plugin) =>
+      missing.includes(Array.isArray(plugin) ? plugin[0] : plugin)
+    ) ?? false
+  );
 }
 
 /** Only remove an unchanged whole import after the sole configured generator.
@@ -471,6 +495,8 @@ export type BabelOptions = Omit<
 > & {
   /** @internal Environment-owned memory cache. */
   compilationCache?: CompilationCache;
+  /** @internal The native scanner supplies producers at sidecar compilation. */
+  deferRuleInputs?: boolean;
 
   /** @internal Resolver environment identity, separate from module source. */
   compilationContext?: string;
@@ -479,7 +505,7 @@ export type BabelOptions = Omit<
   /** @internal Vite dist-chunk private-resource proof, independent of JS folding. */
   privateRecipes?: boolean;
   /** @internal The host mangles JS properties during sidecar compilation. */
-  preserveCssKeys?: boolean;
+  preserveCssKeys?: PluginOptions["preserveCssKeys"];
   extractCalls?: PluginOptions["extractCalls"];
   jsxCssProp?: PluginOptions["jsxCssProp"];
   bundleSize?: PluginOptions["bundleSize"];
@@ -487,8 +513,9 @@ export type BabelOptions = Omit<
   experimental?: PluginOptions["experimental"];
   staticCssEvalProvider?: PluginOptions["staticCssEvalProvider"];
 
-  /** @internal Only a selected build entry can publish across a configured write. */
-  providerRoot?: "entry" | "open";
+  /** @internal Host scope for an ordered provider initialization. */
+  providerRoot?: "open" | "closed" | "entry";
+
   /** @internal Async source provider used to prepare imported css eval data. */
   staticCssEvalSourceProvider?: StaticCssEvalSourceProvider;
   /**
@@ -505,6 +532,12 @@ export type BabelOptions = Omit<
 };
 
 export type BabelTransformResult = {
+  /** @internal No authorization is cached for a deferred read. */
+  ruleInputs?: PluginOptions["ruleInputs"];
+  /** @internal Standalone file selections used by this transform. */
+  ruleFiles?: { source: string; file: string; digest: string }[];
+  /** @internal Host-selected modules whose importers must belong to this entry. */
+  readonly orderedStyleInputs?: readonly string[];
   /** @internal Effective owner syntax reused by extracted dependency compilation. */
   readonly parserPlugins?: NonNullable<BabelOptions["parserOpts"]>["plugins"];
   /** @internal Original use graph; never emitted to the application. */
@@ -765,15 +798,36 @@ async function transformSourceWithPolicy(
   // observation. Custom Babel configurations run inline without transform
   // caching, so cache validation still uses the caller's parser options.
   const runtimeParserOptions = { plugins: options.babel?.parserOpts?.plugins };
-  if (options.babel?.consumerRuntimeSource)
+  const runtimeSource = options.babel?.consumerRuntimeSource;
+  if (runtimeSource)
     options = {
       ...options,
       babel: {
         ...options.babel,
         consumerRuntimeSource: retainRuntimeSourceDependencies(
-          options.babel.consumerRuntimeSource,
-          options.babel.staticCssEvalSourceProvider,
-          options.babel.compilationCache?.parser,
+          async (id, request) => {
+            try {
+              return await (request
+                ? runtimeSource(id, request)
+                : runtimeSource(id));
+            } catch (error) {
+              // Reading a registered provider's order or bindings can invoke
+              // the application's loader with the dependency's own config.
+              // If only the owner supplies its syntax, keep the dependency
+              // watched without claiming to have observed executable bytes.
+              if (
+                (request?.purpose === "registered-order" ||
+                  request?.purpose === "registered-binding-slots") &&
+                error instanceof BabelTransformError &&
+                error.file === id &&
+                missingOwnerSyntax(error.cause, runtimeParserOptions.plugins)
+              )
+                return { watchFiles: [id], authoringId: id };
+              throw error;
+            }
+          },
+          options.babel?.staticCssEvalSourceProvider,
+          options.babel?.compilationCache?.parser,
           () => runtimeParserOptions.plugins
         )
       }
@@ -819,12 +873,13 @@ export async function transformSourceUncached(
 ): Promise<BabelTransformResult> {
   const {
     compilationCache,
+    deferRuleInputs,
     compilationContext: _compilationContext,
     privateRecipes: _privateRecipes,
-    providerRoot,
     preserveCssKeys,
     diagnostics,
     extractCalls: configuredExtractCalls,
+    providerRoot,
     jsxCssProp = false,
     optimize,
     bundleSize,
@@ -904,7 +959,10 @@ export async function transformSourceUncached(
 
   const observedStaticCssEvalMetadata = createEmptyStaticCssEvalMetadata();
   const extractCallsDependencies = new Set<string>();
+  const ruleInputs: NonNullable<PluginOptions["ruleInputs"]> = [];
+  const ruleFiles: NonNullable<BabelTransformResult["ruleFiles"]> = [];
   const options: PluginOptions = {
+    ruleInputs,
     ...(commonJsToEsm ? { stageCommonJsRuntimeRequests: true } : {}),
     stageEsmGeneratorImports: true,
     preserveCssKeys,
@@ -1072,15 +1130,24 @@ export async function transformSourceUncached(
     left.every((node, index) => t.isNodesEquivalent(node, right[index]!));
   let parserPlugins = babelCoreOptions.parserOpts?.plugins;
 
+  let providerConfigClosed = false;
   const prepareCalls = (
     registrations: NonNullable<typeof extractCalls>,
     program: NodePath<t.Program> | undefined,
-    configuredEntryImport?: string
+    importsChanged = false
   ) =>
     prepareExtractCalls(
       {
         extractCalls: registrations,
-        configuredEntryImport,
+        importsChanged,
+        providerRoot:
+          providerRoot === "closed" &&
+          (!providerConfigClosed ||
+            hasConfiguredChanges ||
+            observedGeneratorOverride ||
+            !sameInstalledCssPackage(path))
+            ? "open"
+            : providerRoot,
         root,
         filename: path,
         source,
@@ -1152,25 +1219,17 @@ export async function transformSourceUncached(
     let extraction: InternalPreparedExtractCalls | undefined;
     if (extractCalls !== undefined) {
       try {
-        // Prove provenance from the pre-hook delta, never a filename, a
-        // missing source location or merely the presence of a Babel config.
-        const [added, ...rest] = program.node.body;
-        const configuredEntryImport =
-          providerRoot === "entry" &&
-          importExportsChanged &&
-          t.isImportDeclaration(added) &&
-          !added.specifiers.length &&
-          sameNodes(preparedSyntax.body, rest) &&
-          sameNodes(preparedSyntax.directives, program.node.directives)
-            ? added.source.value
-            : undefined;
         extraction = await prepareCalls(
           extractCalls,
           analysis,
-          configuredEntryImport
+          importExportsChanged
         );
       } catch (error) {
-        if (!(error instanceof InternalExtractCallsError)) throw error;
+        if (
+          !(error instanceof InternalExtractCallsError) ||
+          error.requiresDiagnostic
+        )
+          throw error;
         for (const file of error.dependencies)
           extractCallsDependencies.add(file);
       }
@@ -1318,6 +1377,15 @@ export async function transformSourceUncached(
       ...(inputSourceMap !== undefined ? { inputSourceMap } : {})
     };
 
+    if (providerRoot === "closed" && !hasConfiguredChanges) {
+      const config = await loadPartialConfigAsync(transformOptions);
+      providerConfigClosed =
+        !!config &&
+        !config.hasFilesystemConfig() &&
+        config.options.plugins?.length === transformOptions.plugins?.length &&
+        (config.options.presets?.length ?? 0) ===
+          (transformOptions.presets?.length ?? 0);
+    }
     const compilerPlugins = transformOptions.plugins;
     const parseConfiguredProgram = async () => {
       let configuredOptions = transformOptions;
@@ -1742,6 +1810,57 @@ export async function transformSourceUncached(
       );
       if (cleaned !== transformed.code) result = { ...result, code: cleaned };
     }
+    for (const input of ruleInputs) {
+      if (input.effects.length)
+        throw new Error(
+          "unproven initialization order for " +
+            input.source +
+            " through " +
+            input.effects.join(", ")
+        );
+      if (deferRuleInputs) continue;
+      const selected = await sourceProvider?.resolve(path, input.source, {
+        kind: "import"
+      });
+      const file = sourceProvider
+        ? (selected?.normalizedPathKey ??
+          selected?.canonicalModuleId ??
+          selected?.id ??
+          selected?.resolvedFile)
+        : internalResolveExtractCallsFile(path, input.source, "import");
+      if (file) extractCallsDependencies.add(file);
+      const load =
+        file && sourceProvider ? await sourceProvider.load(file) : undefined;
+      for (const dep of [
+        ...(selected?.watchFiles ?? []),
+        ...(load?.watchFiles ?? [])
+      ])
+        extractCallsDependencies.add(dep);
+      const text = sourceProvider
+        ? (load?.sourceText ?? load?.source)
+        : file
+          ? await readFile(file, "utf8")
+          : undefined;
+      if (
+        !file ||
+        selected?.unsupportedReason ||
+        load?.unsupportedReason ||
+        text === undefined ||
+        !internalVerifyRuleInput(input, file, text)
+      )
+        throw new Error(
+          "initializer cannot be safely repeated for " +
+            input.source +
+            " from " +
+            path
+        );
+      if (!sourceProvider)
+        ruleFiles.push({
+          source: input.source,
+          file,
+          digest: createHash("sha256").update(text).digest("hex")
+        });
+    }
   } catch (error) {
     if (error instanceof InternalExtractCallsError)
       for (const file of error.dependencies) extractCallsDependencies.add(file);
@@ -1812,6 +1931,12 @@ export async function transformSourceUncached(
     });
 
   return {
+    ...(deferRuleInputs && ruleInputs.length && { ruleInputs }),
+    ...(ruleFiles.length && { ruleFiles }),
+    ...(options.preparedExtractCalls?.flatProviderOrder?.importedStyle && {
+      orderedStyleInputs:
+        options.preparedExtractCalls.flatProviderOrder.importedStyle.inputs
+    }),
     ...(applicationPass?.applied() ? { nativeApplicationPhase: true } : {}),
     ...(parserPlugins ? { parserPlugins: [...parserPlugins] } : {}),
     ...(result.ast?.type === "File"

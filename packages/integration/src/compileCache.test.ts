@@ -19,11 +19,294 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import esbuild from "esbuild";
 import { loadPartialConfig, type TransformOptions } from "@babel/core";
 import { cachedCompile } from "./compileCache.js";
-import { compile } from "./compile.js";
+import { compile, type CompileOptions } from "./compile.js";
 import { CompilationCache } from "./compilationCache.js";
 import { cacheDigest, CompilationInputs } from "./compilationInputs.js";
 import { CompilationDiagnostics } from "./diagnostics.js";
 import { processDefineRulesPresetRegistryFile } from "./defineRulesPreset.js";
+
+async function nativeJsxFixture() {
+  const load = createRequire(join(process.cwd(), "package.json"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "jsx-selection-")));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  useCacheFixtureCwd(root);
+  const dependency = join(root, "dependency");
+  const inner = join(dependency, "inner");
+  await mkdir(inner, { recursive: true });
+  const filePath = join(root, "entry.ts");
+  const view = join(inner, "view.tsx");
+  const contents = 'export {color} from "./dependency/inner/view";';
+  await writeFile(join(root, "package.json"), '{"name":"native-jsx"}');
+  await writeFile(filePath, contents);
+  await writeFile(
+    view,
+    'const React={createElement:()=>"default"}; function h(){return "red"} function paint(){return "blue"} export const color=<swatch/>;'
+  );
+  const choose = (file: string, jsxFactory: string) =>
+    writeFile(file, JSON.stringify({ compilerOptions: { jsxFactory } }));
+  const run = async (
+    cache?: CompilationCache,
+    options?: Partial<CompileOptions>
+  ) => {
+    const result = await compile({
+      cwd: root,
+      filePath,
+      originalPath: filePath,
+      contents,
+      resolverCache: new Map(),
+      cache,
+      ...options
+    });
+    const mod = { exports: { color: "" } };
+    new Function("module", "exports", "require", result.source)(
+      mod,
+      mod.exports,
+      load
+    );
+    return { ...result, color: mod.exports.color };
+  };
+  return { root, dependency, inner, view, choose, run };
+}
+
+it.each(["memory", "filesystem"] as const)(
+  "rechecks equal-byte JSX config targets on a %s hit and at publication",
+  async (storage) => {
+    const { root, dependency, choose, run } = await nativeJsxFixture();
+    const selected = join(dependency, "tsconfig.json");
+    const config = (dir: string) => join(root, dir, "tsconfig.json");
+    const base = (dir: string) => join(root, dir, "base.json");
+    for (const dir of ["a", "b"]) {
+      await mkdir(join(root, dir));
+      await writeFile(config(dir), '{"extends":"./base.json"}');
+      await choose(base(dir), dir === "a" ? "h" : "paint");
+    }
+    const point = async (dir: string) => {
+      await symlink(config(dir), selected + ".next");
+      await disk.rename(selected + ".next", selected);
+    };
+    const open = () => {
+      const cache = new CompilationCache();
+      cache.configure({ type: storage }, join(root, "cache"), "jsx");
+      return cache;
+    };
+    await point("a");
+    const build = countNativeBuilds();
+    let cache = open();
+    expect((await run(cache)).color).toBe("red");
+    if (storage === "filesystem") cache = open();
+    const warm = await run(cache);
+    expect(warm.color).toBe("red");
+    expect(warm.watchFiles).toEqual(
+      expect.arrayContaining([selected, config("a"), base("a")])
+    );
+    expect(build).toHaveBeenCalledTimes(1);
+    await point("b");
+    if (storage === "filesystem") cache = open();
+    const changed = await run(cache);
+    expect((await run()).color).toBe("blue");
+    expect(changed.color).toBe("blue");
+    expect(changed.watchFiles).toEqual(
+      expect.arrayContaining([selected, config("b"), base("b")])
+    );
+    expect(changed.watchFiles).not.toContain(config("a"));
+    expect(changed.watchFiles).not.toContain(base("a"));
+    await choose(base("a"), "unused");
+    cache.begin();
+    expect((await run(cache)).color).toBe("blue");
+    expect(build).toHaveBeenCalledTimes(3);
+    await point("a");
+    await expect(cache.end()).rejects.toThrow(selected);
+  }
+);
+
+it("follows nearer JSX configs in lookup order and ignores shadowed files", async () => {
+  const { root, dependency, inner, choose, run } = await nativeJsxFixture();
+  const far = join(root, "tsconfig.json");
+  const middle = join(dependency, "jsconfig.json");
+  const preferred = join(dependency, "tsconfig.json");
+  const nearest = join(inner, "jsconfig.json");
+  await choose(far, "h");
+  const cache = new CompilationCache();
+  const build = countNativeBuilds();
+  const first = await run(cache);
+  expect(first.color).toBe("red");
+  expect(first.watchDirs).toEqual(expect.arrayContaining([inner, dependency]));
+  expect((await run(cache)).color).toBe("red");
+  expect(build).toHaveBeenCalledTimes(1);
+  await choose(middle, "paint");
+  const closer = await run(cache);
+  expect((await run()).color).toBe("blue");
+  expect(closer.color).toBe("blue");
+  expect(closer.watchFiles).toContain(middle);
+  expect(closer.watchFiles).not.toContain(far);
+  await choose(far, "unused");
+  expect((await run(cache)).color).toBe("blue");
+  expect(build).toHaveBeenCalledTimes(3);
+  await choose(preferred, "h");
+  const shadowed = await run(cache);
+  expect(shadowed.color).toBe("red");
+  expect(shadowed.watchFiles).toContain(preferred);
+  expect(shadowed.watchFiles).not.toContain(middle);
+  expect(shadowed.watchDirs).not.toContain(dependency);
+  await choose(nearest, "paint");
+  expect((await run(cache)).color).toBe("blue");
+  await unlink(nearest);
+  expect((await run(cache)).color).toBe("red");
+  await unlink(preferred);
+  expect((await run(cache)).color).toBe("blue");
+});
+
+it.each(["before", "after"])(
+  "reuses the implicit config fallback when its export appears %s publication",
+  async (timing) => {
+    const { inner, choose, run } = await nativeJsxFixture();
+    const project = join(inner, "tsconfig.json");
+    const searchDir = createRequire(project).resolve.paths("settings")![0];
+    expect(dirname(searchDir)).toBe(inner);
+    const pkg = join(searchDir, "settings");
+    const fallback = join(pkg, "fallback.json");
+    const preferred = join(pkg, "preferred.json");
+    const staged = join(pkg, "next.json");
+    await mkdir(pkg, { recursive: true });
+    await writeFile(project, '{"extends":"settings"}');
+    await writeFile(
+      join(pkg, "package.json"),
+      '{"name":"settings","exports":"./preferred.json","tsconfig":"fallback.json"}'
+    );
+    await choose(fallback, "h");
+    await choose(staged, "paint");
+    const cache = new CompilationCache();
+    const build = countNativeBuilds();
+    expect((await run(cache)).color).toBe("red");
+
+    cache.begin();
+    const warm = await run(cache);
+    expect(warm.color).toBe("red");
+    expect(warm.watchFiles).toEqual(
+      expect.arrayContaining([fallback, preferred])
+    );
+    expect(build).toHaveBeenCalledTimes(1);
+    if (timing === "after") await cache.end();
+    await disk.rename(staged, preferred);
+    if (timing === "before")
+      await expect(cache.end()).rejects.toThrow(preferred);
+
+    const changed = await run(cache);
+    expect(changed.color).toBe("blue");
+    expect(changed.watchFiles).toContain(preferred);
+    expect(changed.watchFiles).not.toContain(fallback);
+    await choose(fallback, "unused");
+    expect((await run(cache)).color).toBe("blue");
+    expect(build).toHaveBeenCalledTimes(2);
+  }
+);
+
+it("watches the ordinary implicit JSX config without a cache", async () => {
+  const { root, choose, run } = await nativeJsxFixture();
+  const config = join(root, "tsconfig.json");
+  await choose(config, "h");
+  const first = await run();
+  expect(first.color).toBe("red");
+  expect(first.watchFiles).toContain(config);
+  await choose(config, "paint");
+  expect((await run()).color).toBe("blue");
+});
+
+it("attributes implicit JSX config only to native resolver fallthrough", async () => {
+  const { dependency, view, choose, run } = await nativeJsxFixture();
+  const config = join(dependency, "tsconfig.json");
+  await choose(config, "h");
+  const hook = (select: boolean): esbuild.Plugin => ({
+    name: "view-resolver",
+    setup(build) {
+      build.onResolve({ filter: /\/view$/ }, () =>
+        select ? { path: view } : undefined
+      );
+    }
+  });
+  const declined = await run(undefined, { plugins: [hook(false)] });
+  expect(declined.color).toBe("red");
+  expect(declined.watchFiles).toContain(config);
+  const supplied = await run(undefined, { plugins: [hook(true)] });
+  expect(supplied.color).toBe("default");
+  expect(supplied.watchFiles).not.toContain(config);
+});
+
+it.each(["alias", "paths", "paths noop"])(
+  "samples the native %s target's JSX config before reading its source",
+  async (mode) => {
+    const { root, view, inner, choose, run } = await nativeJsxFixture();
+    if (mode !== "alias")
+      await writeFile(
+        join(root, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            paths: { namedView: ["./dependency/inner/view.tsx"] }
+          }
+        })
+      );
+    const project = join(inner, "tsconfig.json");
+    const cache = new CompilationCache();
+    await choose(project, "h");
+    let edit = true;
+    const options = {
+      ...(mode === "paths noop" && {
+        plugins: [
+          {
+            name: "noop",
+            setup(build: esbuild.PluginBuild) {
+              build.onLoad({ filter: /view[.]tsx$/ }, () => undefined);
+            }
+          }
+        ]
+      }),
+      contents: 'export {color} from "namedView";',
+      ...(mode === "alias" && { alias: { namedView: view } }),
+      readFile: async (file: string) => {
+        if (file === view && edit) {
+          edit = false;
+          await choose(project, "paint");
+        }
+        return readFile(file, "utf8");
+      }
+    };
+    cache.begin();
+    expect((await run(cache, options)).color).toBe("red");
+    await expect(cache.end()).rejects.toThrow(project);
+    expect((await run(cache, options)).color).toBe("blue");
+
+    // Without a cache the compile itself is the publication boundary.
+    await choose(project, "h");
+    edit = true;
+    await expect(run(undefined, options)).rejects.toThrow(project);
+    expect((await run(undefined, options)).color).toBe("blue");
+  }
+);
+
+it("keeps native extends order and recovers after an invalid parent", async () => {
+  const { dependency, choose, run } = await nativeJsxFixture();
+  const project = join(dependency, "tsconfig.json");
+  const base = join(dependency, "base.json");
+  const override = join(dependency, "override.json");
+  await writeFile(project, '{"extends":["./base","./override.json"]}');
+  await choose(base, "h");
+  await choose(override, "paint");
+  const cache = new CompilationCache();
+  const first = await run(cache);
+  expect(first.color).toBe("blue");
+  expect(first.watchFiles).toEqual(
+    expect.arrayContaining([project, base, override])
+  );
+  await writeFile(override, '{"compilerOptions":');
+  await expect(run(cache)).rejects.toThrow(/override\.json/);
+  await writeFile(override, "{}");
+  expect((await run(cache)).color).toBe("red");
+  await writeFile(
+    base,
+    '{"extends":"./tsconfig.json","compilerOptions":{"jsxFactory":"paint"}}'
+  );
+  expect((await run(cache)).color).toBe("blue");
+});
 
 it.each(["memory", "filesystem"] as const)(
   "rechecks the winning mapped link after a proven %s hit",
@@ -851,7 +1134,13 @@ describe("sidecar compilation cache", () => {
       const dep = join(root, "dependency");
       await mkdir(dep);
       const config = join(dep, "tsconfig.json");
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"h"}}');
+      const parent = join(dep, "base.json");
+      const unrelated = join(dep, "unused.json");
+      const factory = (name: string) =>
+        JSON.stringify({ compilerOptions: { jsxFactory: name } });
+      await writeFile(config, '{"extends":"./base.json"}');
+      await writeFile(parent, factory("h"));
+      await writeFile(unrelated, factory("paint"));
       await writeFile(
         join(dep, "view.tsx"),
         `function h(tag: string){return "jsx:" + tag}
@@ -880,14 +1169,104 @@ describe("sidecar compilation cache", () => {
       expect(await evaluate(warm)).toBe(await evaluate(uncached));
       expect(build).toHaveBeenCalledTimes(2);
 
-      await writeFile(config, '{"compilerOptions":{"jsxFactory":"paint"}}');
+      await writeFile(unrelated, factory("h"));
+      expect(await evaluate(await compile(options))).toBe(await evaluate(cold));
+      expect(build).toHaveBeenCalledTimes(2);
+
+      await writeFile(parent, factory("paint"));
+      const fresh = await evaluate(await compile(base));
+      expect(fresh).toContain("paint:tomato");
       const changed = await compile(options);
-      expect(await evaluate(changed)).toContain("paint:tomato");
-      expect(build).toHaveBeenCalledTimes(3);
+      expect(await evaluate(changed)).toBe(fresh);
+      expect(
+        changed.watchFiles
+          .filter((path) => [config, parent, unrelated].includes(path))
+          .sort()
+      ).toEqual([parent, config].sort());
+      expect(await evaluate(await compile(options))).toBe(fresh);
+      expect(build).toHaveBeenCalledTimes(4);
+
+      await writeFile(config, factory("h"));
+      const direct = await compile(options);
+      expect(await evaluate(direct)).toContain("jsx:tomato");
+      expect(direct.watchFiles).not.toContain(parent);
+      expect(build).toHaveBeenCalledTimes(5);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it.each(["file", "symlink"])(
+    "revalidates the selected standalone jsconfig (%s) on a warm compile",
+    async (layout) => {
+      const load = createRequire(join(process.cwd(), "package.json"));
+      const root = await realpath(
+        await mkdtemp(join(tmpdir(), "native-jsconfig-"))
+      );
+      onTestFinished(() => rm(root, { recursive: true, force: true }));
+      useCacheFixtureCwd(root);
+      const views = join(root, "views");
+      await mkdir(views);
+      const filePath = join(root, "index.ts");
+      const contents = 'export {color} from "./views/palette";';
+      const jsconfig = join(views, "jsconfig.json");
+      const backing = layout === "file" ? jsconfig : join(root, "factory.json");
+      const factory = (name: string) =>
+        JSON.stringify({ compilerOptions: { jsxFactory: name } });
+      await writeFile(join(root, "package.json"), '{"name":"native-jsconfig"}');
+      await writeFile(filePath, contents);
+      await writeFile(
+        join(views, "palette.tsx"),
+        'function h(){return "blue"} function paint(){return "green"} export const color=<swatch/>;'
+      );
+      await writeFile(join(root, "tsconfig.json"), factory("paint"));
+      await writeFile(backing, factory("h"));
+      if (backing !== jsconfig) await symlink(backing, jsconfig);
+
+      const cache = new CompilationCache();
+      const options = { cwd: root, filePath, originalPath: filePath, contents };
+      const run = (store?: CompilationCache) =>
+        compile({ ...options, cache: store, resolverCache: new Map() });
+      const color = (source: string) => {
+        const mod = { exports: { color: "" } };
+        new Function("module", "exports", "require", source)(
+          mod,
+          mod.exports,
+          load
+        );
+        return mod.exports.color;
+      };
+      const build = countNativeBuilds();
+      expect(color((await run(cache)).source)).toBe("blue");
+      expect(color((await run(cache)).source)).toBe("blue");
+      expect(build).toHaveBeenCalledTimes(1);
+
+      await writeFile(backing, factory("paint"));
+      expect(color((await run()).source)).toBe("green");
+      const edited = await run(cache);
+      expect(color(edited.source)).toBe("green");
+      expect(edited.watchFiles).toEqual(
+        expect.arrayContaining([jsconfig, backing])
+      );
+      expect(build).toHaveBeenCalledTimes(3);
+      cache.begin();
+      expect(color((await run(cache)).source)).toBe("green");
+      expect(build).toHaveBeenCalledTimes(3);
+      await writeFile(backing, factory("h"));
+      await expect(cache.end()).rejects.toThrow(jsconfig);
+
+      const tsconfig = join(views, "tsconfig.json");
+      await writeFile(tsconfig, factory("paint"));
+      const shadowed = await run(cache);
+      expect(color(shadowed.source)).toBe("green");
+      expect(shadowed.watchFiles).toContain(tsconfig);
+      expect(shadowed.watchFiles).not.toContain(jsconfig);
+      expect(shadowed.watchFiles).not.toContain(backing);
+      await writeFile(backing, factory("unused"));
+      expect(color((await run(cache)).source)).toBe("green");
+      expect(build).toHaveBeenCalledTimes(4);
+    }
+  );
 
   it("invalidates when a workspace symlink is retargeted", async () => {
     const root = await mkdtemp(join(tmpdir(), "cache-retarget-"));
@@ -2541,6 +2920,7 @@ it.each(["restored", "stable", "redirect"] as const)(
 );
 
 it.each([
+  "dotted",
   "onEnd",
   "after-compile",
   "pending-resolution",
@@ -2553,7 +2933,10 @@ it.each([
     );
     onTestFinished(() => rm(root, { recursive: true, force: true }));
     const entry = join(root, "entry.ts"),
-      link = join(root, "selected.cjs");
+      link = join(
+        root,
+        timing === "dotted" ? "palette.colors.ts" : "selected.cjs"
+      );
     await writeFile(
       join(root, "package.json"),
       '{"name":"relative-selection"}'
@@ -2577,7 +2960,7 @@ it.each([
     };
     await point("green");
     const end = vi.fn(async () => {
-      if (timing === "onEnd") await move();
+      if (timing === "onEnd" || timing === "dotted") await move();
     });
     const cache = new CompilationCache();
     const redirected =
@@ -2609,10 +2992,22 @@ it.each([
       originalPath: entry,
       contents: redirected
         ? 'module.exports=require("./src/theme.js")'
-        : 'module.exports=require("./selected.cjs")',
+        : timing === "dotted"
+          ? 'module.exports=require("./palette.colors")'
+          : 'module.exports=require("./selected.cjs")',
       plugins,
       resolverCache: new Map<string, string>()
     };
+    if (timing === "dotted") {
+      const stock = await esbuild.build({
+        absWorkingDir: root,
+        stdin: { contents: options.contents, resolveDir: root },
+        bundle: true,
+        write: false,
+        metafile: true
+      });
+      expect(Object.keys(stock.metafile.inputs)).toContain("green/input.cjs");
+    }
     cache.begin();
     const compiled = await compile({
       ...options,
@@ -3325,6 +3720,25 @@ it.each([
         join(root, "tsconfig.json")
       ])
         expect(inline.watchFiles).not.toContain(config);
+      for (const raw of [
+        { extends: "./base.json" },
+        '{"extends":"./base.json"}'
+      ]) {
+        const inherited = await run([
+          caller,
+          {
+            name: "inherit-inline-config",
+            setup(b) {
+              b.initialOptions.absWorkingDir = work;
+              delete b.initialOptions.tsconfig;
+              b.initialOptions.tsconfigRaw =
+                raw as esbuild.BuildOptions["tsconfigRaw"];
+            }
+          }
+        ]);
+        expect(css(inherited.source)).toBe(".swatch{color:blue}");
+        expect(inherited.watchFiles).toContain(join(work, "base.json"));
+      }
     }
   }
 );
@@ -4027,3 +4441,109 @@ it.each(["before", "after", "shared"] as const)(
     expect(queries).toHaveBeenCalledTimes(3);
   }
 );
+
+it("rejects an uncached directory JSX config changed during source read", async () => {
+  const { inner, view, choose, run } = await nativeJsxFixture();
+  const index = join(inner, "index.tsx"),
+    project = join(inner, "tsconfig.json");
+  await disk.rename(view, index);
+  await choose(project, "h");
+  const contents = 'export {color} from "./dependency/inner";';
+  expect((await run(undefined, { contents })).color).toBe("red");
+  const read = vi.fn(async (file: string) => {
+    if (file === index) await choose(project, "paint");
+    return readFile(file, "utf8");
+  });
+  await expect(run(undefined, { contents, readFile: read })).rejects.toThrow(
+    project
+  );
+  expect(read.mock.calls.some(([file]) => file === index)).toBe(true);
+  expect((await run(undefined, { contents })).color).toBe("blue");
+});
+it.each([false, true])(
+  "validates a higher priority native winner before publication (cache %s)",
+  async (supplied) => {
+    const { root, run } = await nativeJsxFixture();
+    await writeFile(join(root, "tsconfig.json"), "{}");
+    const contents = 'export {color} from "./palette";';
+    await writeFile(join(root, "palette.js"), 'export const color="red"');
+    const winner = join(root, "palette.ts");
+    const change = vi.fn(async () => {
+      await writeFile(winner, 'export const color="blue"');
+    });
+    const cache = new CompilationCache();
+    const builds = countNativeBuilds();
+    expect((await run(cache, { contents })).color).toBe("red");
+    const before = builds.mock.calls.length;
+    expect(before).toBeGreaterThan(0);
+    expect((await run(cache, { contents })).color).toBe("red");
+    expect(builds).toHaveBeenCalledTimes(before);
+    await expect
+      .soft(
+        run(supplied ? cache : undefined, {
+          contents,
+          plugins: [
+            {
+              name: "new-winner",
+              setup(b) {
+                b.onEnd(change);
+              }
+            }
+          ]
+        })
+      )
+      .rejects.toThrow(/palette/);
+    expect(change).toHaveBeenCalledOnce();
+    expect((await run(undefined, { contents })).color).toBe("blue");
+    expect((await run(cache, { contents })).color).toBe("blue");
+  }
+);
+it.each([
+  "./palette",
+  "./palette?palette",
+  "absolute",
+  "./palette.js",
+  "./palette.mjs"
+])("validates an uncached extension-resolved link (%s)", async (request) => {
+  const { root, run } = await nativeJsxFixture();
+  const link = join(
+    root,
+    request === "./palette.mjs" ? "palette.mts" : "palette.ts"
+  );
+  for (const color of ["red", "blue"]) {
+    await mkdir(join(root, color));
+    await writeFile(
+      join(root, color, "same.ts"),
+      'export {color} from "./leaf";'
+    );
+    await writeFile(
+      join(root, color, "leaf.ts"),
+      'export const color="' + color + '";'
+    );
+  }
+  const point = (color: string) => symlink(join(root, color, "same.ts"), link);
+  await point("red");
+  const contents = `export {color} from ${JSON.stringify(request === "absolute" ? link : request)};`;
+  const initial = await run(undefined, { contents });
+  expect(initial.color).toBe("red");
+  expect.soft(initial.watchFiles).toContain(link);
+  const move = vi.fn(async () => {
+    await unlink(link);
+    await point("blue");
+  });
+  await expect(
+    run(undefined, {
+      contents,
+      plugins: [
+        {
+          name: "retarget",
+          setup(b) {
+            b.onEnd(move);
+          }
+        }
+      ]
+    })
+  ).rejects.toThrow(link);
+  expect(move).toHaveBeenCalledOnce();
+  expect((await run(undefined, { contents })).color).toBe("blue");
+});

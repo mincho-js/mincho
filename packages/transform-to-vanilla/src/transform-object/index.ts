@@ -1,7 +1,11 @@
 import { keyframes, fontFace } from "@vanilla-extract/css";
 import { setFileScope } from "@vanilla-extract/css/fileScope";
+import type {
+  SpacePropertiesKey,
+  CommaPropertiesKey
+} from "@mincho-js/css-additional-types";
 import type { Properties } from "@mincho-js/csstype";
-import { unitlessPropertiesMissingFromVanilla } from "../numericUnits.js";
+import { serializeNumber } from "../numericUnits.js";
 import {
   createNestedObject,
   createPathSetter,
@@ -40,7 +44,11 @@ import {
   mergeToSpace
 } from "../transform-values/merge-values.js";
 import { simplyImportant } from "../transform-values/simply-important.js";
-import { replacePropertyReference } from "../transform-values/property-reference.js";
+import {
+  replacePropertyReference,
+  type ReferenceContext,
+  type ReferenceValue
+} from "../transform-values/property-reference.js";
 import { isUppercase } from "../utils/string.js";
 import { isEmptyObject, mergeObject } from "../utils/object.js";
 import type {
@@ -92,18 +100,30 @@ export function transformStyle(
   style: CSSRule,
   context = structuredClone(initTransformContext)
 ) {
-  const newContext: TransformContext = {
+  // Reference lookup and declaration emission must observe the same values.
+  const snapshot = { ...style };
+  const newContext: ReferenceContext = {
     ...context,
     // @ts-expect-error: error ts2322: Type '`var(--${string})`' is not assignable to type 'Appearance | undefined'
     propertyReference: {
       ...context.propertyReference,
-      ...style
+      ...snapshot
     }
   };
-  for (const [key, value] of Object.entries(style) as [
-    CSSRuleKey,
-    CSSRuleExistValue
-  ][]) {
+  const entries = Object.entries(snapshot) as [CSSRuleKey, CSSRuleExistValue][];
+  if (context.basedKey) {
+    // Keep the source name (e.g. flexGrow for @Grow) when a descendant
+    // selector or property changes the active base before substitution.
+    const names = new Map(newContext.referenceProperties);
+    for (const [key] of entries) {
+      names.set(
+        key,
+        isUppercase(key) ? context.basedKey + key : context.basedKey
+      );
+    }
+    newContext.referenceProperties = names;
+  }
+  for (const [key, value] of entries) {
     if (isSelectorsKey(key)) {
       for (const [selector, style] of Object.entries(value)) {
         transformComplexStyle(selector, style, newContext);
@@ -341,6 +361,81 @@ function createRuleValue(
   processNestedResult(context.result, atRuleResult);
 }
 
+// Only a length slot introduces numbers when TLength changes from string
+// to number. Mixed grammars (flex, columns) already accept bare numbers.
+type JoinedProperty = SpacePropertiesKey | CommaPropertiesKey;
+type JoinedLength = {
+  [K in JoinedProperty]: number extends Properties<string>[K]
+    ? never
+    : number extends Properties<number>[K]
+      ? K
+      : never;
+}[JoinedProperty];
+
+const joinedLengths = {
+  MozOutlineRadius: true,
+  WebkitBorderBefore: true,
+  WebkitBoxReflect: true,
+  WebkitTextStroke: true,
+  border: true,
+  borderBlock: true,
+  borderBlockEnd: true,
+  borderBlockStart: true,
+  borderBottom: true,
+  borderInline: true,
+  borderInlineEnd: true,
+  borderInlineStart: true,
+  borderLeft: true,
+  borderRadius: true,
+  borderRight: true,
+  borderSpacing: true,
+  borderTop: true,
+  columnRule: true,
+  containIntrinsicSize: true,
+  containIntrinsicBlockSize: true,
+  containIntrinsicHeight: true,
+  containIntrinsicInlineSize: true,
+  containIntrinsicWidth: true,
+  gap: true,
+  gridGap: true,
+  objectPosition: true,
+  offset: true,
+  offsetAnchor: true,
+  offsetPosition: true,
+  outline: true,
+  overflowClipMargin: true,
+  perspectiveOrigin: true,
+  scrollSnapDestination: true,
+  textDecoration: true,
+  textIndent: true,
+  transformOrigin: true,
+  translate: true,
+  msGridColumns: true,
+  msGridRows: true,
+  WebkitMask: true,
+  WebkitMaskPosition: true,
+  WebkitMaskPositionX: true,
+  WebkitMaskPositionY: true,
+  WebkitMaskSize: true,
+  animationRange: true,
+  animationRangeEnd: true,
+  animationRangeStart: true,
+  background: true,
+  backgroundPosition: true,
+  backgroundPositionX: true,
+  backgroundPositionY: true,
+  backgroundSize: true,
+  gridAutoColumns: true,
+  gridAutoRows: true,
+  gridTemplateColumns: true,
+  gridTemplateRows: true,
+  mask: true,
+  maskPosition: true,
+  maskSize: true,
+  scrollSnapCoordinate: true,
+  viewTimelineInset: true
+} satisfies Record<JoinedLength, true>;
+
 function transformValueStyle(
   key: CSSRuleKey | string,
   value: CSSRuleExistValue,
@@ -352,74 +447,70 @@ function transformValueStyle(
     isMergeSymbol ? removeMergeSymbol(key) : key
   );
 
-  if (typeof value === "object") {
-    if (Array.isArray(value)) {
-      transformArrayValue(
-        key,
-        value,
-        isMergeToComma,
-        isMergeToSpace,
-        transformedKey,
-        context
-      );
-    } else {
-      transformObjectValue(key, value, transformedKey, context);
-    }
-  } else {
-    const resolved = transformCommonValue(value, context);
-    context.result[transformedKey] =
-      typeof resolved === "number" &&
-      resolved !== 0 &&
-      unitlessPropertiesMissingFromVanilla.has(transformedKey)
-        ? String(resolved)
-        : resolved;
+  if (typeof value === "object" && !Array.isArray(value)) {
+    transformObjectValue(key, value, transformedKey, context);
+    return;
   }
+
+  if (
+    (isMergeToSpace || isMergeToComma) &&
+    Object.hasOwn(joinedLengths, transformedKey) &&
+    Array.isArray(value)
+  ) {
+    const slots = value.map((part) =>
+      serializeDeclarationValue(
+        transformedKey,
+        replacePropertyReference(part, context),
+        true
+      )
+    );
+    context.result[transformedKey] = (
+      isMergeToComma ? mergeToComma : mergeToSpace
+    )(slots as string[]);
+    return;
+  }
+
+  const declaration = Array.isArray(value)
+    ? transformArrayValue(key, value, isMergeToComma, isMergeToSpace)
+    : value;
+  const resolved = replacePropertyReference(declaration, context);
+  context.result[transformedKey] = serializeDeclarationValue(
+    transformedKey,
+    resolved
+  );
 }
 
 // == Utils ====================================================================
-function transformArrayValue<T>(
+function transformArrayValue(
   key: string,
-  values: T[],
+  values: CSSRuleExistValue[],
   isMergeToComma: boolean,
-  isMergeToSpace: boolean,
-  transformedKey: string,
-  context: TransformContext
+  isMergeToSpace: boolean
 ) {
-  // Make to string
+  // Anonymous keyframes and font faces supply names to lists and fallbacks.
   const resolvedAnonymous = values.map((value) => {
     if (typeof value === "object") {
       return Array.isArray(value)
         ? value.map((fallbackValue) =>
             transformArrayAnonymousValue(key, fallbackValue)
           )
-        : transformArrayAnonymousValue(key, value as CSSRuleValue);
+        : transformArrayAnonymousValue(key, value);
     }
     return value;
   });
 
-  const transformed = isMergeToComma
-    ? mergeToComma(resolvedAnonymous as string[])
-    : isMergeToSpace
-      ? mergeToSpace(resolvedAnonymous as string[])
-      : resolvedAnonymous;
-
-  if (Array.isArray(transformed)) {
-    context.result[transformedKey] = transformed.map((value) =>
-      // @ts-expect-error: error ts2590: expression produces a union type that is too complex to represent
-      transformCommonValue(value, context)
-    );
-  } else {
-    context.result[transformedKey] = transformCommonValue(transformed, context);
-  }
+  if (isMergeToComma) return mergeToComma(resolvedAnonymous as string[]);
+  if (isMergeToSpace) return mergeToSpace(resolvedAnonymous as string[]);
+  return resolvedAnonymous;
 }
 
-function transformArrayAnonymousValue(key: string, value: CSSRuleValue) {
+function transformArrayAnonymousValue(key: string, value: CSSRuleExistValue) {
   return typeof value === "object" ? transformAnonymous(key, value) : value;
 }
 
 function transformObjectValue(
   key: string,
-  value: CSSRuleValue,
+  value: CSSRuleExistValue,
   transformedKey: string,
   context: TransformContext
 ) {
@@ -436,12 +527,15 @@ function transformObjectValue(
   }
 }
 
-function transformAnonymous(key: string, value: CSSRuleValue) {
+function transformAnonymous(key: string, value: CSSRuleExistValue) {
   const { isAnimationName, isFontFamily } = anonymousKeyInfo(key);
 
   if (isAnimationName) {
-    // @ts-expect-error: error TS2590: Expression produces a union type that is too complex to represent
-    return keyframes(value);
+    const frames = Object.entries(value).map(([step, declarations]) => [
+      step,
+      transformStyle(declarations as CSSRule)
+    ]);
+    return keyframes(Object.fromEntries(frames));
   }
   if (isFontFamily) {
     // @ts-expect-error: error TS2590: Expression produces a union type that is too complex to represent
@@ -450,12 +544,20 @@ function transformAnonymous(key: string, value: CSSRuleValue) {
   return value;
 }
 
-function transformCommonValue(value: CSSRuleValue, context: TransformContext) {
+function serializeDeclarationValue(
+  property: string,
+  value: ReferenceValue,
+  fallback = false
+): VanillaStyleRuleValue {
+  if (Array.isArray(value)) {
+    return value.flatMap((item) =>
+      serializeDeclarationValue(property, item, true)
+    );
+  }
+  if (typeof value === "number")
+    return serializeNumber(property, value, fallback);
   if (typeof value === "string") {
-    const result = replacePropertyReference(value, context);
-    return typeof result === "string"
-      ? simplyImportant(replaceCSSVar(result))
-      : result;
+    return simplyImportant(replaceCSSVar(value));
   }
   return value;
 }
@@ -1445,7 +1547,7 @@ if (import.meta.vitest) {
                 paddingBlockEnd: 3,
                 paddingRight: "20px",
                 paddingLeft: 10,
-                paddingInlineStart: [10, "20px"],
+                paddingInlineStart: ["10px", "20px"],
                 paddingInlineEnd: ["16px", "1rem"]
               }
             }

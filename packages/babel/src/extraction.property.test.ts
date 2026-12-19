@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { expect } from "vitest";
+import { expect, it } from "vitest";
 import { pathToFileURL } from "node:url";
 import { setAdapter, removeAdapter } from "@vanilla-extract/css/adapter";
 import { setFileScope, endFileScope } from "@vanilla-extract/css/fileScope";
+import { serializeVanillaModule } from "@vanilla-extract/integration";
+import { css as minchoCss } from "@mincho-js/css";
 import { transformCss } from "@vanilla-extract/css/transformCss";
 import { babelTransform } from "./testUtils/plugin.js";
 
@@ -36,14 +38,15 @@ const histories = [
 type ProviderCase = (typeof histories)[number];
 function render(
   [resolution, touch, merge, position]: ProviderCase,
-  transformed: boolean
+  mode: "native" | "extracted" | "application",
+  { nested = false, buildOnly = !touch || position === "after" } = {}
 ) {
   const preset = resolution === "relative" ? "./preset.mjs" : "order-preset";
   const effects =
     resolution === "relative" ? "./effects.mjs" : "order-preset/effects";
   const names = merge ? ["css", "cx"] : ["css"];
   if (position === "published getter") names.push("getPalette");
-  const cssCall = 'css({ display: "block" })';
+  const cssCall = (nested ? "system.css" : "css") + '({ display: "block" })';
   const precedingValue = touch ? "touch()" : "0";
   const owner = {
     statement: `${touch ? "touch();" : ""} export const label = ${cssCall};`,
@@ -57,7 +60,7 @@ function render(
     "published getter": `const colors = getPalette(); colors.current; export const label = ${cssCall};`,
     after: `export const label = ${cssCall}; touch();`
   }[position];
-  const source = `import { ${names.join(", ")} } from "${preset}";
+  const source = `import { ${(nested ? ["system"] : names).join(", ")} } from "${preset}";
         import { touch } from "${effects}";
         ${owner}
         export function view(other) { return ${merge ? "cx(label, other)" : 'label + " " + other'}; }`;
@@ -70,11 +73,16 @@ function render(
           export const events = [];`,
     "effects.mjs": `import { palette, events } from "./cell.mjs";
           export function touch() { events.push("touch"); palette.color = "blue"; }`,
-    "preset.mjs": `import { palette } from "./cell.mjs";
+    "preset.mjs": `import { palette, events } from "./cell.mjs";
+          ${buildOnly ? "" : 'import { classes } from "./classes.mjs";'}
           import mincho from ${JSON.stringify(cssModule)};
-          export function css(rule) { return mincho.css({ ...rule, color: palette.color }); }
+          export function css(rule) {
+            events.push("css " + palette.color);
+            return ${buildOnly ? "mincho.css({ ...rule, color: palette.color })" : "classes[rule.display][palette.color]"};
+          }
           export function cx(label, other) { return mincho.cx(label, other); }`
   };
+  if (nested) files["preset.mjs"] += "export const system = { css };";
   if (position === "published getter") {
     files["preset.mjs"] += `
           import { touch } from "./effects.mjs";
@@ -84,9 +92,10 @@ function render(
   }
 
   const root = mkdtempSync(join(tmpdir(), "mincho-provider-order-"));
-  try {
+  function phase(name: string) {
+    const stage = join(root, name);
     const directory =
-      resolution === "relative" ? root : join(root, "node_modules", preset);
+      resolution === "relative" ? stage : join(stage, "node_modules", preset);
     mkdirSync(directory, { recursive: true });
     writeFileSync(
       join(directory, "package.json"),
@@ -97,33 +106,23 @@ function render(
     );
     for (const [file, contents] of Object.entries(files))
       writeFileSync(join(directory, file), contents);
-    const filename = join(root, "entry.mjs");
+    const filename = join(stage, "entry.mjs");
     const load = createRequire(filename);
     expect(load.resolve(preset)).toBe(join(directory, "preset.mjs"));
     expect(load.resolve(effects)).toBe(join(directory, "effects.mjs"));
-    writeFileSync(filename, source);
-    if (transformed) {
-      const { code, result } = babelTransform(
-        source,
-        { extractCalls: { [preset]: names } },
-        { root, filename }
-      );
-      if (!touch || position === "after") expect(result[1]).toContain("css(");
-      writeFileSync(join(root, "sheet.mjs"), result[1]);
-      // Resolve the virtual sidecar as a sibling of its owner.
-      writeFileSync(
-        filename,
-        code.replace(JSON.stringify(result[0]), '"./sheet.mjs"')
-      );
-    }
-    const events: string[] = load(join(directory, "cell.mjs")).events;
+    const cell: { events: string[]; palette: { color: string } } = load(
+      join(directory, "cell.mjs")
+    );
+    return { stage, directory, filename, load, cell };
+  }
+  try {
+    const build = phase("build");
+    const app = phase("app");
+    writeFileSync(app.filename, source);
     const rules: Parameters<typeof transformCss>[0]["cssObjs"] = [];
     setAdapter({
       appendCss(block) {
-        if (block.type === "local") {
-          rules.push(block);
-          events.push(`css ${block.rule.color}`);
-        }
+        if (block.type === "local") rules.push(block);
       },
       registerClassName() {},
       registerComposition() {},
@@ -131,22 +130,68 @@ function render(
       onEndFileScope() {},
       getIdentOption: () => "short"
     });
+    let native: { label: string; view: (other: string) => string } | undefined;
     setFileScope("owner.css.ts", "provider-order");
     try {
-      const { label, view } = load(filename);
-      const classes = view("extra").split(/\s+/);
-      const css = transformCss({
-        localClassNames: [label],
-        composedClassLists: [],
-        cssObjs: rules.filter(
-          (rule) => rule.type === "local" && classes.includes(rule.selector)
-        )
-      }).join("\n");
-      return { events, label, classes, css };
+      // The runtime-capable provider selects classes emitted by its stylesheet.
+      if (!buildOnly) {
+        const block = Object.fromEntries(
+          (["red", "blue"] as const).map((color) => [
+            color,
+            minchoCss({ display: "block", color })
+          ])
+        );
+        const stylesheet = serializeVanillaModule(
+          [],
+          { classes: { block } },
+          null
+        );
+        for (const { directory } of [build, app])
+          writeFileSync(join(directory, "classes.mjs"), stylesheet);
+      }
+      if (mode === "native" && buildOnly) native = app.load(app.filename);
+      if (mode === "extracted") {
+        const { code, result } = babelTransform(
+          source,
+          { extractCalls: { [preset]: nested ? ["system.css"] : names } },
+          { root: build.stage, filename: build.filename }
+        );
+        if (!touch || position === "after") expect(result[1]).toContain("css(");
+        if (result[1]) {
+          writeFileSync(build.filename, result[1]);
+          writeFileSync(
+            join(app.stage, "sheet.mjs"),
+            serializeVanillaModule([], build.load(build.filename), null)
+          );
+        }
+        writeFileSync(
+          app.filename,
+          result[1]
+            ? code.replace(JSON.stringify(result[0]), '"./sheet.mjs"')
+            : code
+        );
+      }
     } finally {
       endFileScope();
       removeAdapter();
     }
+    // No stylesheet adapter or file scope is available to the application.
+    const { label, view } = native ?? app.load(app.filename);
+    const classes = view("extra").split(/\s+/);
+    const css = transformCss({
+      localClassNames: [label],
+      composedClassLists: [],
+      cssObjs: rules.filter(
+        (rule) => rule.type === "local" && classes.includes(rule.selector)
+      )
+    }).join("\n");
+    return {
+      events: [...build.cell.events, ...app.cell.events],
+      appColor: app.cell.palette.color,
+      label,
+      classes,
+      css
+    };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -155,6 +200,7 @@ function render(
 oracleProperty({
   id: "provider-css-order",
   owns: [
+    "src/extractionCalls/index.ts",
     "src/extractionCalls/sourceInvocationResult.ts",
     "src/transforms/extractionBindings.ts"
   ],
@@ -173,7 +219,7 @@ oracleProperty({
     runs: 3
   },
   model: (history) => {
-    const native = render(history, false);
+    const native = render(history, "native");
     const before = history[1] && history[3] !== "after";
     const color = before ? "blue" : "red";
     expect(native.events).toEqual([
@@ -186,7 +232,7 @@ oracleProperty({
     expect(native.css).toContain("color: " + color + ";");
     return native;
   },
-  driver: (history, observe) => observe("render", render(history, true)),
+  driver: (history, observe) => observe("render", render(history, "extracted")),
   check: (_history, trace, native) =>
     differs("render", "provider order", trace[0]?.value, native) ?? pass,
   calibrations: [
@@ -205,6 +251,46 @@ oracleProperty({
     }
   ]
 });
+
+it.each(["statement", "helper argument", "after"] as const)(
+  "preserves nested provider order: %s",
+  (position) => {
+    const history = ["package", true, false, position] as const;
+    const expected = render(history, "native", {
+      nested: true,
+      buildOnly: false
+    });
+    expect(expected.events).toEqual(
+      position === "after" ? ["css red", "touch"] : ["touch", "css blue"]
+    );
+    expect(expected.css).toContain(
+      "color: " + (position === "after" ? "red" : "blue") + ";"
+    );
+    expect(
+      render(history, "extracted", { nested: true, buildOnly: false })
+    ).toEqual(expected);
+  }
+);
+
+it.each([false, true])(
+  "runs build-only style creation inside the sidecar file scope (nested %s)",
+  (nested) => {
+    const after = render(["package", true, false, "after"], "extracted", {
+      nested,
+      buildOnly: true
+    });
+    expect(after.css).toContain("." + after.label + " {");
+    expect(after.css).toContain("color: red;");
+    expect(after.events).toEqual(["css red", "touch"]);
+    // Leaving that same factory in the application must fail on the real SDK.
+    expect(() =>
+      render(["package", true, false, "statement"], "application", {
+        nested,
+        buildOnly: true
+      })
+    ).toThrow(/styles.*assigned to a file/i);
+  }
+);
 
 const inputs = fc.record({
   esm: fc.boolean(),

@@ -1,0 +1,58 @@
+{
+  "name": "@mincho-js-proof/conditional-palette",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./runtime.d.mts",
+        "default": "./runtime.mjs"
+      },
+      "require": {
+        "types": "./wrapper.d.mts",
+        "default": "./wrapper.mjs"
+      }
+    },
+    "./initialize": {
+      "types": "./initialize.d.mts",
+      "default": "./initialize.mjs"
+    },
+    "./condition": {
+      "palette-test": {
+        "types": "./wrapper.d.mts",
+        "default": "./wrapper.mjs"
+      },
+      "node-addons": {
+        "types": "./initialize.d.mts",
+        "default": "./initialize.mjs"
+      },
+      "module-sync": {
+        "types": "./runtime.d.mts",
+        "default": "./runtime.mjs"
+      },
+      "default": {
+        "types": "./wrapper.d.cts",
+        "default": "./wrapper.cjs"
+      }
+    },
+    "./same": {
+      "types": "./wrapper.d.mts",
+      "default": "./wrapper.mjs"
+    },
+    "./require-only": {
+      "require": {
+        "types": "./wrapper.d.mts",
+        "default": "./wrapper.mjs"
+      }
+    },
+    "./commonjs": {
+      "require": {
+        "types": "./wrapper.d.cts",
+        "default": "./wrapper.cjs"
+      }
+    }
+  },
+  "dependencies": {
+    "@vanilla-extract/css": "1.21.3"
+  }
+}

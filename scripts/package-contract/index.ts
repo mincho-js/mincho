@@ -33,6 +33,7 @@ async function writeConsumerManifest(
 
   const dependencies = { ...packedResolutions };
   Object.assign(dependencies, {
+    "@babel/core": "7.29.7",
     "@vanilla-extract/css": "1.21.3",
     "@vanilla-extract/integration": "8.0.11",
     "@vanilla-extract/dynamic": "2.1.5",
@@ -208,6 +209,19 @@ async function main(): Promise<void> {
         true
       );
       await runNode(
+        [
+          "fixture/modules/styled-recipe-docs.mjs",
+          join(
+            repoRoot,
+            "site/src/content",
+            linker === "npm" ? "" : "ko",
+            "styled.mdx"
+          )
+        ],
+        join(consumerRoot, "fixture", "modules", "styled-recipe-docs"),
+        true
+      );
+      await runNode(
         ["fixture/modules/squircle.mjs"],
         join(consumerRoot, "fixture", "modules")
       );
@@ -219,6 +233,46 @@ async function main(): Promise<void> {
         ["fixture/modules/extraction.mjs"],
         join(consumerRoot, "fixture", "extraction")
       );
+      const standalone = "fixture/modules/standalone-babel.mjs";
+      for (const args of [
+        ["--conditions=palette-test", standalone],
+        [standalone, "default"],
+        ["--trace-deprecation", standalone, "default"],
+        ["--trace-uncaught", standalone, "default"]
+      ])
+        await runNode(args, join(consumerRoot, "fixture", "modules"));
+      await runNode(
+        ["fixture/modules/esbuild-selection.mjs"],
+        join(consumerRoot, "fixture", "modules")
+      );
+      await runNode(
+        ["fixture/modules/imported-initializer.mjs"],
+        join(consumerRoot, "fixture", "modules")
+      );
+      // Build once and load each condition's CJS in its own stock Node process.
+      if (linker === "npm") {
+        const root = await mkdtemp(
+          join(consumerRoot, "provider-initialization-")
+        );
+        try {
+          for (const action of [
+            "build",
+            "esm",
+            "commonjs",
+            "api",
+            "watch",
+            "client",
+            "ssr-bundled",
+            "ssr-external"
+          ])
+            await runNode(
+              ["fixture/modules/provider-initialization.mjs", action, root],
+              root
+            );
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
+      }
       await runNode(
         ["fixture/modules/compiler-execution.mjs"],
         join(consumerRoot, "fixture", "modules")

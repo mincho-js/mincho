@@ -19,6 +19,7 @@ import { currentCompilationExecution } from "./compilationExecution.js";
 import { cacheDigest } from "./compilationCache.js";
 import { recordCompilationDiagnostic } from "./diagnostics.js";
 import {
+  compilationResolutionOptions,
   isNativeChildCompiler,
   issuerPnpApi,
   localGraphResolver,
@@ -48,20 +49,34 @@ type Compiled = {
   source: string;
   watchFiles: string[];
   watchDirs?: string[];
-  externalWatches?: string[];
+  pluginWatchFiles?: string[];
   cssScopeOrigins: CssScopeOrigin[];
   resolutions?: CompileResolutionManifest;
+  consultedHost?: boolean;
 };
 
-type TsconfigRoot = { file: string } | { directory: string };
+type TsconfigRoot =
+  { file: string; parents?: string[] } | { directory: string };
 type TsconfigContext = Pick<
   BuildOptions,
   "absWorkingDir" | "platform" | "conditions" | "preserveSymlinks"
 >;
 
+type ConfigExport = {
+  issuer: string;
+  request: string;
+  kind: "import-statement" | "require-call";
+  absWorkingDir?: string;
+  conditions: string[];
+};
+type ConfigInput =
+  | { digest: string | null; physical?: string }
+  | { missingExport: ConfigExport };
+
 export type PrepareDirectoryTsconfig = (
-  directory: string
-) => Promise<(timing: "before-resolution" | "watch-only") => void>;
+  directory: string,
+  action: "sample" | "select"
+) => Promise<void>;
 
 export interface CompileInputObservation {
   configureTsconfig?(
@@ -82,6 +97,7 @@ export interface CompileInputObservation {
     present: boolean | undefined;
     adopt(recheck?: () => Promise<boolean>): void;
   }>;
+  observeResolution(file: string, current: () => Promise<boolean>): void;
   observeSelection(file: string, physical: string): Promise<void>;
   jsonReaderLoader(
     file: string,
@@ -128,9 +144,9 @@ export async function cachedCompile(
         result = await run(true);
       } else result = accepted;
     } else result = await run();
-    if (result.externalWatches?.length)
+    if (result.pluginWatchFiles?.length)
       result.watchFiles = [
-        ...new Set([...result.watchFiles, ...result.externalWatches])
+        ...new Set([...result.watchFiles, ...result.pluginWatchFiles])
       ];
     if (result.resolutions?.records.length)
       inputs.observeResolutions(async () =>
@@ -213,6 +229,43 @@ function tsconfigParents(contents: string): string[] {
   );
 }
 
+// tsconfig extends uses the active export conditions without JS browser replacements.
+async function resolveConfigExport(lookup: ConfigExport) {
+  const resolver = localGraphResolver({
+    absWorkingDir: lookup.absWorkingDir,
+    platform: "neutral",
+    conditions: lookup.conditions,
+    mainFields: [],
+    resolveExtensions: [],
+    tsconfigRaw: {},
+    logLevel: "silent",
+    preserveSymlinks: true
+  });
+  try {
+    const result = await resolver.select(
+      lookup.request,
+      lookup.issuer,
+      lookup.kind
+    );
+    if (
+      !result.errors.length &&
+      !result.external &&
+      result.namespace === "file"
+    )
+      return result.path;
+  } finally {
+    await resolver.dispose();
+  }
+}
+
+// A missing target is only a hint. If it appears, ask a fresh native resolver
+// whether the export now wins over the independently selected fallback.
+async function exportStillMissing(file: string, lookup: ConfigExport) {
+  return (
+    (await fileDigest(file)) === null || !(await resolveConfigExport(lookup))
+  );
+}
+
 /** All builds observe compiler-owned inputs. Only reproducible hosts may reuse output. */
 async function compileWithInputs(
   options: CompileOptions,
@@ -226,6 +279,21 @@ async function compileWithInputs(
   const babelDisk = inputs.hasCallerReader ? new CompilationInputs() : inputs;
   const configurations = new Map<string, string | null>();
   const observed = new Map<string, string | null>();
+  const tsconfigInputs = new Map<string, ConfigInput>();
+  const sameTarget = async (file: string, physical: string) =>
+    (await realpath(file).catch(() => undefined)) === physical;
+  function observeConfig(file: string, input: ConfigInput) {
+    if ("missingExport" in input) {
+      inputs.observeFileRevision(file, () =>
+        exportStillMissing(file, input.missingExport)
+      );
+      return;
+    }
+    const { digest, physical } = input;
+    inputs.observePhysicalDigest(file, digest);
+    if (physical)
+      inputs.observeFileRevision(file, () => sameTarget(file, physical));
+  }
   const callerReads: Array<{
     file: string;
     reader: "readFile" | "readFileBytes";
@@ -244,6 +312,12 @@ async function compileWithInputs(
     /^(?:[.]babel|babel[.]config[.])/.test(basename(path));
   const babelPaths = (files: readonly string[]) =>
     inputs.configurationFiles(files).filter(isBabelCandidate);
+  // The child has a nearest-project lookup. The generic ancestor list also
+  // includes shadowed tsconfigs and cannot describe jsconfig or inheritance.
+  const metadataPaths = (files: readonly string[]) =>
+    inputs
+      .configurationFiles(files)
+      .filter((path) => basename(path) !== "tsconfig.json");
   const cacheProbes = new Map<string, Promise<boolean>>();
   async function cacheFingerprint(files: readonly string[]) {
     const complete = await Promise.all(
@@ -390,7 +464,7 @@ async function compileWithInputs(
     if (observed.has(file) && observed.get(file) !== digest) cacheable = false;
     observed.set(file, digest);
     if (reader && options[reader]) callerReads.push({ file, reader, digest });
-    await cacheFingerprint(inputs.configurationFiles([file]));
+    await cacheFingerprint(metadataPaths([file]));
   };
   const nativeRead = cache
     ? cache.bindInputs((file: string) => cache.readFile(file))
@@ -442,10 +516,7 @@ async function compileWithInputs(
   let managedConfig: Promise<boolean> | undefined;
   async function canReadManagedData() {
     try {
-      const files = inputs.configurationFiles([
-        options.originalPath,
-        babelRoot
-      ]);
+      const files = metadataPaths([options.originalPath, babelRoot]);
       const digests = await Promise.all(
         files.map(
           async (file) => [file, (await inputs.probeFile(file)).digest] as const
@@ -504,6 +575,7 @@ async function compileWithInputs(
     const attempt =
       plugins.length === 1 ? registeredBridge?.createAttempt?.() : undefined;
     const nativeDataWatches = new Set<string>();
+    const configWatchDirs = new Set<string>();
     const babelSelections = new Map<
       string,
       { digest: string; revision?: string }
@@ -513,10 +585,7 @@ async function compileWithInputs(
     // A directory at a file candidate can be replaced by a regular file. Changes
     // to entries inside the directory do not affect that choice.
     const directoryCandidate = Symbol("directory candidate");
-    type ConfigInputs = Map<
-      string,
-      string | null | typeof directoryCandidate | (() => Promise<boolean>)
-    >;
+    type ConfigInputs = Map<string, ConfigInput | typeof directoryCandidate>;
     const exportSelections = new Map<string, Promise<string | undefined>>();
     function configConditions({
       platform = "browser",
@@ -527,46 +596,12 @@ async function compileWithInputs(
         ...(conditions ?? (platform === "neutral" ? [] : ["module"]))
       ];
     }
-    function configExport(
-      issuer: string,
-      request: string,
-      pnp: boolean,
-      context: TsconfigContext,
-      fresh = false
-    ) {
-      const platform = context.platform ?? "browser";
-      const key = JSON.stringify([
-        issuer,
-        request,
-        pnp,
-        platform,
-        context.conditions
-      ]);
-      let selected = fresh ? undefined : exportSelections.get(key);
+    function configExport(lookup: ConfigExport) {
+      const key = JSON.stringify(lookup);
+      let selected = exportSelections.get(key);
       if (!selected) {
-        // tsconfig extends uses the export conditions of the active build but
-        // does not apply browser replacements intended for JavaScript imports.
-        const resolver = localGraphResolver({
-          absWorkingDir: context.absWorkingDir,
-          platform: "neutral",
-          conditions: configConditions(context),
-          mainFields: [],
-          resolveExtensions: [],
-          tsconfigRaw: {},
-          logLevel: "silent",
-          preserveSymlinks: true
-        });
-        selected = resolver
-          .select(request, issuer, pnp ? "import-statement" : "require-call")
-          .then((result) =>
-            !result.errors.length &&
-            !result.external &&
-            result.namespace === "file"
-              ? result.path
-              : undefined
-          )
-          .finally(() => resolver.dispose());
-        if (!fresh) exportSelections.set(key, selected);
+        selected = resolveConfigExport(lookup);
+        exportSelections.set(key, selected);
       }
       return selected;
     }
@@ -620,7 +655,6 @@ async function compileWithInputs(
     }
     async function tsconfigChain(root: TsconfigRoot, context: TsconfigContext) {
       const files: ConfigInputs = new Map();
-      const targets = new Map<string, string>();
 
       async function probe(file: string) {
         const input = await babelDisk.probeFile(file);
@@ -628,18 +662,19 @@ async function compileWithInputs(
           if ((input.readError as NodeJS.ErrnoException).code !== "EISDIR")
             throw input.readError;
           files.set(file, directoryCandidate);
-        } else files.set(file, input.digest);
-        return input.bytes;
+        } else files.set(file, { digest: input.digest });
+        return input;
       }
       const visited = new Set<string>();
       async function include(file: string): Promise<boolean> {
         if (visited.has(file)) return true;
-        let bytes: Uint8Array | undefined;
+        let input;
         try {
-          bytes = await probe(file);
+          input = await probe(file);
         } catch {
           return true; // Keep the native diagnostic for an unreadable file.
         }
+        const { bytes, digest } = input;
         if (!bytes) return false;
         visited.add(file);
         if (!context.preserveSymlinks) {
@@ -647,17 +682,22 @@ async function compileWithInputs(
           // only a directory on its path is a link. Guard the selected issuer
           // as well as its bytes if the spelling is retargeted during the build.
           const physical = await realpath(file);
-          targets.set(file, physical);
+          files.set(file, { digest, physical });
           if (file !== physical) {
-            files.set(physical, files.get(file)!);
+            if (!files.has(physical)) files.set(physical, { digest });
             if (visited.has(physical)) return true;
             visited.add(physical);
             file = physical;
           }
         }
-        for (const request of tsconfigParents(
-          Buffer.from(bytes).toString("utf8")
-        )) {
+        await includeParents(
+          file,
+          tsconfigParents(Buffer.from(bytes).toString("utf8"))
+        );
+        return true;
+      }
+      async function includeParents(file: string, parents: string[]) {
+        for (const request of parents) {
           if (request === "." || request === "..") {
             await include(resolve(dirname(file), request, "tsconfig.json"));
           } else if (isAbsolute(request) || /^\.{1,2}[/\\]/.test(request)) {
@@ -666,7 +706,6 @@ async function compileWithInputs(
             await includePackage(file, request);
           }
         }
-        return true;
       }
       async function includeWithExtension(file: string) {
         return (await include(file)) || (await include(file + ".json"));
@@ -699,7 +738,7 @@ async function compileWithInputs(
           const manifest = join(dir, "package.json");
           let pkg;
           try {
-            const bytes = await probe(manifest);
+            const { bytes } = await probe(manifest);
             pkg =
               bytes &&
               JSON.parse(
@@ -714,12 +753,14 @@ async function compileWithInputs(
             // Let the stock resolver interpret condition order and subpath maps.
             // esbuild's npm tsconfig lookup uses require conditions; its PnP
             // lookup uses import conditions. Neither runs child plugin callbacks.
-            const selected = await configExport(
+            const lookup: ConfigExport = {
               issuer,
               request,
-              !!api,
-              context
-            );
+              kind: api ? "import-statement" : "require-call",
+              absWorkingDir: context.absWorkingDir,
+              conditions: configConditions(context)
+            };
+            const selected = await configExport(lookup);
             if (selected) {
               if (!selected.startsWith(resolve(dir) + sep)) return;
               if (await include(selected)) return;
@@ -766,7 +807,7 @@ async function compileWithInputs(
                 }
               }
               const literal = configExportHint(hint, [
-                ...configConditions(context),
+                ...lookup.conditions,
                 api ? "import" : "require"
               ]);
               const candidate = configExportPath(dir, literal, match);
@@ -775,12 +816,7 @@ async function compileWithInputs(
                 (await babelDisk.probeFile(candidate).catch(() => undefined))
                   ?.digest === null
               ) {
-                files.set(
-                  candidate,
-                  async () =>
-                    (await fileDigest(candidate)) === null ||
-                    !(await configExport(issuer, request, !!api, context, true))
-                );
+                files.set(candidate, { missingExport: lookup });
               }
             }
             if (api) return;
@@ -803,54 +839,98 @@ async function compileWithInputs(
             return;
         }
       }
-      if ("file" in root) await include(root.file);
+      let projectDir: string | undefined;
+      if ("file" in root) {
+        if (root.parents) await includeParents(root.file, root.parents);
+        else await include(root.file);
+      }
       // Native skips implicit project config lookup for installed dependencies.
       else if (!root.directory.split(sep).includes("node_modules")) {
         for (let dir = root.directory; ; dir = dirname(dir)) {
           if (
             (await include(join(dir, "tsconfig.json"))) ||
-            (await include(join(dir, "jsconfig.json"))) ||
-            dir === dirname(dir)
-          )
+            (await include(join(dir, "jsconfig.json")))
+          ) {
+            projectDir = dir;
             break;
+          }
+          if (dir === dirname(dir)) break;
         }
       }
       return (timing: "before-resolution" | "watch-only") => {
-        if (timing === "before-resolution")
-          for (const [file, physical] of targets)
-            inputs.observeFileRevision(
-              file,
-              async () =>
-                (await realpath(file).catch(() => undefined)) === physical
-            );
-        for (const [path, digest] of files) {
-          nativeDataWatches.add(path);
-          if (timing === "before-resolution") {
-            if (typeof digest === "function")
-              inputs.observeFileRevision(path, digest);
-            else if (digest === directoryCandidate)
-              inputs.observeFileRevision(path, async () => {
-                try {
-                  return !(await stat(path)).isFile();
-                } catch (error) {
-                  return ["ENOENT", "ENOTDIR"].includes(
-                    (error as NodeJS.ErrnoException).code ?? ""
-                  );
-                }
-              });
-            else inputs.observePhysicalDigest(path, digest);
+        for (const [path, input] of files) {
+          // Vite can resolve a file watch as an import. For ordinary implicit
+          // misses, watch candidate creation without publishing missing modules.
+          if (
+            "directory" in root &&
+            !externalBabel &&
+            (input === directoryCandidate ||
+              ("digest" in input && input.digest === null))
+          ) {
+            const dir = dirname(path);
+            const cwd = options.cwd ?? process.cwd();
+            // A workspace sibling can acquire a closer config too. Avoid
+            // subscribing to broad ancestor directories above the project.
+            if (
+              dir === cwd ||
+              (dir !== dirname(dir) &&
+                (!cwd.startsWith(dir + sep) ||
+                  (projectDir &&
+                    (dir === projectDir || dir.startsWith(projectDir + sep)))))
+            )
+              configWatchDirs.add(dir);
+          } else nativeDataWatches.add(path);
+          if (timing === "watch-only") {
+            cacheable = false;
+            continue;
+          }
+          if (input !== directoryCandidate) {
+            observeConfig(path, input);
+            if (collectForReuse) tsconfigInputs.set(path, input);
+          } else {
+            cacheable = false;
+            inputs.observeFileRevision(path, async () => {
+              try {
+                return !(await stat(path)).isFile();
+              } catch (error) {
+                return ["ENOENT", "ENOTDIR"].includes(
+                  (error as NodeJS.ErrnoException).code ?? ""
+                );
+              }
+            });
           }
         }
       };
     }
     async function configureTsconfig(child: BuildOptions) {
-      if (
-        child.tsconfigRaw !== undefined ||
-        (!externalBabel && !child.tsconfig)
-      )
-        return;
       const { absWorkingDir, platform, conditions, preserveSymlinks } = child;
       const context = { absWorkingDir, platform, conditions, preserveSymlinks };
+      if (child.tsconfigRaw !== undefined) {
+        const raw = child.tsconfigRaw;
+        const field =
+          typeof raw === "object" && raw
+            ? Object.getOwnPropertyDescriptor(raw, "extends")?.value
+            : undefined;
+        const parents =
+          typeof raw === "string"
+            ? tsconfigParents(raw)
+            : typeof field === "string"
+              ? [field]
+              : Array.isArray(field)
+                ? field.filter(
+                    (value): value is string => typeof value === "string"
+                  )
+                : [];
+        if (parents.length) {
+          const file = await explicitTsconfigFile(
+            "<tsconfig.json>",
+            absWorkingDir
+          );
+          const receipt = await tsconfigChain({ file, parents }, context);
+          receipt("before-resolution");
+        }
+        return;
+      }
       if (child.tsconfig) {
         const file = await explicitTsconfigFile(child.tsconfig, absWorkingDir);
         const receipt = await tsconfigChain({ file }, context);
@@ -858,19 +938,23 @@ async function compileWithInputs(
         return;
       }
       const directories = new Map<string, ReturnType<typeof tsconfigChain>>();
-      const prepareDirectory: PrepareDirectoryTsconfig = (directory) => {
+      const prepareDirectory: PrepareDirectoryTsconfig = async (
+        directory,
+        action
+      ) => {
         let chain = directories.get(directory);
+        const early = !!chain;
         if (!chain) {
           chain = tsconfigChain({ directory }, context);
-          directories.set(directory, chain);
+          if (action === "sample") directories.set(directory, chain);
         }
-        return chain;
+        const receipt = await chain;
+        if (action === "select")
+          receipt(early ? "before-resolution" : "watch-only");
       };
       const directory = child.stdin?.resolveDir;
-      if (directory === dirname(options.filePath)) {
-        const receipt = await prepareDirectory(directory);
-        receipt("before-resolution");
-      }
+      if (directory === dirname(options.filePath))
+        await prepareDirectory(directory, "sample");
       return prepareDirectory;
     }
     let rootAbsences: Promise<unknown> | undefined;
@@ -1008,9 +1092,7 @@ async function compileWithInputs(
       },
       {
         readOwnedFile,
-        ...((externalBabel ||
-          plugins.some((plugin) => plugin !== cacheBridge?.plugin)) &&
-          isNativeChildCompiler(options) && { configureTsconfig }),
+        ...(isNativeChildCompiler(options) && { configureTsconfig }),
         prepareConfig,
         async readReceiptEvidence(file) {
           // Sharing a store is optional. Adopt the snapshot only if its bytes
@@ -1026,6 +1108,11 @@ async function compileWithInputs(
             return;
           }
           return readOptionalInput(file);
+        },
+        observeResolution(file, current) {
+          inputs.observeResolutions(async () =>
+            (await current()) ? [] : [file]
+          );
         },
         async observeSelection(file, physical) {
           inputs.observeFileRevision(
@@ -1229,9 +1316,14 @@ async function compileWithInputs(
       nativeDataWatches.add(path);
       inputs.observePhysicalDigest(path, digest);
     }
-    return babelSelections.size || nativeDataWatches.size
+    return babelSelections.size ||
+      nativeDataWatches.size ||
+      configWatchDirs.size
       ? {
           ...result,
+          watchDirs: [
+            ...new Set([...(result.watchDirs ?? []), ...configWatchDirs])
+          ],
           watchFiles: [
             ...new Set([
               ...result.watchFiles,
@@ -1271,14 +1363,12 @@ async function compileWithInputs(
     return compileObserved();
   }
 
-  await cacheFingerprint(
-    inputs.configurationFiles([options.originalPath, babelRoot])
-  );
+  await cacheFingerprint(metadataPaths([options.originalPath, babelRoot]));
   if (!cacheable) return compileObserved();
 
   const cwd = options.cwd ?? process.cwd();
   // Older entries may contain a different child grammar or module identity.
-  const key = `compile-v32-mapped-child-selection:${cacheDigest(
+  const key = `compile-v38-native-config:${cacheDigest(
     JSON.stringify([
       "host-selected-runtime-with-issued-receipts-v1",
       options.format ?? "cjs",
@@ -1292,7 +1382,15 @@ async function compileWithInputs(
       options.externals,
       options.loader,
       options.parserPlugins,
+      options.ruleInputs,
       options.alias,
+      options.define,
+      options.defineSource,
+      Boolean(options.resolveHostPackage),
+      options.resolveApplicationImports ?? false,
+      ...(options.scriptOptions ? [options.scriptOptions] : []),
+      options.resolveOnlyBundled ?? false,
+      compilationResolutionOptions(options).conditions,
       options.resolvedImports,
       options.dependencyGraph,
       options.staticStyles,
@@ -1310,6 +1408,8 @@ async function compileWithInputs(
         collectForReuse = true;
         const compiled = await compileObserved();
 
+        // A native resolver replay cannot establish the application's selection.
+        if (compiled.consultedHost) cacheable = false;
         const bridge = attemptReceipt;
 
         for (const file of bridge?.files ?? [])
@@ -1324,7 +1424,8 @@ async function compileWithInputs(
           if (
             !synthetic.has(dependency) &&
             !observed.has(dependency) &&
-            !configurations.has(dependency)
+            !configurations.has(dependency) &&
+            !tsconfigInputs.has(dependency)
           ) {
             cacheable = false;
             recordCompilationDiagnostic("cache-bypass", {
@@ -1379,11 +1480,12 @@ async function compileWithInputs(
           watchFiles: [
             ...new Set([
               ...compiled.watchFiles,
-              ...(compiled.externalWatches ?? []),
+              ...(compiled.pluginWatchFiles ?? []),
               ...watches,
               ...(bridge?.files.map((file) => file.path) ?? [])
             ])
           ],
+          physicalConfigs: [...tsconfigInputs],
           callerReads,
           bridge: bridge?.data
         };
@@ -1391,7 +1493,11 @@ async function compileWithInputs(
         return {
           value,
           owner: options.originalPath,
-          dependencies: [options.originalPath, ...fingerprints.keys()],
+          dependencies: [
+            options.originalPath,
+            ...fingerprints.keys(),
+            ...tsconfigInputs.keys()
+          ],
           bytes: cacheable
             ? Buffer.byteLength(JSON.stringify(value))
             : Infinity,
@@ -1403,6 +1509,17 @@ async function compileWithInputs(
         };
       },
       async (value) => {
+        for (const [file, input] of value.physicalConfigs) {
+          if ("missingExport" in input) {
+            if (!(await exportStillMissing(file, input.missingExport)))
+              return false;
+          } else if (
+            (await babelDisk.probeFile(file)).digest !== input.digest ||
+            (input.physical && !(await sameTarget(file, input.physical)))
+          )
+            return false;
+          observeConfig(file, input);
+        }
         for (const { file, reader, digest } of value.callerReads) {
           const current = await options[reader]?.(file);
           if (current === undefined || cacheDigest(current) !== digest)

@@ -30,9 +30,11 @@ import {
   internalPreparationGraph as PreparationGraph,
   internalCollectStaticCssEvalDependencyIds as collectStaticCssEvalDependencyIds,
   compile,
+  hasNodeModulesSegment,
   internalCreateStaticCssEvalSourceIdentity as createStaticCssEvalSourceIdentity,
   internalGetStaticCssEvalRealpathOrResolvedPath as getRealpathOrResolvedPath,
   internalGetScriptLoader as getScriptLoader,
+  internalLocalGraphResolver as localGraphResolver,
   internalEffectiveLoader as effectiveLoader,
   internalMinchoProjectEngine,
   internalNormalizeStaticCssEvalFileId as normalizeStaticCssEvalFileId,
@@ -46,18 +48,22 @@ import {
   type Plugin as EsbuildPlugin,
   type OnLoadResult,
   type OnLoadArgs,
+  type OnResolveArgs,
   type Loader,
   type PluginBuild,
   type ResolveResult
 } from "esbuild";
 import type { BuildOptions, ResolveOptions } from "esbuild";
+import { parse } from "@babel/parser";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { types } from "node:util";
 import {
+  basename,
   dirname,
+  extname,
   isAbsolute,
   join,
   relative,
@@ -66,7 +72,15 @@ import {
 } from "node:path";
 import { EsbuildAssets } from "./assets.js";
 import {
+  dataModule,
+  isDataFile,
+  staticImports,
+  usesNativeScriptResolution,
+  usesNativePackageResolution
+} from "./wrapperInputs.js";
+import {
   getBuildTransaction,
+  inputKey,
   recordPackageGraph
 } from "./buildInputSnapshot.js";
 import {
@@ -81,6 +95,100 @@ import {
   stripStaticCssEvalQuery
 } from "./staticCssEvalSourceProvider.js";
 import { appendInlineSourceMap } from "./inlineSourceMap.js";
+
+// ResolveResult omits both the disabled bit and the secondary package path.
+// A source-free native scan can expose the latter by visiting the require
+// target. A conditional export keeps distinct edges in this probe. Only an
+// actual application visit can select the secondary for the current build.
+async function browserFileSelection(
+  build: PluginBuild,
+  specifier: string,
+  request: ResolveOptions,
+  selected: Pick<ResolveResult, "path" | "suffix">,
+  possibleBrowserDisable: boolean | undefined,
+  inspectSecondary: boolean
+) {
+  const host = build.initialOptions;
+  if (
+    (host.platform ?? "browser") !== "browser" ||
+    (!inspectSecondary && (!possibleBrowserDisable || isAbsolute(specifier))) ||
+    !request.importer ||
+    !request.resolveDir
+  )
+    return;
+  const spec = JSON.stringify(specifier);
+  const contents =
+    request.kind === "require-call"
+      ? `require(${spec})`
+      : request.kind === "dynamic-import"
+        ? `import(${spec})`
+        : `import ${spec}`;
+  const probe = await build.esbuild.build({
+    absWorkingDir: host.absWorkingDir,
+    platform: host.platform,
+    mainFields: host.mainFields,
+    conditions: host.conditions,
+    resolveExtensions: host.resolveExtensions,
+    alias: host.alias,
+    preserveSymlinks: host.preserveSymlinks,
+    nodePaths: host.nodePaths,
+    tsconfig: host.tsconfig,
+    tsconfigRaw: host.tsconfigRaw,
+    external: host.external,
+    packages: host.packages,
+    stdin: {
+      sourcefile: request.importer,
+      resolveDir: request.resolveDir,
+      contents: inspectSecondary
+        ? contents + "; try { require(" + spec + ") } catch {}"
+        : contents
+    },
+    bundle: true,
+    write: false,
+    metafile: true,
+    absPaths: ["metafile"],
+    logLevel: "silent",
+    plugins: [
+      {
+        name: "mincho:browser-file-selection",
+        setup(b) {
+          b.onLoad({ filter: /.*/ }, () => ({ contents: "", loader: "empty" }));
+        }
+      }
+    ]
+  });
+  const edges = probe.metafile.inputs[request.importer]?.imports;
+  const edge = edges?.find(
+    (edge) => edge.original === specifier && edge.kind === request.kind
+  );
+  if (!edge)
+    throw new Error(
+      `[mincho] Missing native resolution for CSS dependency ${specifier} from ${request.importer}.`
+    );
+  if (edge.path === "(disabled):" + selected.path + selected.suffix)
+    return { disabled: true };
+  if (
+    inspectSecondary &&
+    !edge.external &&
+    edge.path !== selected.path + selected.suffix &&
+    edges?.some(
+      (other) =>
+        other.kind === "require-call" &&
+        !other.external &&
+        other.path === edge.path
+    )
+  ) {
+    if (
+      !isAbsolute(edge.path) ||
+      selected.suffix ||
+      Object.keys(request.with ?? {}).length
+    )
+      throw new Error(
+        `[mincho] Cannot establish the secondary file identity of ${specifier} from ${request.importer} (${edge.path}).`
+      );
+    return { secondary: edge.path };
+  }
+}
 
 function hasExactBuildPlugins(
   options: BuildOptions,
@@ -115,6 +223,7 @@ type SidecarOwner = {
   path: string;
   mainFilePath: string;
   parserPlugins?: BabelTransformResult["parserPlugins"];
+  ruleInputs?: BabelTransformResult["ruleInputs"];
 };
 
 type ResidentOrigin = SidecarOwner &
@@ -163,6 +272,15 @@ const integrationHelpers = {
   runDefineRulesPresetRegistryStep
 };
 
+function fullyMinified(options: BuildOptions) {
+  return (
+    options.minify === true ||
+    (options.minifyIdentifiers === true &&
+      options.minifySyntax === true &&
+      options.minifyWhitespace === true)
+  );
+}
+
 function optimizationModeForBuild(
   options: BuildOptions,
   explicit?: OptimizationMode
@@ -171,11 +289,26 @@ function optimizationModeForBuild(
   const nodeEnv = options.define?.["process.env.NODE_ENV"];
   const production = nodeEnv
     ? nodeEnv === '"production"' || nodeEnv === "'production'"
-    : options.minify === true ||
-      (options.minifyIdentifiers === true &&
-        options.minifySyntax === true &&
-        options.minifyWhitespace === true);
+    : fullyMinified(options);
   return production ? "production" : "development";
+}
+
+// The Node child needs the browser's implicit leaf. In esbuild 0.28.2 a
+// process.env define still supplies the object for aliases, but a direct
+// process.env.NODE_ENV read gets the leaf unless process or the leaf is defined.
+function applicationDefines(host: BuildOptions) {
+  if (
+    (host.platform ?? "browser") !== "browser" ||
+    host.define?.process !== undefined ||
+    host.define?.["process.env.NODE_ENV"] !== undefined
+  )
+    return host.define;
+  return {
+    ...host.define,
+    "process.env.NODE_ENV": fullyMinified(host)
+      ? '"production"'
+      : '"development"'
+  };
 }
 
 export interface MinchoEsbuildPluginOptions {
@@ -230,6 +363,388 @@ function getMinchoScriptLoader(path: string, loaders: BuildOptions["loader"]) {
   return path.endsWith(".css.ts") ? undefined : getScriptLoader(path, loaders);
 }
 
+// A retained JSX edge in the first slot can be resolved exactly once, but
+// resolve() doesn't say whether a later plugin or the native resolver won.
+// Check only an ambiguous same-file result. Compile both parser views without
+// running any caller hooks, bundling dependencies, or executing the module.
+async function verifyJsxSelection(
+  host: BuildOptions,
+  specifier: string,
+  request: ResolveOptions,
+  selected: ResolveResult
+) {
+  if (
+    host.tsconfig ||
+    host.tsconfigRaw ||
+    selected.pluginData != null ||
+    !request.resolveDir
+  )
+    return;
+  // Directory entries and substituted extensions can resolve to the
+  // same file too. The native probe below owns that comparison.
+  let ambiguous = false;
+  const view = await nativeBuild({
+    absWorkingDir: host.absWorkingDir,
+    entryPoints: { native: selected.path, selected: "mincho:explicit-jsx" },
+    outdir: ".",
+    bundle: false,
+    write: false,
+    format: "esm",
+    logLevel: "silent",
+    platform: host.platform,
+    loader: host.loader,
+    resolveExtensions: host.resolveExtensions,
+    jsx: host.jsx,
+    jsxFactory: host.jsxFactory,
+    jsxFragment: host.jsxFragment,
+    jsxImportSource: host.jsxImportSource,
+    jsxDev: host.jsxDev,
+    jsxSideEffects: host.jsxSideEffects,
+    plugins: [
+      {
+        name: "mincho:jsx-selection",
+        setup(probe) {
+          probe.onResolve({ filter: /^mincho:explicit-jsx$/ }, async () => {
+            const native = await probe.resolve(specifier, request);
+            ambiguous =
+              native.path === selected.path &&
+              native.sideEffects === selected.sideEffects &&
+              native.namespace === selected.namespace &&
+              !native.suffix &&
+              !native.external;
+            return { path: selected.path, suffix: "?explicit" };
+          });
+        }
+      }
+    ]
+  });
+  if (ambiguous && view.outputFiles[0]?.text !== view.outputFiles[1]?.text)
+    throw new Error(
+      `[mincho] Cannot verify implicit JSX settings for CSS dependency ${specifier} from ${request.importer} (${selected.path}). A later resolver can select the same file without its tsconfig. Place passive observers before Mincho or specify the JSX settings explicitly.`
+    );
+}
+
+// Relative CJS requests preserved by esbuild run from the emitted entry.
+// A single ordinary entry has no [dir] component under the default outbase.
+function nodeOutput(host: BuildOptions) {
+  const cwd = host.absWorkingDir ?? process.cwd();
+  if (host.outfile) return resolvePath(cwd, host.outfile);
+  if (
+    host.outdir &&
+    !host.outbase &&
+    !host.stdin &&
+    !/[/\\]/.test(host.entryNames ?? "") &&
+    Array.isArray(host.entryPoints) &&
+    host.entryPoints.length === 1 &&
+    typeof host.entryPoints[0] === "string" &&
+    !host.entryPoints[0].includes("*")
+  )
+    return resolvePath(cwd, host.outdir) + sep;
+}
+
+// The Node cache outlives a plugin setup (including the wrapper's analysis
+// pass). Ownership follows the exact object and never transfers by filename.
+const externalDigests = new WeakMap<NodeJS.Module, string>();
+const priorChildren = new WeakMap<NodeJS.Module, Set<string>>();
+
+// require(esm) can return the same namespace even after its CommonJS
+// wrapper disappears. Never authorize a new digest for that namespace.
+const externalNamespaces = new WeakMap<
+  object,
+  { file: string; hash: string }
+>();
+
+function externalJsType(file: string, watches: Set<string>) {
+  for (
+    let dir = dirname(file);
+    !hasNodeModulesSegment(dir, basename);
+    dir = dirname(dir)
+  ) {
+    const manifest = join(dir, "package.json");
+    watches.add(manifest);
+    try {
+      const type: unknown = JSON.parse(
+        fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, "")
+      ).type;
+      return type === "module" || type === "commonjs" ? type : undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unknown";
+    }
+    if (dir === dirname(dir)) break;
+  }
+}
+
+// An ESM "module.exports" export can make require() return any value.
+// In a typeless .js file even the package scope cannot identify it. Check
+// real export syntax, not __esModule, comments or strings in CommonJS.
+const opaqueEsm = new WeakSet<NodeJS.Module>();
+
+function hasModuleSyntax(file: string) {
+  try {
+    const source = fs.readFileSync(file, "utf8");
+    if (!/\bexport\b/.test(source)) return false;
+    return (
+      parse(source, {
+        sourceType: "unambiguous",
+        allowReturnOutsideFunction: true,
+        allowNewTargetOutsideFunction: true
+      }).program.sourceType === "module"
+    );
+  } catch {
+    // Unreadable or unparseable bytes cannot establish CommonJS provenance.
+    return true;
+  }
+}
+
+function verifiedEsmLeaf(file: string, namespace: object, fresh: boolean) {
+  try {
+    const contents = fs.readFileSync(file);
+    const hash = createHash("sha256").update(contents).digest("hex");
+    const prior = externalNamespaces.get(namespace);
+    if (prior) return prior.file === file && prior.hash === hash;
+    // Node's Module.children does not expose the ESM import graph.
+    if (!fresh || dataModule({ contents }) !== "leaf") return false;
+    externalNamespaces.set(namespace, { file, hash });
+    return true;
+  } catch {
+    // Missing or unreadable bytes cannot verify a retained namespace.
+    return false;
+  }
+}
+
+// Node removes a throwing child, even if it was loaded from a getter on
+// a cached parent. Follow literal relative requests for retry watches only.
+// They do not establish cache ownership or authorize invalidating a module.
+function watchFailedChildren(roots: Set<string>, watches: Set<string>) {
+  const pending = new Set(roots);
+  for (const file of pending) {
+    if (!/\.c?js$/.test(file)) continue;
+    try {
+      const load = createRequire(file);
+      const program = parse(fs.readFileSync(file, "utf8"), {
+        sourceType: "commonjs"
+      }).program;
+      const nodes: unknown[] = [program];
+      while (nodes.length) {
+        const node = nodes.pop();
+        if (!node || typeof node !== "object") continue;
+        if (Array.isArray(node)) {
+          for (const item of node) nodes.push(item);
+          continue;
+        }
+        if (!("type" in node)) continue;
+        for (const child of Object.values(node)) nodes.push(child);
+        if (node.type !== "CallExpression") continue;
+        const call = node as Extract<
+          ReturnType<typeof import("@babel/parser").parseExpression>,
+          { type: "CallExpression" }
+        >;
+        const [request] = call.arguments;
+        if (
+          call.callee.type !== "Identifier" ||
+          call.callee.name !== "require" ||
+          call.arguments.length !== 1 ||
+          request?.type !== "StringLiteral" ||
+          !/^\.{1,2}[/\\]/.test(request.value)
+        )
+          continue;
+        try {
+          const child = load.resolve(request.value);
+          if (!/\.(?:[cm]?js|json)$/.test(child)) continue;
+          watches.add(child);
+          pending.add(child);
+        } catch {
+          // esbuild also watches paths which do not exist yet.
+          const target = resolvePath(dirname(file), request.value);
+          watches.add(target);
+          if (!extname(target))
+            for (const suffix of [".js", ".json", "/index.js", "/index.json"])
+              watches.add(target + suffix);
+        }
+      }
+    } catch {
+      // Preserve the original failure, including unreadable or invalid roots.
+    }
+  }
+}
+
+class ExternalModules {
+  // A throwing parent is absent from Node's cache. Keep its retry evidence
+  // only for this build context.
+  private readonly failed = new Map<string, Set<string>>();
+
+  async evaluate<T>(
+    roots: Set<string>,
+    watches: Set<string>,
+    run: () => Promise<T>
+  ) {
+    if (!roots.size) return run();
+    const cache = createRequire(roots.values().next().value!).cache;
+    const digest = (file: string) =>
+      createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    const parents = new Map<NodeJS.Module, Set<NodeJS.Module>>();
+    const stale = new Set<NodeJS.Module>();
+    const inspect = (mod: NodeJS.Module | undefined) => {
+      if (!mod || parents.has(mod)) return;
+      const hash = externalDigests.get(mod);
+      if (!hash) return;
+      parents.set(mod, new Set());
+      const file = mod.filename;
+      if (cache[file] !== mod || !fs.existsSync(file) || digest(file) !== hash)
+        stale.add(mod);
+      for (const child of mod.children) {
+        inspect(child);
+        parents.get(child)?.add(mod);
+      }
+    };
+    // Validate this root's own history, including a temporarily detached
+    // child that an edited parent may require again on its first execution.
+    const histories = new Map<string, Set<string>>();
+    for (const file of roots) {
+      const root = cache[file];
+      const previous =
+        (root && priorChildren.get(root)) ??
+        this.failed.get(file) ??
+        new Set<string>();
+      histories.set(file, previous);
+      inspect(root);
+      for (const path of previous) {
+        const child = cache[path];
+        if (child && externalDigests.has(child)) inspect(child);
+        else previous.delete(path);
+      }
+    }
+    // A new root can synchronously require any already managed child
+    // before Node exposes the new edge. Check exact owned cache objects
+    // in the same pass that records foreign entries, before running JS.
+    const existing = new Set(Object.keys(cache));
+    for (const file of existing) inspect(cache[file]);
+    for (const mod of stale) {
+      for (const parent of parents.get(mod)!) stale.add(parent);
+      if (cache[mod.filename] === mod) {
+        delete cache[mod.filename];
+        existing.delete(mod.filename);
+      }
+    }
+    // An already owned root can require a new child during this evaluation.
+    // Only acquire reachable modules that were absent before the call.
+    const seen = new Set<NodeJS.Module>();
+    let unsupported: Error | undefined;
+    const observe = (
+      mod: NodeJS.Module | undefined,
+      history: Set<string>,
+      root: string,
+      managed = true
+    ) => {
+      if (!mod || seen.has(mod)) return;
+      seen.add(mod);
+      const file = mod.filename;
+      if (!/\.(?:[cm]?js|json)$/.test(file)) return;
+      const fresh = managed && !existing.has(file);
+      const owned = fresh || externalDigests.has(mod);
+      const namespace =
+        /\.m?js$/.test(file) && types.isModuleNamespaceObject(mod.exports);
+      const scope = file.endsWith(".js")
+        ? externalJsType(file, watches)
+        : undefined;
+      if (
+        file.endsWith(".mjs") ||
+        namespace ||
+        scope === "module" ||
+        scope === "unknown" ||
+        opaqueEsm.has(mod) ||
+        (file.endsWith(".js") &&
+          !scope &&
+          !externalDigests.has(mod) &&
+          hasModuleSyntax(file))
+      ) {
+        // Rewriting the source as CommonJS cannot change a cached wrapper.
+        if (!namespace) opaqueEsm.add(mod);
+        watches.add(file);
+        if (
+          namespace &&
+          cache[file] === mod &&
+          scope !== "commonjs" &&
+          scope !== "unknown" &&
+          verifiedEsmLeaf(file, mod.exports, fresh)
+        )
+          return;
+        unsupported ??= new Error(
+          `[mincho] Cannot verify external ESM dependency ${file} from ${root}. Node retains ESM across rebuilds. Restart the Node process after edits, bundle this dependency, or use CommonJS or JSON.`
+        );
+        return;
+      }
+      if (cache[file] !== mod) return;
+      if (owned) {
+        if (!externalDigests.has(mod)) externalDigests.set(mod, digest(file));
+        watches.add(file);
+        history.add(file);
+      }
+      // A warm parent can expose an unverified ESM leaf. Looking through
+      // it grants no ownership of that parent or its other dependencies.
+      for (const child of mod.children) observe(child, history, root, owned);
+    };
+    // Check only still-reachable edges after invalidating edited CJS parents.
+    for (const file of roots) {
+      seen.clear();
+      observe(cache[file], histories.get(file)!, file);
+    }
+    if (unsupported) throw unsupported;
+    let result: T;
+    try {
+      result = await run();
+    } catch (error) {
+      watchFailedChildren(roots, watches);
+      throw error;
+    } finally {
+      // A module may have finished loading before an export getter or
+      // stylesheet failed. Keep it eligible for refresh on the next attempt.
+      for (const file of roots) {
+        watches.add(file);
+        const root = cache[file];
+        const history = histories.get(file)!;
+        seen.clear();
+        observe(root, history, file);
+        if (root && externalDigests.has(root)) {
+          history.delete(file);
+          priorChildren.set(root, history);
+          this.failed.delete(file);
+        }
+      }
+      // Node removes a throwing parent from the cache. A newly initialized
+      // child's first parent still identifies the failed acquisition. Never
+      // claim an unrelated cache addition or a previously warm descendant.
+      if ([...roots].some((file) => !cache[file])) {
+        for (const file of Object.keys(cache)) {
+          if (existing.has(file)) continue;
+          const child = cache[file];
+          const visited = new Set<NodeJS.Module>();
+          for (
+            let parent = child?.parent;
+            parent && !visited.has(parent);
+            parent = parent.parent
+          ) {
+            if (existing.has(parent.filename)) break;
+            visited.add(parent);
+            if (roots.has(parent.filename) && !cache[parent.filename]) {
+              const history = histories.get(parent.filename)!;
+              observe(child, history, parent.filename);
+              this.failed.set(parent.filename, history);
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (unsupported) throw unsupported;
+    return result;
+  }
+}
+
+function dependencyPath(path: string) {
+  return path.includes("node_modules") || /(^|[\\/])\.yarn[\\/]/.test(path);
+}
+
 function getOwnedRuntimeLoader(
   build: PluginBuild,
   callback: RuntimeLoader,
@@ -254,8 +769,238 @@ function getOwnedRuntimeLoader(
     : registration.load;
 }
 
+function resolutionKey(specifier: string, options: ResolveOptions) {
+  return JSON.stringify([
+    specifier,
+    options.importer,
+    options.namespace ?? "file",
+    options.kind,
+    options.resolveDir,
+    Object.entries(options.with ?? {}).sort(([a], [b]) =>
+      a < b ? -1 : a > b ? 1 : 0
+    )
+  ]);
+}
+
+type ScannerRequest = {
+  owner: object;
+  native: boolean;
+  selected?: ResolveResult;
+};
+
+class NativeResolverObserver {
+  // A second dispatch with the same identity (e.g. a plugin's resolve()
+  // query) cannot establish which occurrence belongs to the application.
+  readonly requests = new Map<string, ScannerRequest | null>();
+  owners = new WeakMap<object, { issuer: string; shared: Set<string> }>();
+  readonly directInputs = new Set<string>();
+  nativeLoad?: (args: OnLoadArgs) => void;
+  private complete?: () => boolean;
+  private noTail?: () => boolean;
+  observeCssOnly = false;
+
+  clear() {
+    this.owners = new WeakMap();
+    this.requests.clear();
+    this.directInputs.clear();
+  }
+
+  start(args: OnResolveArgs) {
+    const key = resolutionKey(args.path, args);
+    this.requests.set(
+      key,
+      this.requests.has(key)
+        ? null
+        : { owner: args.pluginData, native: this.noTail?.() === true }
+    );
+  }
+
+  private pending(args: OnResolveArgs) {
+    if (args.kind !== "import-statement" || !args.pluginData) return;
+    const request = this.requests.get(resolutionKey(args.path, args));
+    if (request?.owner === args.pluginData) return request;
+  }
+
+  private record(
+    request: ScannerRequest,
+    args: OnResolveArgs,
+    selected: ResolveResult,
+    native: boolean
+  ) {
+    if (this.pending(args) !== request || !this.complete?.()) return;
+    request.selected = selected;
+    request.native = native;
+    if (
+      selected.namespace === "file" &&
+      !selected.external &&
+      !selected.suffix &&
+      selected.pluginData == null
+    )
+      this.directInputs.add(selected.path);
+  }
+
+  private readonly cssLookups = new WeakMap<
+    object,
+    { pluginData: unknown; native: boolean }
+  >();
+
+  // An erased import has no scanner dispatch. Follow its one host resolve()
+  // through the observed tail, even when a resolver returns the native path.
+  async resolveCssOnly(
+    build: PluginBuild,
+    path: string,
+    request: ResolveOptions
+  ) {
+    const token = {};
+    const lookup = { pluginData: request.pluginData, native: false };
+    this.cssLookups.set(token, lookup);
+    try {
+      const result = await build.resolve(path, {
+        ...request,
+        pluginData: token
+      });
+      return { result, native: lookup.native };
+    } finally {
+      this.cssLookups.delete(token);
+    }
+  }
+
+  // esbuild snapshots plugin identities before setup, then reads each setup
+  // in order. Hand off only to the next plain registration, restoring it
+  // before calling it. A partial chain cannot witness a shared selection.
+  observeTail(host: BuildOptions, ...leading: EsbuildPlugin[]) {
+    if (types.isProxy(host)) return;
+    const plugins: EsbuildPlugin[] | undefined =
+      Object.getOwnPropertyDescriptor(host, "plugins")?.value;
+    if (!Array.isArray(plugins) || types.isProxy(plugins)) return;
+    const chain: EsbuildPlugin[] = [];
+    for (let i = 0; i < plugins.length; i++) {
+      const plugin = Object.getOwnPropertyDescriptor(plugins, i)?.value;
+      if (!plugin || chain.includes(plugin)) return;
+      chain.push(plugin);
+    }
+    const start = chain.indexOf(leading[0]!);
+    if (start < 0 || !leading.every((p, i) => chain[start + i] === p)) return;
+    const first = start + leading.length;
+    const intact = () => hasExactBuildPlugins(host, chain);
+
+    if (first === chain.length) {
+      this.noTail = intact;
+      return;
+    }
+    const arm = (index: number) => {
+      if (!intact()) return;
+      this.observeNextResolver(host, chain[index]!, (build) => {
+        if (index + 1 < chain.length) return arm(index + 1);
+        if (!intact()) return;
+        this.complete = intact;
+        // Erased imports have a separate, single-tail lookup contract.
+        this.observeCssOnly =
+          leading.length === 2 && start === 0 && first === index;
+        this.observeFallthrough(build);
+      });
+    };
+    arm(first);
+  }
+
+  private observeNextResolver(
+    host: BuildOptions,
+    next: EsbuildPlugin,
+    advance: (build: PluginBuild) => void
+  ) {
+    if (types.isProxy(next) || Object.getPrototypeOf(next) !== Object.prototype)
+      return;
+    const descriptor = Object.getOwnPropertyDescriptor(next, "setup");
+    if (!descriptor?.writable || typeof descriptor.value !== "function") return;
+    const setup: EsbuildPlugin["setup"] = descriptor.value;
+    const restore = () => {
+      if (Object.getOwnPropertyDescriptor(next, "setup")?.value === observe)
+        next.setup = setup;
+    };
+    const observe: EsbuildPlugin["setup"] = (build) => {
+      restore();
+      if (build.initialOptions !== host) return setup(build);
+      const registered = setup({
+        ...build,
+        onResolve: (options, callback) =>
+          build.onResolve(options, async (args) => {
+            const lookup = this.cssLookups.get(args.pluginData);
+            if (lookup)
+              return callback({ ...args, pluginData: lookup.pluginData });
+            const request = this.pending(args);
+            const result = await callback(args);
+            // Leave the entire native result (including watches) to esbuild.
+            // Only plain explicit winners are evidence for the sidecar.
+            if (
+              request &&
+              result &&
+              !types.isProxy(result) &&
+              Object.getPrototypeOf(result) === Object.prototype
+            ) {
+              const fields = Object.getOwnPropertyDescriptors(result);
+              const path = fields.path?.value;
+              if (
+                (path || fields.external?.value) &&
+                !fields.errors?.value?.length &&
+                Object.values(fields).every((field) => "value" in field)
+              ) {
+                const selected = createStaticCssEvalResolveResult(
+                  path || args.path
+                );
+                selected.namespace = result.namespace || "file";
+                selected.pluginData = result.pluginData;
+                selected.suffix = result.suffix ?? "";
+                selected.external = result.external ?? false;
+                selected.sideEffects = result.sideEffects ?? true;
+                this.record(request, args, selected, false);
+              }
+            }
+            return result;
+          })
+      });
+      if (registered) return registered.then(() => advance(build));
+      advance(build);
+    };
+    next.setup = observe;
+    // A setup failure can terminate esbuild's registration loop early.
+    setImmediate(restore);
+  }
+
+  private observeFallthrough(build: PluginBuild) {
+    // Only the scanner can attest that every registered resolver declined.
+    // Reproduce that one native lookup without invoking application hooks.
+    build.onResolve({ filter: /.*/, namespace: "file" }, async (args) => {
+      const lookup = this.cssLookups.get(args.pluginData);
+      if (lookup) {
+        lookup.native = true;
+        return;
+      }
+      const request = this.pending(args);
+      if (!request || !this.complete?.()) return;
+      const native = localGraphResolver(build.initialOptions);
+      try {
+        const selected = await native.select(
+          args.path,
+          args.importer,
+          args.kind,
+          args.with
+        );
+        this.record(request, args, selected, true);
+      } finally {
+        await native.dispose();
+      }
+      return undefined;
+    });
+    build.onLoad({ filter: /.*/, namespace: "file" }, (args) => {
+      if (this.complete?.()) this.nativeLoad?.(args);
+      return undefined;
+    });
+  }
+}
+
 /** The native plugin and consumer analysis invoke the same registered handler. */
 class NativeCssRuntimeBridge {
+  readonly resolvers = new NativeResolverObserver();
   private load?: RuntimeLoader;
   private hostLoad?: RuntimeLoader;
   private scriptLoad?: RuntimeLoader;
@@ -409,6 +1154,7 @@ function createMinchoEsbuildPlugin(
 
     setup(build) {
       const runtimeBridge = getRuntimeBridge?.(build);
+      const scanner = runtimeBridge?.resolvers ?? new NativeResolverObserver();
       const mode = optimizationModeForBuild(
         build.initialOptions,
         optimizationMode
@@ -466,6 +1212,46 @@ function createMinchoEsbuildPlugin(
         ownsBuildSetup?.(build) ??
         hasExactBuildPlugins(build.initialOptions, [plugin]);
       const ownedAliasSetupAtRegistration = ownsAliasSetup();
+      // Only this entry and its explicitly inspected static imports can
+      // observe the package cells. An extra root or loader withdraws ownership.
+      const host = build.initialOptions;
+      const entry =
+        extractCalls &&
+        nativeCss &&
+        Array.isArray(host.entryPoints) &&
+        host.entryPoints.length === 1
+          ? host.entryPoints[0]
+          : undefined;
+      const ownsProviderSetup = () =>
+        ownsAliasSetup() ||
+        getBuildTransaction(build.initialOptions)?.onlyMinchoPlugins === true;
+      const closedProviderEntry =
+        extractCalls &&
+        nativeCss &&
+        ownsProviderSetup() &&
+        build.esbuild.build === nativeBuild &&
+        host.bundle &&
+        !host.stdin &&
+        !includeNodeModulesPattern &&
+        !host.inject?.length &&
+        !host.alias &&
+        !host.define &&
+        !host.loader &&
+        !host.mangleProps &&
+        !host.pure?.length &&
+        !host.drop?.length &&
+        !host.dropLabels?.length &&
+        !host.banner &&
+        !host.footer &&
+        !host.preserveSymlinks &&
+        !host.external?.length &&
+        host.packages !== "external" &&
+        typeof entry === "string" &&
+        !entry.includes("*")
+          ? resolvePath(host.absWorkingDir ?? process.cwd(), entry)
+          : undefined;
+      const ownsProviderRoot = (path: string) =>
+        path === closedProviderEntry && ownsProviderSetup();
       const residentAliasInputs = new Map<string, readonly string[]>();
       async function aliasesPreserveNativeOwner(
         path: string,
@@ -565,17 +1351,14 @@ function createMinchoEsbuildPlugin(
 
       const sidecarOwners = new Map<
         string,
-        {
-          path: string;
-          mainFilePath: string;
-          parserPlugins?: BabelTransformResult["parserPlugins"];
-        }
+        SidecarOwner & { retained?: Set<string> }
       >();
 
       const sidecarLoads = new Map<string, Promise<OnLoadResult>>();
       const unguardedJsxImporters = new Map<string, object>();
       let jsxGuardGeneration = {};
       build.onDispose?.(async () => {
+        scanner.clear();
         await execution.close();
         compilationCache?.clear();
         runtimeOptimizations.clear();
@@ -650,15 +1433,43 @@ function createMinchoEsbuildPlugin(
       const staticCssEvalResolutionCache: StaticCssEvalResolutionCache =
         new Map();
 
-      const nativeAssetResolutions = new Map<string, string>();
-      const resolutionKey = (specifier: string, options: ResolveOptions) =>
-        JSON.stringify([
-          specifier,
-          options.importer,
-          options.namespace ?? "file",
-          options.kind,
-          options.resolveDir
-        ]);
+      const externalModules = new ExternalModules();
+      const hostResolutions = new Map<string, ResolveResult>();
+      // An open direct build has no wrapper observer. When we own the first
+      // slot, let the native scanner dispatch shared file requests once, with
+      // the actual issuer data. A speculative query would call the resolver
+      // again, before the application even returns its retained imports.
+      const visitedFiles = new Set<string>();
+      const pendingSecondary = new Map<string, string>();
+
+      const directFile = (specifier: string, type?: string) => {
+        if (
+          transaction ||
+          ownsProviderSetup() ||
+          (extractCalls && Object.hasOwn(extractCalls, specifier)) ||
+          (!(isAbsolute(specifier) || /^\.{1,2}[/\\]/.test(specifier)) &&
+            (!/^[a-zA-Z0-9_@-]/.test(specifier) ||
+              isBuiltin(specifier) ||
+              specifier.startsWith("@mincho-js/") ||
+              // Registered factory analysis needs the style runtime identity
+              // before the host scans ordinary application imports.
+              specifier.startsWith("@vanilla-extract/")))
+        )
+          return false;
+        const path = stripStaticCssEvalQuery(specifier);
+        return (
+          !extname(path) ||
+          !!getMinchoScriptLoader(path, host.loader) ||
+          isDataFile(path, host.loader, type)
+        );
+      };
+      // Only native dispatch can show that all preceding file loaders declined.
+      // A speculative runtime proof may also call loadScript for this same id.
+      const nativeFileLoads = new Map<string, string | null>();
+      scanner.nativeLoad = (args) => {
+        nativeFileLoads.set(inputKey(args), null);
+      };
+      const loadingFiles = new Map<string, Promise<OnLoadResult | undefined>>();
       const resolutionEvidence = (result: ResolveResult) =>
         result.pluginData === undefined && !result.errors.length
           ? JSON.stringify([
@@ -678,6 +1489,7 @@ function createMinchoEsbuildPlugin(
       const assets = new EsbuildAssets(build);
 
       build.onStart(() => {
+        scanner.clear();
         jsxGuardGeneration = {};
         unguardedJsxImporters.clear();
         execution.begin();
@@ -694,6 +1506,20 @@ function createMinchoEsbuildPlugin(
       build.onResolve({ filter: /.*/ }, (args) =>
         args.kind === "url-token" ? assets.resolveCssUrl(args.path) : undefined
       );
+      build.onResolve({ filter: /.*/, namespace: "file" }, (args) => {
+        if (args.kind !== "import-statement") return;
+        const owner = scanner.owners.get(args.pluginData);
+        if (
+          owner?.shared.has(args.path) &&
+          owner.issuer === args.importer &&
+          dirname(owner.issuer) === args.resolveDir &&
+          directFile(args.path, args.with.type)
+        )
+          // Keep the winning result, including watchFiles and watchDirs,
+          // in the scanner. A nested build.resolve loses both watches.
+          scanner.start(args);
+        return undefined;
+      });
 
       build.onResolve(
         { filter: /^@mincho-js\/react\/jsx(?:-dev)?-runtime$/ },
@@ -724,7 +1550,12 @@ function createMinchoEsbuildPlugin(
         resolvers.clear();
         resolverCache.clear();
         staticCssEvalResolutionCache.clear();
-        nativeAssetResolutions.clear();
+        hostResolutions.clear();
+        scanner.clear();
+        visitedFiles.clear();
+        pendingSecondary.clear();
+        nativeFileLoads.clear();
+        loadingFiles.clear();
         staticCssEvalLoadedSourceCache.clear();
         preparedScripts.clear();
         preparationGraph.clear();
@@ -804,9 +1635,17 @@ function createMinchoEsbuildPlugin(
         const parserPlugins = origin
           ? origin.parserPlugins
           : sidecarOwners.get(path)?.parserPlugins;
-        const assetWatchFiles = new Set<string>();
-        const assetBridge = assets.createCompileBridge(assetWatchFiles);
+        const ruleInputs =
+          origin?.ruleInputs ?? sidecarOwners.get(path)?.ruleInputs;
+        const runtimeExternals = new Set<string>();
+        const evaluationWatches = new Set<string>();
+        const assetBridge = assets.createCompileBridge(evaluationWatches);
         const plugins = [assetBridge.plugin];
+        const accepted = transaction?.wrapperInputs?.child(
+          pluginData.mainFilePath,
+          path
+        );
+        if (accepted) plugins.push(accepted);
         const { mangleProps, mangleQuoted, reserveProps, mangleCache } =
           build.initialOptions;
         if (mangleProps) {
@@ -835,9 +1674,348 @@ function createMinchoEsbuildPlugin(
           filePath: path,
           originalPath: pluginData.mainFilePath!,
           contents: resolverContents,
+          ruleInputs,
           externals: [],
           cwd: build.initialOptions.absWorkingDir,
           loader: assets.getCompileLoaders(),
+          define: applicationDefines(host),
+          scriptOptions: {
+            resolveExtensions: host.resolveExtensions,
+            preserveSymlinks: host.preserveSymlinks,
+            nodePaths: host.nodePaths,
+            jsx: host.jsx,
+            jsxFactory: host.jsxFactory,
+            jsxFragment: host.jsxFragment,
+            jsxImportSource: host.jsxImportSource,
+            jsxDev: host.jsxDev,
+            jsxSideEffects: host.jsxSideEffects,
+            tsconfig: host.tsconfig,
+            tsconfigRaw: host.tsconfigRaw
+          },
+          resolveApplicationImports: "files",
+          ...((ruleInputs?.length ||
+            build.initialOptions.platform !== "node" ||
+            build.initialOptions.resolveExtensions ||
+            // Package externals can also select a different implementation
+            // at runtime (Node require vs. the child compiler's import).
+            build.initialOptions.external?.length ||
+            host.packages === "external" ||
+            build.initialOptions.conditions ||
+            build.initialOptions.mainFields ||
+            // A caller resolver can supply its own package selection on Node too.
+            (host.plugins?.length && !ownsProviderSetup())) && {
+            resolveHostPackage: async (
+              { path: specifier, ...request },
+              possibleBrowserDisable
+            ) => {
+              const key = resolutionKey(specifier, request);
+              const captured = transaction?.wrapperInputs?.selection({
+                path: specifier,
+                ...request
+              });
+              const retained =
+                request.importer === pluginData.mainFilePath &&
+                request.kind === "import-statement"
+                  ? sidecarOwners.get(path)?.retained?.has(specifier)
+                  : undefined;
+              const dispatch = scanner.requests.get(key);
+              const dispatched = dispatch !== undefined;
+              let observed = dispatched
+                ? dispatch?.selected
+                : hostResolutions.get(key);
+              const nativeRequest = dispatch?.native === true;
+              // TypeScript can erase an import used only by the extracted rule.
+              // In the first slot a missing scanner dispatch is a CSS-only edge.
+              const erased =
+                !dispatched &&
+                !observed &&
+                retained &&
+                directFile(specifier, request.with.type) &&
+                host.plugins?.[0] === plugin;
+              if (
+                !captured &&
+                !observed &&
+                !erased &&
+                (retained || dispatched) &&
+                directFile(specifier, request.with.type)
+              ) {
+                // Do not call an earlier resolver again. Reproduce only the
+                // native fallback after an observed decline and a known tail.
+                if (
+                  !nativeRequest ||
+                  !(
+                    host.plugins?.at(-1) === plugin ||
+                    ownsNativeTail?.(build, {
+                      namespace: "file",
+                      path: specifier,
+                      with: request.with,
+                      suffix: "",
+                      pluginData: undefined
+                    })
+                  )
+                )
+                  throw new Error(
+                    `[mincho] Cannot verify the host resolution of CSS dependency ${specifier} from ${request.importer}. Use buildWithMincho to capture the selected input.`
+                  );
+                const native = localGraphResolver(host);
+                try {
+                  observed = await native.select(
+                    specifier,
+                    request.importer,
+                    request.kind,
+                    request.with
+                  );
+                } finally {
+                  await native.dispose();
+                }
+              }
+              const cssOnly = retained === false || erased;
+              // Only a fully observed chain can keep the lookup token private.
+              const cssLookup =
+                cssOnly &&
+                !captured &&
+                !observed &&
+                scanner.observeCssOnly &&
+                directFile(specifier, request.with.type)
+                  ? await scanner.resolveCssOnly(build, specifier, request)
+                  : undefined;
+              let selected =
+                captured ??
+                observed ??
+                cssLookup?.result ??
+                (await build.resolve(specifier, request));
+              if (selected.errors.length) {
+                const [error] = selected.errors;
+                // build.resolve lacks the calling source's try/catch context.
+                // Preserve errors from actual resolver callbacks and config.
+                if (
+                  request.kind === "require-call" &&
+                  selected.errors.length === 1 &&
+                  !selected.path &&
+                  error &&
+                  !error.pluginName &&
+                  !error.id &&
+                  error.location === null &&
+                  error.detail === undefined
+                )
+                  return { nativeRequireError: error };
+                throw new Error(selected.errors.map((e) => e.text).join("\n"));
+              }
+              if (selected.external) {
+                // An explicit Node CJS external is loaded by require from the
+                // output, outside both the app's and the child's transforms.
+                if (
+                  host.platform === "node" &&
+                  (host.format ?? "cjs") === "cjs" &&
+                  ((isAbsolute(selected.path) &&
+                    selected.path.endsWith(".cjs")) ||
+                    /^\.{1,2}[/\\].+\.cjs$/.test(selected.path) ||
+                    (!selected.path.startsWith(".") &&
+                      !isAbsolute(selected.path) &&
+                      !isBuiltin(selected.path) &&
+                      !selected.path.startsWith("#") &&
+                      !selected.path.includes(":"))) &&
+                  !selected.suffix &&
+                  !Object.keys(request.with).length
+                ) {
+                  const output = isAbsolute(selected.path)
+                    ? selected.path
+                    : nodeOutput(host);
+                  if (!output)
+                    throw new Error(
+                      `[mincho] Cannot establish the Node output directory for CSS external ${specifier} from ${request.importer}.`
+                    );
+                  const runtime = createRequire(output).resolve(selected.path);
+                  runtimeExternals.add(runtime);
+                  return { runtimeExternal: runtime };
+                }
+                if (captured || selected.path !== specifier)
+                  return { path: selected.path, external: true };
+                return;
+              }
+              if (!selected.path) return;
+              const nativeSelection =
+                captured?.nativePackage ??
+                (ownsProviderSetup() || nativeRequest);
+              const browser = await browserFileSelection(
+                build,
+                specifier,
+                request,
+                selected,
+                !transaction?.onlyMinchoPlugins && possibleBrowserDisable,
+                nativeSelection &&
+                  usesNativePackageResolution(
+                    host,
+                    { path: specifier, ...request },
+                    selected
+                  )
+              );
+              if (browser?.secondary) {
+                const secondary = browser.secondary;
+                const id = inputKey({
+                  path: secondary,
+                  namespace: "file",
+                  suffix: "",
+                  with: request.with,
+                  pluginData: undefined
+                });
+                if (visitedFiles.has(id)) {
+                  selected = { ...selected, path: secondary };
+                } else {
+                  // There is no scan-complete hook before write:true. If a
+                  // later branch visits this exact file, stop its load before
+                  // esbuild can link the graph with an obsolete sidecar.
+                  pendingSecondary.set(
+                    id,
+                    `[mincho] Late secondary selection for CSS dependency ${specifier} from ${request.importer}: ${secondary} was visited after selecting ${selected.path}.`
+                  );
+                }
+              }
+              const instance = inputKey({
+                path: selected.path,
+                namespace: selected.namespace,
+                suffix: selected.suffix,
+                pluginData: selected.pluginData,
+                with: request.with
+              });
+              const data = isDataFile(
+                selected.path,
+                host.loader,
+                request.with.type
+              );
+              // Owning the first slot proves a normal application script load.
+              // After a decline, only a known native tail can attest disk bytes.
+              const needsLoadProof =
+                !transaction &&
+                !cssOnly &&
+                (host.plugins?.[0] !== plugin ||
+                  selected.pluginData != null ||
+                  (!ownsProviderSetup() &&
+                    (data || dependencyPath(selected.path)))) &&
+                (data || getMinchoScriptLoader(selected.path, host.loader));
+              // Joining a dispatched Mincho load is safe. Never wait for a
+              // callback that a preceding winner can prevent from running.
+              const loading = loadingFiles.get(instance);
+              if (needsLoadProof && loading)
+                await preparationGraph.wait(
+                  request.importer,
+                  selected.path,
+                  () => loading
+                );
+              const recordedSource = nativeFileLoads.get(instance);
+              if (
+                selected.namespace !== "file" ||
+                !isAbsolute(selected.path) ||
+                !fs
+                  .statSync(selected.path, { throwIfNoEntry: false })
+                  ?.isFile() ||
+                (needsLoadProof &&
+                  (recordedSource === undefined ||
+                    (recordedSource !== null &&
+                      fs.readFileSync(selected.path, "utf8") !==
+                        recordedSource)))
+              )
+                throw new Error(
+                  `[mincho] Cannot evaluate CSS dependency ${specifier} from ${request.importer} using its host loader (${selected.namespace}:${selected.path}). Use buildWithMincho to capture caller loader results.`
+                );
+              // The closed two-pass host has a physical snapshot loader after
+              // Mincho. It supplies the file bytes even at a disabled address.
+              if (browser?.disabled) {
+                // A loader can supply real bytes even for a native disabled
+                // address. Only the known, declining Mincho handlers prove empty.
+                const args = {
+                  pluginData: selected.pluginData,
+                  path: selected.path,
+                  namespace: selected.namespace,
+                  suffix: selected.suffix,
+                  with: request.with
+                };
+                if (
+                  !ownedAliasSetupAtRegistration ||
+                  !ownsAliasSetup() ||
+                  (runtimeBridge && !runtimeBridge.declinesScript(args)) ||
+                  includeNodeModulesPattern?.global ||
+                  includeNodeModulesPattern?.sticky ||
+                  selected.suffix ||
+                  Object.keys(request.with).length ||
+                  !getMinchoScriptLoader(selected.path, host.loader)
+                )
+                  throw new Error(
+                    `[mincho] Cannot establish the loader for disabled CSS dependency ${specifier} from ${request.importer}.`
+                  );
+                // An eligible Mincho script loader wins ahead of native empty.
+                // Its physical source follows the existing child transform path.
+                if (
+                  (selected.path.includes("node_modules") ||
+                    /(^|[/\\])\.yarn[/\\]/.test(selected.path)) &&
+                  !includeNodeModulesPattern?.test(selected.path)
+                )
+                  return {
+                    path: selected.path,
+                    empty: "native" as const,
+                    sideEffects: selected.sideEffects
+                  };
+              }
+              if (
+                observed &&
+                !dispatched &&
+                (retained || scanner.directInputs.has(request.importer)) &&
+                directFile(specifier) &&
+                usesNativeScriptResolution(
+                  { path: specifier, ...request },
+                  observed,
+                  host.loader
+                )
+              )
+                await verifyJsxSelection(host, specifier, request, observed);
+              const repeated =
+                request.importer === pluginData.mainFilePath &&
+                ruleInputs?.some((input) => input.source === specifier);
+              return {
+                path: selected.path,
+                suffix: selected.suffix,
+                ...(repeated && {
+                  readSource: async () => {
+                    // Reuse the script returned by this host's loader. In the
+                    // first slot prepareScript is the application loader itself.
+                    if (typeof recordedSource === "string")
+                      return recordedSource;
+                    if (
+                      !needsLoadProof &&
+                      !selected.suffix &&
+                      !selected.pluginData &&
+                      (!transaction || transaction.onlyMinchoPlugins) &&
+                      !Object.keys(request.with).length
+                    ) {
+                      const script = await prepareScript(selected.path);
+                      if (script && script !== deferredApplicationView)
+                        return script.result.code;
+                    }
+                    throw new Error(
+                      "Cannot verify selected producer " +
+                        specifier +
+                        " from " +
+                        request.importer
+                    );
+                  }
+                }),
+                // Repeated initializers must pass through readSource. A native
+                // child fallthrough would skip verification of the producer.
+                nativeJsx:
+                  !repeated &&
+                  (captured?.nativeJsx ??
+                    ((ownsProviderSetup() ||
+                      nativeRequest ||
+                      cssLookup?.native === true) &&
+                      usesNativeScriptResolution(
+                        { path: specifier, ...request },
+                        selected,
+                        host.loader
+                      ))),
+                sideEffects: selected.sideEffects
+              };
+            }
+          }),
           alias: origin ? setupAliases?.alias : build.initialOptions.alias,
           plugins,
           cacheBridge: origin
@@ -890,15 +2068,20 @@ function createMinchoEsbuildPlugin(
               }),
               identOption: internalResolveIdentifiers(mode, identifiers)
             };
-            return origin
-              ? traced.processDefineRulesPresetRegistryFile(
-                  internalNativeApplicationEvaluationOptions(
-                    evaluation,
-                    origin.id
-                  ),
-                  origin.file + origin.suffix
-                )
-              : traced.processDefineRulesPresetRegistryFile(evaluation);
+            return externalModules.evaluate(
+              runtimeExternals,
+              evaluationWatches,
+              () =>
+                origin
+                  ? traced.processDefineRulesPresetRegistryFile(
+                      internalNativeApplicationEvaluationOptions(
+                        evaluation,
+                        origin.id
+                      ),
+                      origin.file + origin.suffix
+                    )
+                  : traced.processDefineRulesPresetRegistryFile(evaluation)
+            );
           });
 
           if (transaction) {
@@ -939,9 +2122,26 @@ function createMinchoEsbuildPlugin(
             loader: "js",
             resolveDir: dirname(path),
             ...(watchDirs?.length ? { watchDirs } : {}),
-            watchFiles: [...new Set([...watchFiles, ...assetWatchFiles])]
+            watchFiles: [...new Set([...watchFiles, ...evaluationWatches])]
           };
         } catch (error) {
+          if (runtimeExternals.size)
+            return {
+              watchFiles: [
+                ...new Set([
+                  ...watchFiles,
+                  ...runtimeExternals,
+                  ...evaluationWatches
+                ])
+              ],
+              ...(watchDirs?.length ? { watchDirs } : {}),
+              errors: [
+                {
+                  text: error instanceof Error ? error.message : String(error),
+                  detail: error
+                }
+              ]
+            };
           if (error instanceof ReferenceError) {
             return {
               errors: [
@@ -963,6 +2163,8 @@ function createMinchoEsbuildPlugin(
         supplied?: SidecarData,
         suffix = ""
       ): Promise<OnLoadResult> {
+        if (transaction?.wrapperInputs?.preparing(path))
+          throw new Error("Circular wrapper sidecar preparation for " + path);
         const origin = supplied?.[residentOrigin];
         if (
           origin &&
@@ -996,9 +2198,21 @@ function createMinchoEsbuildPlugin(
         }
       }
 
-      build.onLoad({ filter: /.*/, namespace: "extracted-css" }, (args) =>
-        loadSidecar(args.path, args.pluginData, args.suffix)
-      );
+      build.onLoad({ filter: /.*/, namespace: "extracted-css" }, (args) => {
+        const load = () => loadSidecar(args.path, args.pluginData, args.suffix);
+        const owner = sidecarOwners.get(args.path);
+        const source = owner && resolvers.get(owner.path);
+        return (
+          (owner && source && !sidecarLoads.has(args.path)
+            ? transaction?.wrapperInputs?.collect(
+                args,
+                owner.mainFilePath,
+                source,
+                load
+              )
+            : undefined) ?? load()
+        );
+      });
 
       async function prepareScript(path: string, native = false) {
         const generation = residentGeneration;
@@ -1006,10 +2220,7 @@ function createMinchoEsbuildPlugin(
         const loader = getMinchoScriptLoader(path, build.initialOptions.loader);
         if (!loader) return;
 
-        if (
-          path.includes("node_modules") ||
-          /(^|[\\/])\.yarn[\\/]/.test(path)
-        ) {
+        if (dependencyPath(path)) {
           if (
             !includeNodeModulesPattern ||
             !includeNodeModulesPattern.test(path)
@@ -1100,11 +2311,33 @@ function createMinchoEsbuildPlugin(
           build: {
             ...build,
             async resolve(specifier, options = {}) {
-              const result = await build.resolve(specifier, options);
+              // Ordinary CSS analysis cannot observe a caller loader before
+              // the owner has returned its imports to the native scanner.
+              const inputs = transaction?.wrapperInputs;
+              // A JSX css prop is consumed during the source transform.
+              // There may be no retained import for the scanner to visit.
+              if (
+                options.kind === "import-statement" &&
+                directFile(specifier, options.with?.type) &&
+                !(
+                  jsxCssProp &&
+                  (loader === "jsx" || loader === "tsx") &&
+                  host.plugins?.[0] === plugin
+                )
+              )
+                return createStaticCssEvalResolveResult("");
+              const result = await build.resolve(
+                specifier,
+                inputs?.resolveFilters.length &&
+                  !extractCalls &&
+                  options.pluginData == null
+                  ? { ...options, pluginData: inputs.analysisProbe }
+                  : options
+              );
               const evidence = resolutionEvidence(result);
               const key = resolutionKey(specifier, options);
-              if (evidence) nativeAssetResolutions.set(key, evidence);
-              else nativeAssetResolutions.delete(key);
+              if (evidence) hostResolutions.set(key, result);
+              else hostResolutions.delete(key);
               return result;
             }
           },
@@ -1122,7 +2355,24 @@ function createMinchoEsbuildPlugin(
           source,
           loader,
           babel: {
-            ...(build.initialOptions.mangleProps && { preserveCssKeys: true }),
+            ...(host.mangleProps && {
+              preserveCssKeys: {
+                mangleProps: [
+                  host.mangleProps.source,
+                  host.mangleProps.flags
+                ] as const,
+                mangleQuoted: host.mangleQuoted,
+                reserveProps:
+                  host.reserveProps &&
+                  ([
+                    host.reserveProps.source,
+                    host.reserveProps.flags
+                  ] as const),
+                unmangled: Object.entries(host.mangleCache ?? {})
+                  .filter(([key, value]) => value === false || value === key)
+                  .map(([key]) => key)
+              }
+            }),
             jsxCssProp,
             extractCalls,
             optimize,
@@ -1142,6 +2392,12 @@ function createMinchoEsbuildPlugin(
                 : {})
             },
             compilationCache,
+            ...(extractCalls && {
+              providerRoot: ownsProviderRoot(path)
+                ? ("closed" as const)
+                : ("open" as const)
+            }),
+            deferRuleInputs: true,
             staticCssEvalSourceProvider: provider,
             consumerRuntimeSource: async (
               id: string,
@@ -1355,7 +2611,8 @@ function createMinchoEsbuildPlugin(
                     resolveDir: dirname(importer.path)
                   };
                   const key = resolutionKey(request.specifier, resolveOptions);
-                  const original = nativeAssetResolutions.get(key);
+                  const previous = hostResolutions.get(key);
+                  const original = previous && resolutionEvidence(previous);
                   if (!original) return { watchFiles: [file] };
                   const resolved = await build.resolve(
                     request.specifier,
@@ -1468,7 +2725,8 @@ function createMinchoEsbuildPlugin(
                 ) {
                   // Native JS owns this file after our observed decline. A
                   // const export's binding cannot be replaced by define/inject.
-                  // This surface is consumed only for its lexical declaration.
+                  // A closed single-entry configuration separately certifies native
+                  // JS bytes for the bounded provider initialization proof.
                   const source = (
                     await (transaction
                       ? transaction.snapshot.readFile(file)
@@ -1477,10 +2735,16 @@ function createMinchoEsbuildPlugin(
                   const sourceHash = createHash("sha256")
                     .update(source)
                     .digest("hex");
+                  const nativeProviderInput = ownsProviderRoot(path);
                   return {
                     source,
                     sourceHash,
-                    version: sourceHash,
+                    ...(nativeProviderInput && {
+                      nativeProviderInput: true as const
+                    }),
+                    version: nativeProviderInput
+                      ? "provider-input/" + sourceHash
+                      : sourceHash,
                     watchFiles: [file],
                     authoringId: file
                   };
@@ -1506,6 +2770,13 @@ function createMinchoEsbuildPlugin(
               return {
                 source: loaded.contents,
                 sourceHash,
+                ...(request?.purpose === "registered-binding-slots" &&
+                  ownsProviderRoot(path) &&
+                  !host.suffix &&
+                  loaded.loader === "js" &&
+                  loaded.pluginData?.mainFilePath === file && {
+                    nativeProviderInput: true as const
+                  }),
                 authoringId: file,
                 watchFiles,
                 version: JSON.stringify([
@@ -1545,8 +2816,13 @@ function createMinchoEsbuildPlugin(
 
           resolvers.set(file, cssExtract);
           sidecarOwners.set(join(path, "..", file), {
+            ruleInputs: result.ruleInputs,
             path: file,
             mainFilePath: path,
+            ...(!transaction &&
+              !ownsProviderSetup() && {
+                retained: staticImports(result.code)
+              }),
             ...(result.parserPlugins
               ? { parserPlugins: result.parserPlugins }
               : {})
@@ -1561,24 +2837,93 @@ function createMinchoEsbuildPlugin(
       async function loadScript(
         args: OnLoadArgs
       ): Promise<OnLoadResult | undefined> {
+        if (
+          args.namespace === "file" &&
+          args.with &&
+          !speculativeScript.getStore()
+        ) {
+          const id = inputKey(args);
+          const conflict = pendingSecondary.get(id);
+          if (conflict)
+            return { errors: [{ text: conflict }], watchFiles: [args.path] };
+          visitedFiles.add(id);
+        }
         const active = scriptLoadStack.getStore();
         if (active?.has(args.path)) return;
-        return scriptLoadStack.run(
+        const pending = scriptLoadStack.run(
           new Set([...(active ?? []), args.path]),
           () => loadUncachedScript(args)
         );
+        if (
+          speculativeScript.getStore() ||
+          args.namespace !== "file" ||
+          transaction ||
+          (ownsProviderSetup() && args.pluginData == null)
+        )
+          return pending;
+        const instance = inputKey(args);
+        loadingFiles.set(instance, pending);
+        try {
+          const loaded = await pending;
+          const loader = getMinchoScriptLoader(args.path, host.loader);
+          // Only a real host load can attest which callback won. If Mincho
+          // supplied bytes, compare them with the physical input on selection.
+          if (
+            loader &&
+            loaded?.loader === loader &&
+            typeof loaded.contents === "string"
+          )
+            nativeFileLoads.set(instance, loaded.contents);
+          else if (
+            (loader || isDataFile(args.path, host.loader, args.with.type)) &&
+            !loaded &&
+            (host.plugins?.at(-1) === plugin || ownsNativeTail?.(build, args))
+          )
+            nativeFileLoads.set(instance, null);
+          return loaded;
+        } finally {
+          loadingFiles.delete(instance);
+        }
       }
 
       async function loadUncachedScript(
         args: OnLoadArgs
       ): Promise<OnLoadResult | undefined> {
-        if (args.with?.type === "json" || args.with?.type === "bytes") return;
+        if (
+          args.with?.type === "json" ||
+          args.with?.type === "text" ||
+          args.with?.type === "bytes"
+        )
+          return;
 
         const loadGeneration = jsxGuardGeneration;
         const generation = residentGeneration;
         const native =
           args.namespace === "file" && !speculativeScript.getStore();
-        const prepared = await prepareScript(args.path, native);
+        let prepared: Awaited<ReturnType<typeof prepareScript>>;
+        try {
+          prepared = await prepareScript(args.path, native);
+        } catch (error) {
+          if (
+            !extractCalls ||
+            !native ||
+            !(error instanceof Error) ||
+            !("staticCssEval" in error)
+          )
+            throw error;
+          // esbuild discards watches when onLoad throws. Keep the rejected
+          // input live so correcting a provider can recover the same context.
+          const watched = getWatchableStaticCssEvalDependencyFiles(
+            await rootRealpath,
+            error.staticCssEval as BabelTransformResult["staticCssEval"],
+            args.path
+          );
+          if (!watched.length) throw error;
+          return {
+            errors: [{ text: error.message, detail: error }],
+            watchFiles: [args.path, ...watched]
+          };
+        }
         if (prepared === deferredApplicationView)
           return native ? staleOrigin(args.path) : { watchFiles: [args.path] };
         if (!prepared) return;
@@ -1616,6 +2961,7 @@ function createMinchoEsbuildPlugin(
               path: request,
               mainFilePath: args.path,
               suffix: "#mincho-application-" + digest,
+              ruleInputs: prepared.result.ruleInputs,
               parserPlugins: prepared.result.parserPlugins
             });
             residentSidecars.set(id, origin);
@@ -1688,18 +3034,63 @@ function createMinchoEsbuildPlugin(
           staticCssEvalProjectEngine.getFileResult(args.path)
             ?.dependencyFiles ?? [];
 
+        const pluginData = {
+          mainFilePath: args.path,
+          ...(origin ? { [residentOrigin]: origin } : {}),
+          ...(bypassJsxGuards ? { jsxGuardGeneration: loadGeneration } : {})
+        };
+        if (
+          native &&
+          !transaction &&
+          !ownsProviderSetup() &&
+          ((request && contents) ||
+            (scanner.directInputs.has(args.path) &&
+              code.includes("export") &&
+              dataModule({ loader, contents: code }) === "barrel"))
+        ) {
+          const shared = staticImports(request && contents ? contents : code);
+          // Check the loader at dispatch, when import attributes are known.
+          if (shared?.size)
+            scanner.owners.set(pluginData, { issuer: args.path, shared });
+        }
+        // Keep the existing extension watches for imports that may be
+        // erased from the application and resolved only for CSS.
+        const candidates = new Set<string>();
+        for (const specifier of scanner.owners.get(pluginData)?.shared ?? []) {
+          const file = stripStaticCssEvalQuery(specifier);
+          if (
+            extname(file) ||
+            !directFile(specifier) ||
+            !(isAbsolute(file) || /^\.{1,2}[/\\]/.test(file))
+          )
+            continue;
+          const stem = resolvePath(dirname(args.path), file);
+          candidates.add(stem);
+          const directory = fs
+            .statSync(stem, { throwIfNoEntry: false })
+            ?.isDirectory();
+          for (const extension of host.resolveExtensions ?? [
+            ".tsx",
+            ".ts",
+            ".jsx",
+            ".js",
+            ".css",
+            ".json"
+          ]) {
+            candidates.add(stem + extension);
+            if (directory)
+              candidates.add(resolvePath(stem, "index" + extension));
+          }
+        }
         return {
           contents: map
             ? appendInlineSourceMap(code, JSON.stringify(map))
             : code,
           loader,
-          pluginData: {
-            mainFilePath: args.path,
-            ...(origin ? { [residentOrigin]: origin } : {}),
-            ...(bypassJsxGuards ? { jsxGuardGeneration: loadGeneration } : {})
-          },
+          pluginData,
           watchFiles: [
             ...new Set([
+              ...candidates,
               ...getWatchableStaticCssEvalDependencyFiles(
                 await rootRealpath,
                 {
@@ -1720,6 +3111,7 @@ function createMinchoEsbuildPlugin(
         };
       }
 
+      if (!runtimeBridge && !transaction) scanner.observeTail(host, plugin);
       runtimeBridge?.registerScriptLoader(loadScript);
       build.onLoad({ filter: /.*/, namespace: "file" }, loadScript);
     }
@@ -1769,7 +3161,11 @@ export const minchoEsbuildPlugins = (
 
   const scriptPlugin = createMinchoEsbuildPlugin(
     options,
-    getRuntimeBridge,
+    (build) => {
+      // Reusing an options object for a new context starts a fresh handoff.
+      bridges.delete(build.initialOptions);
+      return getRuntimeBridge(build);
+    },
     (build, args) =>
       build.initialOptions.plugins?.at(-2) === scriptPlugin &&
       build.initialOptions.plugins.at(-1) === nativePlugin &&
@@ -1800,7 +3196,7 @@ export const minchoEsbuildPlugins = (
           });
         }
       );
-      return vanillaExtractPlugin({
+      const registered = vanillaExtractPlugin({
         externals: ["@mincho-js/transform-to-vanilla"],
         identifiers: internalResolveIdentifiers(
           optimizationModeForBuild(
@@ -1856,6 +3252,16 @@ export const minchoEsbuildPlugins = (
           });
         }
       });
+      const observe = () => {
+        if (!getBuildTransaction(build.initialOptions))
+          getRuntimeBridge(build).resolvers.observeTail(
+            build.initialOptions,
+            scriptPlugin,
+            nativePlugin
+          );
+      };
+      if (registered) return registered.then(observe);
+      observe();
     }
   };
   return [scriptPlugin, nativePlugin];

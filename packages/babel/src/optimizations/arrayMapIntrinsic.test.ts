@@ -651,6 +651,28 @@ it("still observes effects inside numeric computed keys", () => {
   expect(env.snapshot().iterationIntact).toBe(false);
 });
 
+it.each([
+  ['function key(){return "label"}', true],
+  ['function key(){return "constructor"}', false],
+  ['function key(){return "label"} key = unknown;', false],
+  ['function key(){mutate(); return "label"}', false],
+  [
+    'function key(){return "label"} Array.prototype[Symbol.iterator] = unknown;',
+    false
+  ]
+])(
+  "uses the closed normal key result and retains realm mutations: %s",
+  (helper, intact) => {
+    const { program } = source(
+      helper + "; function read({[key()]:x}){} read({});",
+      "module"
+    );
+    const env = createArrayMapIntrinsicEnvironment();
+    env.observe(program);
+    expect(env.snapshot().iterationIntact).toBe(intact);
+  }
+);
+
 it("resolves an exact string-literal concatenation pattern key", () => {
   const { program, call } = source(
     "const {['val'+'ue']:size}={value:4};[1].map(x=>x)"
