@@ -144,6 +144,9 @@ export interface StaticCssEvalSourceResolution {
   /** Adapter runtime import for a CommonJS package, separate from its analysis source. */
   commonJsRuntimeId?: string;
 
+  /** Exact namespace request, and host ID a bare import must match at its issuer. */
+  commonJsEsmImport?: { exact: string; bareTarget?: string };
+
   /** Stable provider load/cache key; integration passes this value back to `load()`. */
   normalizedPathKey?: string;
   realpath?: string;

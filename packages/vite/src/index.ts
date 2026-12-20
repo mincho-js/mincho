@@ -2316,37 +2316,58 @@ function createMinchoViteEnvironmentPlugin(
       );
     },
 
-    resolveId(id: string, importer?: string) {
+    resolveId(
+      id: string,
+      importer?: string,
+      options?: { scan?: boolean; isEntry?: boolean }
+    ): Rollup.ResolveIdResult | Promise<Rollup.ResolveIdResult> {
       const marker = distChunkCss.resolve(id);
       if (marker) return marker;
 
       if (id.startsWith(commonJsRuntimePrefix)) {
-        const [file, specifier, external] = commonJsRuntimeRequest(id);
+        const [file, specifier, mode] = commonJsRuntimeRequest(id);
         if (
           this.environment?.config.consumer === "server" &&
-          (config.command !== "build" || external)
+          (config.command !== "build" || mode === true)
         )
           return id;
 
-        const optimizer =
-          this.environment?.mode === "dev"
-            ? this.environment.depsOptimizer
-            : undefined;
+        const dev =
+          this.environment?.mode === "dev" ? this.environment : undefined;
+        const optimizer = dev?.depsOptimizer;
 
-        if (optimizer) {
-          if (
-            optimizer.options.exclude?.some(
-              (excluded) =>
-                specifier === excluded || specifier.startsWith(`${excluded}/`)
-            )
-          )
+        if (options?.scan) return file;
+        if (dev && optimizer) {
+          const excluded = optimizer.options.exclude?.some(
+            (excluded) =>
+              specifier === excluded || specifier.startsWith(`${excluded}/`)
+          );
+          const existing = optimizer.metadata.depInfoList.find(
+            (dependency) => dependency.src === file
+          );
+          // A different import condition cannot stand in for this namespace.
+          // Reuse only an entry Vite admitted for the exact host-selected ID.
+          if (mode === "esm") {
+            if (existing && !excluded)
+              return optimizer.getOptimizedDepId(existing);
+
+            // Vite already applied aliases when selecting the require target.
+            // Skip that step only for this file and issuer. Other plugins and
+            // Vite's versioned dependency URLs still belong to the dev server.
+            const alias = dev.plugins.find((item) => item.name === "alias");
+            if (!alias) return this.resolve(file, importer, { skipSelf: true });
+            return dev.pluginContainer.resolveId(file, importer, {
+              skipCalls: [
+                { plugin, id: file, importer },
+                { plugin: alias, id: file, importer }
+              ]
+            });
+          }
+          if (excluded)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: it is excluded from Vite optimizeDeps.`
             );
 
-          const existing = Object.values(optimizer.metadata.optimized).find(
-            (dependency) => dependency.src === file
-          );
           if (!existing && optimizer.options.noDiscovery)
             throw new Error(
               `Cannot load CommonJS runtime package ${specifier}: enable optimizeDeps.noDiscovery: false or include ${file} in optimizeDeps.include.`
@@ -2358,6 +2379,7 @@ function createMinchoViteEnvironmentPlugin(
           return optimizer.getOptimizedDepId(dependency);
         }
 
+        if (mode === "esm") return file;
         if (this.environment?.mode === "dev")
           throw new Error(
             `Cannot load CommonJS runtime package ${specifier}: enable Vite dependency optimization with optimizeDeps.noDiscovery: false or optimizeDeps.include.`
@@ -3294,7 +3316,8 @@ function createMinchoViteEnvironmentPlugin(
           fileId,
           code,
           rootRealpath,
-          this.environment?.mode === "dev" ? this.environment : undefined
+          this.environment?.mode === "dev" ? this.environment : undefined,
+          id
         );
 
         const transformBabelOptions: BabelOptions = {
