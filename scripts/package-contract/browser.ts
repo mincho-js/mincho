@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import type { Page } from "playwright";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { installedPackageDirectory } from "./artifact-sources.js";
 
 const runBrowser = promisify(execFile);
 
@@ -206,9 +209,73 @@ window.addEventListener("load", function () {
   }
 }
 
-/** Exercise the emitted consumer app at both sides of the System breakpoint. */
-export async function assertThemeUiBrowser(
-  consumerRoot: string
+async function assertDevFactoryColors(consumerRoot: string, page: Page) {
+  const consumerRequire = createRequire(join(consumerRoot, "package.json"));
+  const { createServer } = consumerRequire("vite") as typeof import("vite");
+  const adapter = "@mincho-js/vite";
+  const entry = consumerRequire.resolve(adapter);
+  const directory = await realpath(
+    installedPackageDirectory(consumerRoot, adapter)
+  );
+  assert(
+    insideRoot(directory, await realpath(entry)),
+    `Expected the consumer's installed ${adapter} in ${directory}, resolved ${entry}`
+  );
+  const { minchoVitePlugin } = consumerRequire(entry);
+  const server = await createServer({
+    root: join(consumerRoot, "fixture/extraction/commonjs-conditions"),
+    configFile: false,
+    server: { host: "127.0.0.1", port: 0 },
+    plugins: [
+      minchoVitePlugin({
+        extractCalls: { "./import.cjs": ["make"], "./require.cjs": ["make"] }
+      })
+    ]
+  });
+  const errors: string[] = [];
+  try {
+    await server.listen();
+    page.on("pageerror", (error) => errors.push(error.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+    page.on("response", (res) => {
+      if (res.status() >= 400)
+        errors.push(`${res.status()} ${res.statusText()} ${res.url()}`);
+    });
+    page.on("requestfailed", (req) =>
+      errors.push(`${req.url()} ${req.failure()?.errorText}`)
+    );
+    await page.goto(server.resolvedUrls!.local[0]!, {
+      waitUntil: "networkidle"
+    });
+    await page.locator("#required[class]").waitFor();
+    const { imported, required } = await server.ssrLoadModule("/entry.js");
+    assert.ok(imported && required && imported !== required);
+    const styles = await page
+      .locator("#imported, #required")
+      .evaluateAll((nodes) =>
+        nodes.map((node) => [node.className, getComputedStyle(node).color])
+      );
+    assert.deepEqual(styles, [
+      [imported, "rgb(255, 0, 0)"],
+      [required, "rgb(0, 0, 255)"]
+    ]);
+    assert.equal(await page.locator("vite-error-overlay").count(), 0);
+    assert.deepEqual(errors, []);
+  } catch (cause) {
+    throw new Error(
+      ["Default Vite dev factory check failed", ...errors].join("\n"),
+      { cause }
+    );
+  } finally {
+    await server.close();
+  }
+}
+
+export async function assertConsumerBrowser(
+  consumerRoot: string,
+  linker: "npm" | "pnp"
 ): Promise<void> {
   const executablePath = process.env.MINCHO_BROWSER_BINARY;
   if (!executablePath) return;
@@ -331,6 +398,7 @@ export async function assertThemeUiBrowser(
     console.log(
       "[package-contract] Theme UI computed variant order, query and hover branches, and dynamic aspect ratios passed"
     );
+    if (linker === "npm") await assertDevFactoryColors(consumerRoot, page);
   } finally {
     await browser.close();
   }

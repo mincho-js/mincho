@@ -480,22 +480,13 @@ describe("buildWithMincho transaction", () => {
         "../integration/src/__fixtures__/commonjs-conditions"
       );
 
-      const files = Object.fromEntries(
-        await Promise.all(
-          ["package.json", "entry.js", "import.cjs", "require.cjs"].map(
-            async (name) => [
-              name,
-              await fs.readFile(join(directory, name), "utf8")
-            ]
-          )
-        )
-      );
-
-      const root = await fixture(files);
+      const root = await fixture({});
+      await fs.cp(directory, root, { recursive: true });
       const options = {
         absWorkingDir: root,
         entryPoints: ["entry.js"],
         outdir: "out",
+        format: "cjs" as const,
         write: false as const
       };
       const mincho = {
@@ -515,29 +506,25 @@ describe("buildWithMincho transaction", () => {
         file.path.endsWith(".css")
       )!.text;
 
-      expect(css).toContain("color: red");
-      expect(css).toContain("color: blue");
-      if (host === "direct CJS plugin") {
-        const code = result.outputFiles!.find((file) =>
-          file.path.endsWith(".js")
-        )!.text;
-        const module = {
-          exports: {} as { imported: string; required: string }
-        };
-        runInNewContext(code, {
-          module,
-          exports: module.exports,
-          process: { env: { NODE_ENV: "production" } }
-        });
-        const { imported, required } = module.exports;
-        expect(imported).not.toBe(required);
-        const colors = [
-          ...css.matchAll(/\.([^\s{]+)\s*\{\s*color:\s*(red|blue);\s*\}/g)
-        ].map(([, token, color]) => [token, color]);
-        expect(colors).toHaveLength(2);
-        expect(colors).toContainEqual([imported, "red"]);
-        expect(colors).toContainEqual([required, "blue"]);
-      }
+      const code = result.outputFiles!.find((file) =>
+        file.path.endsWith(".js")
+      )!.text;
+      const module = {
+        exports: {} as { imported: string; required: string }
+      };
+      runInNewContext(code, {
+        module,
+        exports: module.exports,
+        process: { env: { NODE_ENV: "production" } }
+      });
+      const { imported, required } = module.exports;
+      expect(imported).not.toBe(required);
+      const colors = [
+        ...css.matchAll(/\.([^\s{]+)\s*\{\s*color:\s*(red|blue);\s*\}/g)
+      ].map(([, token, color]) => [token, color]);
+      expect(colors).toHaveLength(2);
+      expect(colors).toContainEqual([imported, "red"]);
+      expect(colors).toContainEqual([required, "blue"]);
     },
     30_000
   );
