@@ -83,8 +83,10 @@ import { createPackageGraphAnalysis } from "./packageGraphAnalysis.js";
 import {
   createViteClientIntrinsicObserver,
   createViteStaticCssEvalSourceProvider,
+  loadViteTransformedModuleSource,
   viteOptimizerRequest
 } from "./staticCssEvalSourceProvider.js";
+import { sidecarDefines } from "./sidecarDefines.js";
 import { createSsrRuntimeSourceObserver } from "./ssrRuntimeSource.js";
 import { commonJsRuntimePrefix, commonJsRuntimeRequest } from "./commonJs.js";
 import { createCssSharing } from "./cssSharing.js";
@@ -484,6 +486,64 @@ function getEagerModuleRequests(source: string): string[] {
       ? [statement.source.value]
       : []
   );
+}
+
+function createSsrDevPackageResolver(
+  environment: DevEnvironment,
+  context: PluginContext,
+  entry: string
+) {
+  const noExternal = environment.config.resolve?.noExternal;
+  if (Array.isArray(noExternal) ? !noExternal.length : !noExternal) return;
+
+  const graph = environment.moduleGraph;
+  const requests = new Map<string, Promise<string[] | undefined>>();
+  return {
+    environment,
+    async resolvePackage(
+      specifier: string,
+      importer: string,
+      kind: string,
+      resolve: () => Promise<Rollup.PartialResolvedId | null>
+    ) {
+      if (kind !== "import-statement") return;
+      if (specifier.startsWith(".")) return resolve();
+      const issuer = graph.getModuleById(importer);
+      if (!issuer) return;
+      let deps = issuer.transformResult?.deps;
+      if (!deps && importer !== entry) {
+        // Read import analysis without publishing a runner transform. Publishing
+        // it here can make ssrLoadModule reuse evaluated exports after an edit.
+        let pending = requests.get(importer);
+        if (!pending) {
+          pending = loadViteTransformedModuleSource(
+            importer,
+            context,
+            environment
+          ).then((loaded) =>
+            loaded?.source === undefined
+              ? undefined
+              : getEagerModuleRequests(loaded.source)
+          );
+          requests.set(importer, pending);
+        }
+        deps = await pending;
+      }
+      if (!deps) return;
+      // A dev resolveId can return a file even for a runtime external.
+      // Import analysis leaves that request bare and rewrites bundled edges.
+      if (deps.includes(specifier))
+        return { id: specifier, external: true as const };
+      const selected = await resolve();
+      const child = selected && graph.getModuleById(selected.id);
+      if (
+        child &&
+        issuer.importedModules.has(child) &&
+        deps.includes(child.url)
+      )
+        return selected;
+    }
+  };
 }
 
 // Vite's importedModules includes plugin watches. Import analysis records
@@ -961,6 +1021,8 @@ function createMinchoViteEnvironmentPlugin(
     );
 
   let config: ResolvedConfig;
+  let compileDefines: ReturnType<typeof sidecarDefines> | undefined;
+  let nodeEnv: string;
 
   function compilerOptimizations() {
     return internalResolveOptimizationOptions(
@@ -1507,6 +1569,7 @@ function createMinchoViteEnvironmentPlugin(
 
   const observedProviderSources = new Map<string, string>();
   const observedTransformInputs = new Map<string, string>();
+  const publishedSharedSources = new Map<string, Map<string, string>>();
   const ownerVersions = new Map<string, number>();
   const ownerRequests = new Map<string, symbol>();
   type CssPublication = {
@@ -2249,6 +2312,23 @@ function createMinchoViteEnvironmentPlugin(
       }
     },
 
+    shouldTransformCachedModule: {
+      order: "pre",
+      async handler({ id }) {
+        const sources = publishedSharedSources.get(id);
+        if (!sources) return null;
+        // Rollup watches the producer's inputs. Its transform may still be
+        // pending when Rollup asks whether it can reuse the CSS sidecar.
+        for (const [target, previous] of sources) {
+          const code =
+            this.getModuleInfo(target)?.code ??
+            (await this.load({ id: target, resolveDependencies: false })).code;
+          if (code !== previous) return true;
+        }
+        return null;
+      }
+    },
+
     configureServer(this: void, serverInstance: ViteDevServer) {
       server = serverInstance;
       const middlewares = server.middlewares;
@@ -2325,6 +2405,8 @@ function createMinchoViteEnvironmentPlugin(
       cancelDiagnosticsFlush();
       diagnosticsClosed = false;
       config = resolvedConfig;
+      nodeEnv = process.env.NODE_ENV || config.mode;
+      compileDefines = undefined;
       hasUserAliases = userAliases;
       appThemes.configure(config, _options?.appCss?.mode);
       distChunkCss.setUsage(_options?.appCss?.usage);
@@ -2760,12 +2842,14 @@ function createMinchoViteEnvironmentPlugin(
       const request = ownerRequests.get(requestOwner);
       const version = ownerVersions.get(requestOwner);
       const ownerSource = observedTransformInputs.get(requestOwner);
+      const hostChecks: Array<() => boolean> = [];
 
       const current = () =>
         epoch === transformEpoch &&
         ownerRequests.get(requestOwner) === request &&
         ownerVersions.get(requestOwner) === version &&
         observedTransformInputs.get(requestOwner) === ownerSource &&
+        hostChecks.every((check) => check()) &&
         (moduleInfo?.kind !== "loaded-sidecar" ||
           cssState.isCurrentSidecar(
             moduleInfo.originalPath,
@@ -2864,7 +2948,8 @@ function createMinchoViteEnvironmentPlugin(
           const resolveAuthoringSource = async (
             source: string,
             importer: string,
-            options: Parameters<PluginContext["resolve"]>[2] = {}
+            options: Parameters<PluginContext["resolve"]>[2] = {},
+            packageProbe = false
           ) => {
             const devEnvironment =
               this.environment?.mode === "dev" ? this.environment : undefined;
@@ -2873,7 +2958,7 @@ function createMinchoViteEnvironmentPlugin(
 
             // PluginContext.resolve does not forward scan in Vite dev. Use the
             // environment container to avoid not-yet-written optimizer output.
-            const resolved = await (devEnvironment?.pluginContainer.resolveId
+            const selection = await (devEnvironment?.pluginContainer.resolveId
               ? devEnvironment.pluginContainer.resolveId(
                   source,
                   importer,
@@ -2881,6 +2966,25 @@ function createMinchoViteEnvironmentPlugin(
                 )
               : this.resolve(source, importer, resolveOptions));
 
+            // Rollup's CommonJS plugin records the selected package on its
+            // ES import facade. Only the package probe can follow this link.
+            // The underlying request must still pass the authoring checks.
+            const original =
+              packageProbe &&
+              config.command === "build" &&
+              selection &&
+              !selection.external &&
+              selection.id.startsWith("\0")
+                ? (selection.meta?.commonjs?.resolved as
+                    Rollup.ResolvedId | undefined)
+                : undefined;
+            const resolved =
+              original &&
+              !original.external &&
+              isAbsolute(original.id) &&
+              selection?.id === "\0" + original.id + "?commonjs-es-import"
+                ? original
+                : selection;
             if (resolved && !resolved.external) {
               const query = resolved.id.match(/^[^#?]*\?([^#]*)/)?.[1];
 
@@ -2937,13 +3041,167 @@ function createMinchoViteEnvironmentPlugin(
           let entryCssSource:
             ReturnType<typeof resolveEntryCssSource> | undefined;
 
+          const { define, defineSource } = (compileDefines ??= sidecarDefines(
+            this.environment?.getTopLevelConfig?.() ?? config,
+            this.environment?.config,
+            consumer === "server",
+            nodeEnv
+          ));
+          const ssrDev =
+            consumer === "server" && this.environment?.mode === "dev"
+              ? createSsrDevPackageResolver(
+                  this.environment,
+                  this,
+                  moduleInfo.originalPath
+                )
+              : undefined;
+          const hostWatches = new Set<string>();
+          const sharedSources = new Map<string, string>();
           const { source, watchFiles, cssScopeOrigins } = await tracedCompile({
             filePath: moduleInfo.filePath,
             cwd: config.root,
             originalPath: moduleInfo.originalPath,
             contents: code,
+            define,
+            defineSource,
             parserPlugins: moduleInfo.parserPlugins,
             resolverCache,
+            ...((consumer === "client" ||
+              config.command === "build" ||
+              ssrDev) && {
+              ...(consumer === "server" && {
+                resolveOnlyBundled: true,
+                readBundledSource: async (id: string) => {
+                  if (ssrDev) {
+                    // Shared bundled/external instances require published host bytes.
+                    if (
+                      !ssrDev.environment.moduleGraph.getModuleById(id)
+                        ?.transformResult
+                    )
+                      return null;
+                    const loaded = await ssrRuntime?.read(
+                      ssrDev.environment,
+                      id,
+                      hostWatches
+                    );
+                    if (!loaded?.current()) return null;
+                    // The equality check depends on these bytes through commit.
+                    hostChecks.push(loaded.current);
+                    return loaded.code;
+                  }
+                  // A file resolver can still be followed by a replacing loader.
+                  // Only join a module already scheduled in this Rollup graph.
+                  const info = this.getModuleInfo(id);
+                  // Rollup can publish an import resolution before exposing the
+                  // target's ModuleInfo. Its nonexternal edge also proves ownership.
+                  if (
+                    !info &&
+                    !Array.from(this.getModuleIds()).some((issuer) =>
+                      this.getModuleInfo(issuer)?.importedIdResolutions.some(
+                        (edge) => !edge.external && edge.id === id
+                      )
+                    )
+                  )
+                    return null;
+                  const code =
+                    info?.code ??
+                    (await this.load({ id, resolveDependencies: false })).code;
+                  if (config.build.watch && typeof code === "string")
+                    sharedSources.set(id, code);
+                  return code;
+                }
+              }),
+              resolveHostPackage: async (args) => {
+                // Rollup resolves from the importer. A child loader may have
+                // deliberately assigned a different resolveDir to its source.
+                if (
+                  normalizePath(args.resolveDir) !==
+                  normalizePath(dirname(args.importer))
+                )
+                  return;
+                const resolve = () =>
+                  resolveAuthoringSource(
+                    args.path,
+                    args.importer,
+                    {
+                      attributes: args.with,
+                      ...(args.kind === "require-call" && {
+                        custom: { "node-resolve": { isRequire: true } }
+                      })
+                    },
+                    true
+                  );
+                const selected = ssrDev
+                  ? await ssrDev.resolvePackage(
+                      args.path,
+                      args.importer,
+                      args.kind,
+                      resolve
+                    )
+                  : await resolve();
+                if (!selected) return;
+                if (selected.external)
+                  return consumer === "server"
+                    ? { path: selected.id, external: true as const }
+                    : undefined;
+                if (
+                  consumer === "client" &&
+                  config.command === "build" &&
+                  selected.id === "__vite-browser-external" &&
+                  "resolvedBy" in selected &&
+                  selected.resolvedBy === "vite:resolve" &&
+                  /^\.{1,2}[/\\]/.test(args.path)
+                ) {
+                  const module = await this.load({
+                    id: selected.id,
+                    resolveDependencies: false
+                  });
+                  // The production placeholder has a default object. A dev proxy
+                  // or a plugin replacement has different observable semantics.
+                  const body = module.ast?.body;
+                  if (
+                    body?.length === 1 &&
+                    body[0]?.type === "ExportDefaultDeclaration" &&
+                    body[0].declaration.type === "ObjectExpression" &&
+                    body[0].declaration.properties.length === 0
+                  )
+                    return { path: selected.id, empty: "default" as const };
+                }
+                if (selected.id.includes("\0"))
+                  throw new Error(
+                    `[mincho] Cannot evaluate virtual CSS dependency ${args.path} from ${args.importer}: ${selected.id}`
+                  );
+                const optimizer =
+                  this.environment?.mode === "dev"
+                    ? this.environment.depsOptimizer
+                    : undefined;
+                // A transport path can exist on disk after Vite canceled its generation.
+                // The scan normally returns source. Only a live entry can identify it otherwise.
+                const dep = viteOptimizerRequest(optimizer, selected.id);
+                if (
+                  optimizer?.isOptimizedDepFile(selected.id) &&
+                  (!dep?.published || !dep.source)
+                )
+                  return;
+                const path =
+                  dep?.source ?? normalizeStaticCssEvalFileId(selected.id);
+                if (
+                  !isAbsolute(path) ||
+                  !fs.statSync(path, { throwIfNoEntry: false })?.isFile()
+                )
+                  throw new Error(
+                    `[mincho] CSS dependency ${args.path} from ${args.importer} resolved to ${selected.id} without a physical source.`
+                  );
+                const suffix = !dep && selected.id.match(/[?#].*$/)?.[0];
+                return {
+                  path,
+                  ...(suffix && { suffix }),
+                  ...(selected.moduleSideEffects === false && {
+                    sideEffects: false
+                  })
+                };
+              }
+            }),
             plugins:
               cssSource || aliases.length > 0
                 ? [
@@ -3042,7 +3300,7 @@ function createMinchoViteEnvironmentPlugin(
             };
             pendingPackageScopeWatches.add(pendingPackageScope);
           }
-          for (const file of watchFiles) {
+          for (const file of new Set([...watchFiles, ...hostWatches])) {
             if (extractedCssFileFilter(file)) {
               continue;
             }
@@ -3287,6 +3545,11 @@ function createMinchoViteEnvironmentPlugin(
             } else {
               deleteLibraryCssContract(id);
               deleteLibraryCssContract(moduleInfo.originalPath);
+            }
+            if (config.build.watch) {
+              if (sharedSources.size)
+                publishedSharedSources.set(id, sharedSources);
+              else publishedSharedSources.delete(id);
             }
           };
 
@@ -4380,6 +4643,7 @@ function createMinchoViteEnvironmentPlugin(
       releaseAnalysis();
       observedProviderSources.clear();
       observedTransformInputs.clear();
+      publishedSharedSources.clear();
       ownerVersions.clear();
       ownerRequests.clear();
       runtimeOptimizations.clear();

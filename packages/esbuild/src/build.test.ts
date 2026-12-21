@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { buildWithMincho } from "./build.js";
 import { minchoEsbuildPlugins } from "./plugin.js";
 import {
@@ -23,6 +24,88 @@ import { runInNewContext } from "node:vm";
 import { TraceMap, originalPositionFor } from "@jridgewell/trace-mapping";
 import { build as nativeBuild, transform, type Plugin } from "esbuild";
 import MagicString from "magic-string";
+
+interface FixtureCssNode {
+  type: string;
+  name?: string;
+  selectors?: string[];
+  nodes?: FixtureCssNode[];
+  prop?: string;
+  value?: string;
+}
+
+// Resolve through the workspace's declared Vite dependency.
+const { parse: parseFixtureCss } = createRequire(
+  createRequire(resolve("package.json")).resolve("vite/package.json")
+)("postcss") as { parse: (css: string) => FixtureCssNode };
+
+function classDeclarationValues(cls: string, css: string, property: string) {
+  expect(cls).toMatch(/^[\w-]+$/);
+  const values: string[] = [];
+  let conditional = false;
+  function visit(node: FixtureCssNode, unconditional: boolean) {
+    if (node.type === "root") {
+      node.nodes?.forEach((child) => visit(child, unconditional));
+    } else if (node.type === "atrule") {
+      node.nodes?.forEach((child) =>
+        visit(child, unconditional && node.name?.toLowerCase() === "layer")
+      );
+    } else if (node.type === "rule") {
+      const matches = node.selectors?.includes(`.${cls}`);
+      for (const child of node.nodes ?? []) {
+        if (
+          matches &&
+          child.type === "decl" &&
+          child.prop === property &&
+          typeof child.value === "string"
+        ) {
+          if (unconditional) values.push(child.value);
+          else conditional = true;
+        }
+        visit(child, false);
+      }
+    }
+  }
+  visit(parseFixtureCss(css), true);
+  return conditional ? [] : values;
+}
+
+it("checks exact class declarations and values outside conditions", () => {
+  expect(
+    classDeclarationValues("chip", ".chip { color: blue; }", "color")
+  ).toEqual(["blue"]);
+  expect(
+    classDeclarationValues(
+      "chip",
+      "@layer base { .peer,.chip { color: blue; } }",
+      "color"
+    )
+  ).toEqual(["blue"]);
+  for (const css of [
+    ".scope .chip { color: blue; }",
+    "@media print { .chip { color: blue; } }",
+    ".chip { background-color: blue; }"
+  ]) {
+    expect(classDeclarationValues("chip", css, "color")).toEqual([]);
+  }
+  expect(
+    classDeclarationValues("chip", ".chip { color: blue red; }", "color")
+  ).toEqual(["blue red"]);
+  expect(
+    classDeclarationValues(
+      "chip",
+      ".chip { color: blue; color: red; }",
+      "color"
+    )
+  ).toEqual(["blue", "red"]);
+  expect(
+    classDeclarationValues(
+      "chip",
+      ".chip { --background-color: teal; }",
+      "background-color"
+    )
+  ).toEqual([]);
+});
 
 function actualPackageGraph() {
   beginDefineRulesRegistrySession();
@@ -265,6 +348,98 @@ describe("buildWithMincho transaction", () => {
       );
       expect(result.warnings).toEqual(expected.warnings);
     }
+  );
+
+  it.each(["direct", "wrapper"])(
+    "preserves native guarded require selection in an extracted package (%s)",
+    async (host) => {
+      const packageName = "optional-palette-proof";
+      const pkg = join("node_modules", packageName);
+      const source = (
+        load: string
+      ) => `const { style } = require("@vanilla-extract/css");
+        let color = "red"; ${load}
+        exports.make = () => style({color}); exports.marker = color;`;
+      const load = 'color = require("./optional.cjs").color;';
+      const root = await fixture({
+        [join(pkg, "package.json")]: JSON.stringify({
+          name: packageName,
+          main: "index.cjs"
+        }),
+        [join(pkg, "index.cjs")]: source(`try { ${load} } catch {}`),
+        "plain.ts": `export {marker} from "${packageName}";`,
+        "app.ts": `import {make, marker} from "${packageName}";
+          export const className = make(); export {marker};`
+      });
+      const options = {
+        absWorkingDir: root,
+        alias: { [packageName]: join(root, pkg, "index.cjs") },
+        entryPoints: ["app.ts"],
+        outdir: "out",
+        write: false,
+        bundle: true,
+        platform: "browser" as const,
+        format: "cjs" as const,
+        logLevel: "silent" as const
+      };
+      const mincho = { extractCalls: { [packageName]: ["make"] } };
+      const build = (plugins: Plugin[] = []) =>
+        host === "wrapper"
+          ? buildWithMincho({ ...options, mincho, plugins: () => plugins })
+          : nativeBuild({
+              ...options,
+              plugins: [...plugins, ...minchoEsbuildPlugins(mincho)]
+            });
+      const evaluate = (js: string) => {
+        const module = { exports: {} as { marker: string; className: string } };
+        runInNewContext(js, { module, exports: module.exports });
+        return module.exports;
+      };
+      const optional = join(root, pkg, "optional.cjs");
+      for (const expected of ["red", "blue"]) {
+        if (expected === "blue")
+          await fs.writeFile(optional, 'exports.color="blue"');
+        const stock = await nativeBuild({
+          ...options,
+          entryPoints: ["plain.ts"]
+        });
+        expect(evaluate(stock.outputFiles![0]!.text).marker).toBe(expected);
+        const result = await build();
+        const { marker, className } = evaluate(
+          result.outputFiles!.find((f) => f.path.endsWith(".js"))!.text
+        );
+        const css = result.outputFiles!.find((f) =>
+          f.path.endsWith(".css")
+        )!.text;
+        expect(marker).toBe(expected);
+        expect(
+          [...css.matchAll(/\.([^\s{]+)\s*\{\s*color:\s*([^;]+);\s*\}/g)].map(
+            (m) => [m[1], m[2]]
+          )
+        ).toContainEqual([className, expected]);
+        expect(classDeclarationValues(className, css, "color")).toEqual([
+          expected
+        ]);
+      }
+      await fs.unlink(optional);
+      await expect(
+        build([
+          {
+            name: "caller-resolver",
+            setup(b) {
+              b.onResolve({ filter: /^\.\/optional\.cjs$/ }, () => {
+                throw new Error("caller rejected the palette");
+              });
+            }
+          }
+        ])
+      ).rejects.toThrow("caller rejected the palette");
+      await fs.writeFile(join(root, pkg, "index.cjs"), source(load));
+      await expect(build()).rejects.toThrow(
+        /Could not resolve .*optional\.cjs/
+      );
+    },
+    30_000
   );
 
   it("leaves map parsing to esbuild when no prelude is required", async () => {
