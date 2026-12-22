@@ -59,12 +59,14 @@ export type ThemeUIStyleObject<TTheme = Theme> =
   ThemeUICSSObject<TTheme> | ((theme: TTheme) => ThemeUICSSObject<TTheme>);
 
 /** Scales keep the original arrays, named entries, and nested token groups. */
+type ScaleArray<T> = readonly (T | undefined)[];
+
 export interface ScaleDict<T> {
-  [name: string]: T | readonly T[] | ScaleDict<T> | undefined;
+  [name: string]: T | ScaleArray<T> | ScaleDict<T> | undefined;
   [index: number]: T;
 }
 
-export type Scale<T> = readonly T[] | ScaleDict<T>;
+export type Scale<T> = ScaleArray<T> | ScaleDict<T>;
 
 export type NestedScale<T> = Scale<T>;
 
@@ -184,7 +186,7 @@ type ThemeVariants<TTheme> = {
 /** Original theme structure; CSS values come from @mincho-js/csstype. */
 export interface Theme<TTheme = Record<never, never>>
   extends ThemeScales, ThemeVariants<Theme & TTheme> {
-  breakpoints?: readonly string[];
+  breakpoints?: readonly (string | undefined)[];
   mediaQueries?: Record<string, string>;
   config?: ThemeUIConfig;
   styles?: ThemeStyles<Theme & TTheme>;
