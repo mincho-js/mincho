@@ -1,15 +1,32 @@
 import { convertToCSSVar } from "../utils/string.js";
+import { createLiteralScanner } from "./css-literals.js";
 
 // == Interface ================================================================
 export function replaceCSSVar(input: string) {
+  if (!input.includes("$")) return input;
+  const literalEnd = createLiteralScanner(input);
   let parenLevel = 0;
   let isInVariable = false;
   const resultParts: string[] = [];
   const stack: CSSVarItem[] = [];
 
   for (let i = 0; i < input.length; i++) {
-    const char = input[i];
+    const end = literalEnd(i);
+    if (end > i) {
+      // A literal ends a bare name, but belongs to any enclosing fallback.
+      if (isInVariable && stack[stack.length - 1]?.fallbackPart === "") {
+        if (stack.length > 1) stackResolve(stack);
+        else resultParts.push(stackPop(stack));
+      }
+      isInVariable = false;
+      const literal = input.slice(i, end);
+      if (stack.length) stack[stack.length - 1].fallbackPart += literal;
+      else resultParts.push(literal);
+      i = end - 1;
+      continue;
+    }
 
+    const char = input[i];
     if (char === "$") {
       stack.push({
         varPart: "$",
