@@ -1,3 +1,4 @@
+import { executeModule } from "./testUtils/executeModule.js";
 import { posix, join } from "node:path";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,6 +33,33 @@ import {
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore This test runs as ESM; ignore import.meta for CJS declaration emission.
 const fixtureRequire = createRequire(import.meta.url);
+
+function expectClosedOwnerPhases(
+  code: string,
+  sidecar: [string, string],
+  helperId: string
+) {
+  const events: string[] = [];
+  function modules(phase: string) {
+    const system = {
+      css() {
+        expect(this).toBe(system);
+        events.push(phase + " css");
+        return "red";
+      }
+    };
+    const alias = () => {
+      events.push(phase + " alias");
+      return "ok";
+    };
+    return { "./factory.ts": { system }, [helperId]: { alias } };
+  }
+  const sheet = executeModule(sidecar[1], modules("build"));
+  expect(events).toEqual(["build css"]);
+  const app = executeModule(code, { ...modules("app"), [sidecar[0]]: sheet });
+  expect(app.color).toBe("red");
+  expect(events).toEqual(["build css", "app alias"]);
+}
 
 function fixture(
   files: Record<string, string | RuntimeModuleSource>,
@@ -926,6 +954,8 @@ describe("shared module graph", () => {
         expect(original.color).toBe(expected);
         expect(runtime.color).toBe(original.color);
         expect(sidecar[1].includes("system.css()")).toBe(extracted);
+        if (mode === "owned" && extracted)
+          expectClosedOwnerPhases(transformed!.code!, sidecar, "./helper.ts");
         if (mode === "owned" || mode === "conditional")
           expect(sidecar[1]).not.toContain("alias()");
       } finally {
@@ -2081,6 +2111,8 @@ describe("shared module graph", () => {
           expect(original.color).toBe(expected);
           expect(runtime.color).toBe(original.color);
           expect(result[1].includes("system.css")).toBe(extracted);
+          if (_name === "a closed function beside authoring")
+            expectClosedOwnerPhases(code, result, "./wrapper.ts");
         } finally {
           rmSync(root, { recursive: true, force: true });
         }

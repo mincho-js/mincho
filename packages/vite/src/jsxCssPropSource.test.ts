@@ -9,11 +9,13 @@ import {
   writeFile
 } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { runInNewContext } from "node:vm";
 import { dirname, resolve } from "node:path";
 import {
   build,
   createServer,
   normalizePath,
+  transformWithEsbuild,
   type HMRPayload,
   type Plugin,
   type Rollup
@@ -82,6 +84,50 @@ async function fixture(importSource = "test-preset") {
   };
 }
 
+async function loadJsxLibrary<T>(
+  outputs: readonly (Rollup.OutputChunk | Rollup.OutputAsset)[],
+  globals = {}
+): Promise<T> {
+  const chunk = outputs.find((item) => item.type === "chunk" && item.isEntry);
+  if (!chunk || chunk.type !== "chunk")
+    throw new Error("Missing library entry");
+  const module = { exports: {} as T };
+  const jsx = (type: string, props: object) => ({ type, props });
+  const { code } = await transformWithEsbuild(chunk.code, "entry.js", {
+    format: "cjs"
+  });
+  runInNewContext(
+    code,
+    Object.assign(globals, {
+      module,
+      exports: module.exports,
+      require(id: string) {
+        if (
+          outputs.some(
+            (item) =>
+              item.type === "asset" &&
+              id === "./" + item.fileName &&
+              id.endsWith(".css")
+          )
+        )
+          return {};
+        if (id === "@mincho-js/react/jsx-dev-runtime") return { jsxDEV: jsx };
+        if (id === "@mincho-js/react/jsx-runtime") return { jsx, jsxs: jsx };
+        throw new Error("Unexpected runtime import " + id);
+      }
+    })
+  );
+  return module.exports;
+}
+
+function classDeclarations(css: string, className: string) {
+  const tokens = new Set(className.split(/\s+/));
+  return [...css.matchAll(/\.([\w-]+)\s*\{([^{}]*)\}/g)]
+    .filter(([, name]) => tokens.has(name!))
+    .map(([, , rule]) => rule)
+    .join("\n");
+}
+
 it.each([
   [false, "none", false],
   [false, "noop", false],
@@ -102,7 +148,7 @@ it.each([
     await Promise.all([
       writeFile(
         entry,
-        'import { make } from "./preset.ts"; export const className = make({ color: "red" });' +
+        'import { make } from "./preset.ts"; export const className = make({ color: "red" }); export const initialized = globalThis.__minchoExistingBuildEffect;' +
           (synchronousValues
             ? 'import { rule } from "./rule.ts"; export const Box = () => <div css={rule} />;'
             : "")
@@ -200,14 +246,99 @@ it.each([
     expect(className).toBeDefined();
     expect(js).toContain(JSON.stringify(className));
     expect(js).not.toMatch(/className\s*=\s*make\(/);
-    expect(js.includes("__minchoExistingBuildEffect")).toBe(appendImport);
+    const events: string[] = [];
+    const runtime = await loadJsxLibrary<{
+      className: string;
+      initialized: boolean;
+      Box?: () => { props: { className: string } };
+    }>(outputs, {
+      get __minchoExistingBuildEffect() {
+        events.push("read");
+        return events.includes("write");
+      },
+      set __minchoExistingBuildEffect(value: boolean) {
+        expect(value).toBe(true);
+        events.push("write");
+      }
+    });
+    expect(events).toEqual(appendImport ? ["write", "read"] : ["read"]);
+    expect(runtime.className).toBe(className);
+    expect(runtime.initialized).toBe(appendImport);
     if (mode !== "none") expect(await readFile(calls, "utf8")).toBe("pre");
     if (synchronousValues) {
       const syncClass = /\.([\w-]+)\s*\{\s*color: green;/.exec(css)?.[1];
       expect(syncClass).toBeDefined();
       expect(js).toContain(JSON.stringify(syncClass));
+      expect(runtime.Box?.().props.className).toBe(syncClass);
       expect(css).not.toContain("color: blue;");
     }
+  }
+);
+
+it.each([
+  [
+    "provider reads application state",
+    "return style({color: globalThis.tone});",
+    "globalThis.tone = 'red';"
+  ],
+  [
+    "provider runs an effect",
+    "globalThis.record(); return style(rule);",
+    "globalThis.tone = 'red';"
+  ],
+  [
+    "eager module calls application code",
+    "return style(rule);",
+    "globalThis.record();"
+  ]
+] as const)(
+  "keeps the initialization-order diagnostic when the %s",
+  async (_, body, effect) => {
+    const options = await fixture();
+    const entry = resolve(options.root, "entry.ts");
+    const config = resolve(options.root, "babel.config.cjs");
+    await Promise.all([
+      writeFile(
+        entry,
+        'import {make} from "./preset.ts"; export const className = make({color: "red"});'
+      ),
+      writeFile(
+        resolve(options.root, "preset.ts"),
+        'import {style} from "@vanilla-extract/css"; export function make(rule) {' +
+          body +
+          "}"
+      ),
+      writeFile(resolve(options.root, "effects.js"), effect),
+      writeFile(
+        config,
+        `module.exports = {plugins: [({types: t}) => ({
+      pre(file) {
+        if (file.opts.filename === ${JSON.stringify(entry)})
+          file.ast.program.body.unshift(t.importDeclaration([], t.stringLiteral("./effects.js")));
+      }, visitor: {}
+    })]};`
+      )
+    ]);
+    await expect(
+      build({
+        ...options,
+        plugins: [
+          minchoVitePlugin({
+            jsxCssProp: false,
+            extractCalls: { "./preset.ts": ["make"] },
+            babel: { cwd: options.root, babelrc: false, configFile: config }
+          }),
+          vanillaExtractPlugin()
+        ],
+        build: {
+          write: false,
+          cssCodeSplit: true,
+          lib: { entry, formats: ["es"] }
+        }
+      })
+    ).rejects.toThrow(
+      /Cannot safely extract build-time provider .*make: unproven initialization order/
+    );
   }
 );
 
@@ -1390,10 +1521,18 @@ export const css = (rule) => nativeCss([first, second, rule]);`
         )
         .join("\n");
 
-      expect(css).toContain("background-color: #147aff");
-      expect(css).toContain("padding-left: 12px");
-      expect(css).toContain("padding-right: 12px");
-      if (jsxCssProp) expect(css).toContain("margin: 4px");
+      const entry = await loadJsxLibrary<{
+        className: string;
+        Button: () => { props: { className: string } };
+      }>(outputs);
+      const rules = classDeclarations(css, entry.className);
+      expect(rules).toContain("background-color: #147aff");
+      expect(rules).toContain("padding-left: 12px");
+      expect(rules).toContain("padding-right: 12px");
+      if (jsxCssProp)
+        expect(
+          classDeclarations(css, entry.Button().props.className)
+        ).toContain("margin: 4px");
       for (const output of outputs)
         if (output.type === "chunk")
           expect(output.code).not.toMatch(/\bdefineRules\s*\(/);
@@ -2053,10 +2192,20 @@ export const css = (rule) => nativeCss([first, second, rule]);`
     expect(css).toContain("background-color: #147aff");
     expect(css).toContain("border-radius: 4px");
     expect(css).toContain("border-radius: 0");
-    expect(exports.Static!().props.className).toBeTruthy();
+    const staticCss = classDeclarations(css, exports.Static!().props.className);
+    expect(staticCss).toContain("padding-left: 12px");
+    expect(staticCss).toContain("padding-right: 12px");
     const rounded = exports.Recipe!({ tone: "rounded" }).props.className;
     const square = exports.Recipe!({ tone: "square" }).props.className;
     expect(rounded).not.toBe(square);
+    for (const [selected, radius] of [
+      [rounded, "4px"],
+      [square, "0"]
+    ] as const) {
+      const rules = classDeclarations(css, selected);
+      expect(rules).toContain("background-color: #147aff");
+      expect(rules).toContain(`border-radius: ${radius};`);
+    }
     for (const render of [exports.Dynamic!, exports.DynamicArray!]) {
       expect(render({ active: true, tone: "rounded" }).props.className).toBe(
         `external ${rounded}`
@@ -2255,68 +2404,3 @@ it("resolves a registered authoring alias from its component importer", async ()
   expect(transitiveRequests).toContain(normalizePath(red));
   expect(transitiveRequests).not.toContain(normalizePath(entry));
 });
-
-it.each(["authored write", "configured call", "transformed write"] as const)(
-  "guards configured factory order for a %s",
-  async (mode) => {
-    const { root } = await fixture();
-    const entry = resolve(root, "entry.ts");
-    const config = resolve(root, "babel.config.cjs");
-    const effect = resolve(root, "effect.js");
-    await Promise.all([
-      writeFile(
-        entry,
-        (mode === "authored write" ? 'import "./effect.js";' : "") +
-          'import { make } from "./preset.ts"; export const className = make({ color: "red" });'
-      ),
-      writeFile(
-        resolve(root, "preset.ts"),
-        'import { style } from "@vanilla-extract/css"; export function make(rule) { return style(rule); }'
-      ),
-      writeFile(
-        effect,
-        mode === "configured call"
-          ? "globalThis.record();"
-          : "globalThis.ready = true;"
-      ),
-      writeFile(
-        config,
-        `module.exports = { plugins: [({ types: t }) => ({
-          pre(file) {
-            if (${mode !== "authored write"} && file.opts.filename === ${JSON.stringify(entry)})
-              file.ast.program.body.unshift(t.importDeclaration([], t.stringLiteral("./effect.js")));
-          },
-          visitor: {}
-        })] };`
-      )
-    ]);
-    await expect(
-      build({
-        root,
-        configFile: false,
-        logLevel: "silent",
-        plugins: [
-          minchoVitePlugin({
-            extractCalls: { "./preset.ts": ["make"] },
-            babel: { cwd: root, babelrc: false, configFile: config }
-          }),
-          {
-            name: "change-effect-after-source",
-            enforce: "post",
-            transform(code, id) {
-              if (id === effect && mode === "transformed write")
-                return code + "\nglobalThis.record();";
-            }
-          }
-        ],
-        build: {
-          write: false,
-          cssCodeSplit: true,
-          lib: { entry, formats: ["es"] }
-        }
-      })
-    ).rejects.toThrow(
-      /build-time provider .*make: unproven initialization order/
-    );
-  }
-);

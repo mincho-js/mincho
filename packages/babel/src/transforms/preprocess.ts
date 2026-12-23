@@ -44,6 +44,7 @@ export default function preprocess(
         : []
     ),
     cssFile: cssFilePath,
+    ...(file?.filename && { filename: file.filename }),
     nodes: [],
     bindings: [],
     ...(extractCalls ? { extractCalls } : {})

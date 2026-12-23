@@ -378,6 +378,25 @@ function trackedOwnerMembers(
   return role === "method" ? members.slice(0, -1) : members;
 }
 
+// Babel can mark a live ESM import nonconstant without a local write.
+// Only the two public identity helpers have a known raw method. Still
+// inspect every use of their receivers below, including aliases and writes.
+function isPublicRawImport(binding: Binding, members?: readonly string[]) {
+  const specifier = binding.path;
+  if (
+    members?.length !== 1 ||
+    members[0] !== "raw" ||
+    !isWriteFreeImportAlias(binding) ||
+    !specifier.isImportSpecifier() ||
+    !specifier.parentPath.isImportDeclaration() ||
+    specifier.parentPath.node.source.value !== "@mincho-js/css"
+  )
+    return false;
+  const imported = specifier.node.imported;
+  const name = t.isIdentifier(imported) ? imported.name : imported.value;
+  return name === "css" || name === "rules";
+}
+
 function namespaceMutation(
   binding: Binding,
   seen: NamespaceVisits = new Map(),
@@ -405,6 +424,7 @@ function namespaceMutation(
   if (
     !binding.constant &&
     !isStableNamedImport(binding) &&
+    !isPublicRawImport(binding, trackedMembers) &&
     (proof?.immutable || (!memberWritesOnly && independentDepth === 0))
   )
     return `Reassigned binding ${binding.identifier.name}`;

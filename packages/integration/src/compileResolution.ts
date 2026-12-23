@@ -45,6 +45,7 @@ type ResolverOptions = Pick<
   | "plugins"
   | "resolveHostPackage"
   | "resolveOnlyBundled"
+  | "scriptOptions"
   | "readFile"
   | "readFileBytes"
 > & {
@@ -146,6 +147,7 @@ export function compilationResolutionOptions(
       ...(options.externals ?? [])
     ],
     ...(options.define && { define: options.define }),
+    ...options.scriptOptions,
     alias: options.alias,
     loader: options.loader
   };
@@ -1674,7 +1676,10 @@ async function resolutionIdentity(
   };
 }
 
-export function createCompileResolutionObserver(options: ResolverOptions) {
+export function createCompileResolutionObserver(
+  options: ResolverOptions,
+  beforeNativeLoad?: (file: string) => Promise<void> | undefined
+) {
   const resolving = {};
   const records = new Map<
     string,
@@ -1765,6 +1770,9 @@ export function createCompileResolutionObserver(options: ResolverOptions) {
         )
           unknown = true;
         records.set(key, { request, result: identity });
+        // A native alias or package may first reveal its directory here.
+        // Sample it before the real edge continues into any source reader.
+        if (!identity.external) await beforeNativeLoad?.(identity.path);
         // Continue native resolution: ResolveResult does not carry all the
         // parser settings (such as dependency tsconfig JSX options).
         return undefined;

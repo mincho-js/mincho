@@ -73,6 +73,27 @@ it.each([
 );
 
 it.each([
+  ["holder?.label;", true],
+  ["holder?.[key()];", true],
+  ["null?.[holder.label];", false],
+  ["function read([{label} = input(holder)]){} read([]);", true],
+  ["function read([{label} = input(holder)]){} read([{label:0}]);", false],
+  ["function read({['k']:{label} = input(holder)}){} read({});", true],
+  ["function read({[key()]:{label} = input(holder)}){} read({});", true]
+])(
+  "tracks selected getter delivery through a factory frame: %s",
+  (statement, expected) => {
+    const source = `const style={color:"red"};
+    const make = target => ({get label(){target.color="blue";return 0}});
+    const holder = make(style);
+    function input(x){return x} function key(){return "label"}
+    ${statement}`;
+    expect(runInNewContext(source + ';style.color === "blue"')).toBe(expected);
+    expect(hasMutation(source)).toBe(expected);
+  }
+);
+
+it.each([
   ["{box: {shade} = palette(style)}", "{box: undefined}", "GB9"],
   ["[{shade} = palette(style)]", "[undefined]", "GB9"],
   ["[{shade} = palette(style)]", "[]", "GB9"],

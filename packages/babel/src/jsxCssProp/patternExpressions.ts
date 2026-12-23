@@ -18,6 +18,11 @@ export type PatternOwnReadOperation =
   | { readonly kind: "get"; readonly key: string | null }
   | { readonly kind: "rest" };
 export interface PatternSelectionEnvironment {
+  /** Reports the default selected for this pattern's exact source. */
+  readonly defaultSelection?: (
+    pattern: t.AssignmentPattern,
+    taken: boolean | undefined
+  ) => void;
   /** Existing host evidence for a direct, emitted, primitive import binding. */
   readonly canReadPrimitiveImport?: (binding: Binding) => boolean;
   /** Exact group relocation of iterator effects only, never indexed-value evidence. */
@@ -181,6 +186,7 @@ export function everyPatternExpression(
     {
       version: 0,
       bindingMayInvokeSetter,
+      defaultSelection: environment?.defaultSelection,
       lexicalRead: lexicalDefaultRead(pattern, local),
       primitiveKey: lexicalPrimitiveKey(
         pattern,
@@ -418,6 +424,12 @@ export function everyPatternNodeExpression(
     lexicalRead?: (node: t.Identifier) => boolean;
     primitiveKey?: (node: t.Identifier) => boolean;
     firstSpreads?: Map<t.ArrayExpression, number>;
+    defaultSelection?: (
+      pattern: t.AssignmentPattern,
+      selected: boolean | undefined
+    ) => void;
+    // Only a closed key evaluation that preserves delivery may supply a name.
+    closedKey?: (path: string) => string | undefined;
   } = { version: 0 }
 ): boolean {
   const version = effects.version;
@@ -476,6 +488,10 @@ export function everyPatternNodeExpression(
     const defaulted =
       t.isUnaryExpression(value, { operator: "void" }) ||
       (t.isIdentifier(value, { name: "undefined" }) && unboundUndefined);
+    effects.defaultSelection?.(
+      pattern,
+      defined ? false : defaulted ? true : undefined
+    );
     if (!defined) {
       if (!predicate(pattern.right, child("right"))) return false;
       if (!effectFreeDefault(pattern.right, effects.lexicalRead))
@@ -543,6 +559,7 @@ export function everyPatternNodeExpression(
         effects.version++; // CopyDataProperties may invoke getters.
         return visit(property.argument, `${key}.argument`);
       }
+      let provenKey: string | undefined;
       if (property.computed) {
         if (
           !t.isExpression(property.key) ||
@@ -551,14 +568,14 @@ export function everyPatternNodeExpression(
           return false;
         // The key's normal result being primitive is not enough. Its read and
         // evaluation must preserve the earlier own-read/absence evidence.
-        const inertKey = primitiveWithoutEffects(
-          property.key,
-          effects.primitiveKey
-        );
+        provenKey = effects.closedKey?.(child(`${key}.key`));
+        const inertKey =
+          provenKey !== undefined ||
+          primitiveWithoutEffects(property.key, effects.primitiveKey);
         if (environment.requireReplaySafety && !inertKey) return false;
         if (!inertKey) effects.version++;
       }
-      const member = staticMemberName(property);
+      const member = provenKey ?? staticMemberName(property);
       const inertOwnRead = freshRootOwnRead && effects.version === version;
       const selectedValue = select(member, inertOwnRead);
       if (

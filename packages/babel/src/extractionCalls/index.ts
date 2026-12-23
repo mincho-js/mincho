@@ -1,3 +1,4 @@
+import { inertStaticRequest, staticRequest } from "./flatProviderOrder.js";
 import { isExternalModule } from "../moduleGraph.js";
 import { createReplayAnalysis, type ReplayAnalysis } from "./replayAnalysis.js";
 import {
@@ -27,6 +28,7 @@ import {
   getModuleReference,
   isWriteFreeImportAlias,
   isStableNamedImport,
+  staticMemberName,
   type ModuleReference,
   type ExtractionReferenceRole
 } from "../commonjs/bindings.js";
@@ -954,11 +956,39 @@ function proveExtractionReference(
     t.CallExpression,
     NodePath<t.CallExpression>
   >();
+  // A separately imported initializer can change state closed over by a
+  // nested method without touching its receiver or its arguments.
+  let firstIndependentEffect = Infinity;
   let moduleOriginsComplete = true;
   let loaderStable = staticScope;
   program.traverse({
-    CallExpression(path) {
-      if (!isStaticCssEvalRequireCallExpression(path.node, path.scope)) return;
+    "CallExpression|OptionalCallExpression"(node) {
+      if (!node.isCallExpression() && !node.isOptionalCallExpression()) return;
+      const path: NodePath<t.CallExpression | t.OptionalCallExpression> = node;
+      if (
+        target?.kind === "import" &&
+        members.length > 1 &&
+        path.node.end != null &&
+        path.node.end < firstIndependentEffect
+      ) {
+        const invoked = moduleReference(path.get("callee"));
+        const id =
+          invoked?.kind === "import" &&
+          config?.resolvedSources?.import[invoked.source];
+        if (
+          id &&
+          (id !== selectedModule ||
+            invoked.members.length === 1 ||
+            invoked.members[0] !== target.members[0]) &&
+          isEagerProgramExecution(path)
+        )
+          firstIndependentEffect = path.node.end;
+      }
+      if (
+        !path.isCallExpression() ||
+        !isStaticCssEvalRequireCallExpression(path.node, path.scope)
+      )
+        return;
       // Resolving a constant specifier is not permission to move its read
       // before initialization. Prove its actual evaluation before granting
       // either source-backed or registered-loader provenance.
@@ -2203,36 +2233,78 @@ function proveExtractionReference(
       for (const [producer, name] of consumedImportCalls)
         if (!capturedOwnerCandidates.has(producer))
           return { ...reference, unsafe: `Reassigned binding ${name}` };
-      // A flat imported producer can observe state shared with any module.
+      // An imported producer can observe state shared with any module.
       // Its move crosses the owner's evaluation prefix even without a peer.
       const fn = call.getFunctionParent();
-      const flatProvider =
+      const importedProvider =
         reference.kind === "import" &&
-        reference.members.length === 1 &&
         call.node.extra?.minchoEvaluationOwner !== "build";
+      const flatProvider =
+        reference.kind === "import" && reference.members.length === 1;
+      const order = config?.flatProviderOrder;
+      const imported = reference.kind === "import" ? reference : undefined;
+      const name = imported?.members.join(".");
+      const provider =
+        imported && name && order?.providers[imported.source]?.[name];
       const activation =
-        flatProvider && fn ? eagerModuleInvocation(fn) : undefined;
+        importedProvider && fn ? eagerModuleInvocation(fn) : undefined;
+      // An initializer's arguments have finished by the time its body runs.
+      const position = activation ? activation.node.end : call.node.start;
+      const crossesInitializer =
+        position != null && firstIndependentEffect <= position;
       if (
-        reference.kind === "import" &&
-        flatProvider &&
+        importedProvider &&
+        (flatProvider || provider || crossesInitializer) &&
         (!fn || activation !== undefined)
       ) {
         if (activation === false)
           return { ...reference, unsafe: "Unproven module activation" };
-        const providerId = config?.resolvedSources?.import[reference.source];
-        const styleProvider =
-          providerId &&
-          config?.exportOrigins?.[providerId]?.styleProviders?.includes(
-            JSON.stringify(reference.members)
-          );
-        const literalInput = (source: string, kind: "import" | "require") => {
-          const id = config?.resolvedSources?.[kind][source];
+        const foreignRequest = (
+          statement: NodePath<t.Statement>,
+          all: boolean
+        ) => {
+          const request = staticRequest(statement.node);
+          const source = request?.source?.value;
+          if (!source || !request) return false;
+          if (source === imported?.source)
+            return (
+              all &&
+              provider === "literal-style" &&
+              !!name &&
+              !inertStaticRequest(request, [name])
+            );
+          if (t.isImportDeclaration(request)) {
+            // JSX lowering has already claimed this helper for the same sidecar.
+            const [slot] = request.specifiers;
+            const data = programScope.minchoData;
+            if (
+              request.specifiers.length === 1 &&
+              t.isImportSpecifier(slot) &&
+              t.isIdentifier(slot.imported) &&
+              (source === data.cssFile ||
+                (source === "@mincho-js/css" &&
+                  slot.imported.name === "css")) &&
+              data.imports.get(source + ":" + slot.imported.name)?.name ===
+                slot.local.name
+            )
+              return false;
+            if (!request.specifiers.length) all = true;
+          }
           return (
-            id &&
-            config?.exportOrigins?.[id]?.literalModule ===
-              (kind === "require" ? "cjs" : "esm")
+            (all || !!order?.importsChanged) &&
+            !inertStaticRequest(request, order?.inertImports[source])
           );
         };
+        const body = program.isProgram() ? program.get("body") : [];
+        const independent =
+          (flatProvider || provider) &&
+          (provider || order?.importsChanged) &&
+          body.some((statement) =>
+            foreignRequest(
+              statement,
+              provider === "build-only" || provider === "runtime-reader"
+            )
+          );
         const terminalOutput = (value: NodePath<t.Node>): boolean => {
           if (isSharedValue(value) === "proven") return true;
           if (value.isIdentifier()) {
@@ -2251,6 +2323,25 @@ function proveExtractionReference(
             isSharedValue(value) === "proven" ||
             (value.isCallExpression() && proveTerminalPublication(value))
           );
+        };
+        const namespacePrefix = (path: NodePath<t.Node | null | undefined>) => {
+          if (!path.isIdentifier()) return;
+          const binding = path.scope.getBinding(path.node.name);
+          if (!binding?.constant || !binding.path.isImportNamespaceSpecifier())
+            return;
+          const specifier = binding.path.parentPath;
+          if (
+            !specifier.isImportDeclaration() ||
+            specifier.node.importKind === "type" ||
+            specifier.node.importKind === "typeof" ||
+            specifier.node.phase ||
+            specifier.node.attributes?.length ||
+            specifier.node.assertions?.length
+          )
+            return;
+          const id =
+            config?.resolvedSources?.import[specifier.node.source.value];
+          return id ? config?.exportOrigins?.[id]?.prefixBindings : undefined;
         };
         const prefixBinding = (path: NodePath<t.Node>) => {
           if (!staticScope || !path.isIdentifier()) return;
@@ -2273,9 +2364,30 @@ function proveExtractionReference(
             if (id && member != null)
               return config?.exportOrigins?.[id]?.prefixBindings?.[member];
           }
+          if (
+            !binding.constant ||
+            !binding.path.isVariableDeclarator() ||
+            !initializedBefore(binding.path, path)
+          )
+            return;
+          const pattern = binding.path.node.id;
+          if (!t.isObjectPattern(pattern)) return;
+          const key = pattern.properties.find(
+            (p) => t.isObjectProperty(p) && p.value === binding.identifier
+          );
+          const name =
+            key && t.isObjectProperty(key) ? staticMemberName(key) : null;
+          if (name !== null)
+            return namespacePrefix(binding.path.get("init"))?.[name];
         };
         const requirements: EvaluationRequirements = {
           replay(value) {
+            if (
+              value.isCallExpression() &&
+              value.node.arguments.length === 0 &&
+              prefixBinding(value.get("callee")) === "inert-call"
+            )
+              return "proven";
             if (
               value.isCallExpression() &&
               (inertCapturedCalls.has(value.node) ||
@@ -2287,7 +2399,7 @@ function proveExtractionReference(
           },
           binding: (value) => {
             const kind = prefixBinding(value);
-            return kind === "primitive"
+            return kind === "primitive" || kind === "inert-call"
               ? "proven"
               : initializedProviderRead(value);
           },
@@ -2444,18 +2556,6 @@ function proveExtractionReference(
             const binding = path.scope.getBinding(id.node.name);
             const imported =
               init.isIdentifier() && init.scope.getBinding(init.node.name);
-            // The original loader stays in the app. Only a verified leaf
-            // can precede this independent, closed style publication.
-            if (
-              styleProvider &&
-              loaderStable &&
-              init.isCallExpression() &&
-              validatedModuleCalls.has(init.node) &&
-              t.isStringLiteral(init.node.arguments[0]) &&
-              literalInput(init.node.arguments[0].value, "require") &&
-              call.node.arguments.every(closedData)
-            )
-              return true;
             return (
               !!(
                 binding &&
@@ -2464,6 +2564,18 @@ function proveExtractionReference(
                 isWriteFreeImportAlias(imported)
               ) ||
               ordered(init) ||
+              (provider === "literal-style" &&
+                loaderStable &&
+                !!binding?.constant &&
+                init.isCallExpression() &&
+                t.isStringLiteral(init.node.arguments[0]) &&
+                getStaticCssEvalLiteralRequireImportPath(
+                  init.node,
+                  init.scope
+                ) === init.node.arguments[0].value &&
+                order!.inertRequires.includes(init.node.arguments[0].value) &&
+                call.node.arguments.every(closedData) &&
+                !body.some((statement) => foreignRequest(statement, true))) ||
               publishesPrefixLoader(init, binding)
             );
           }
@@ -2472,7 +2584,17 @@ function proveExtractionReference(
               id,
               (expression) =>
                 !expression.node || ordered(expression as NodePath<t.Node>),
-              init.node
+              init.node,
+              undefined,
+              {
+                nativeArrayIteration: true,
+                canReplayOwnRead: (source, operation) =>
+                  staticScope &&
+                  source === init.node &&
+                  operation.kind === "get" &&
+                  operation.key != null &&
+                  Object.hasOwn(namespacePrefix(init) ?? {}, operation.key)
+              }
             );
           if (ordered(init) && pattern()) return true;
           // Only the scheduler's terminal, plain destructured publication may
@@ -2517,41 +2639,8 @@ function proveExtractionReference(
             orderedProviderStatement(path, declarator, ordered)
           );
         };
-        // Repeating the selected plain ESM request adds no evaluation.
-        // Different phases or attributes can select a different module.
-        const providerSource = reference.source;
-        const publication = config?.configuredStyle;
-        const configuredEffect =
-          publication &&
-          staticScope &&
-          publication.source === providerSource &&
-          publication.name === reference.members[0] &&
-          publication.start === call.node.start &&
-          call.node.arguments.length === 1 &&
-          t.isObjectExpression(call.node.arguments[0]) &&
-          closedData(call.node.arguments[0])
-            ? publication.effect
-            : undefined;
-        const plainProvider =
-          styleProvider &&
-          program.isProgram() &&
-          program.node.body.every(
-            (s) =>
-              !t.isImportDeclaration(s) ||
-              s.source.value !== providerSource ||
-              (!s.phase && !s.attributes?.length && !s.assertions?.length)
-          );
         if (
-          (!!styleProvider &&
-            program.isProgram() &&
-            program.node.body.some(
-              (s) =>
-                t.isImportDeclaration(s) &&
-                s.specifiers.length === 0 &&
-                !(plainProvider && s.source.value === providerSource) &&
-                s.source.value !== configuredEffect &&
-                !literalInput(s.source.value, "import")
-            )) ||
+          independent ||
           !isUnconditionalModuleCall(
             candidate,
             candidate,
@@ -2569,11 +2658,12 @@ function proveExtractionReference(
                 requirements,
                 { before }
               )))
-        )
+        ) {
           return {
             ...reference,
             unsafe: "Unproven provider evaluation prefix"
           };
+        }
       }
     } finally {
       argumentConsumers.delete(candidate.node);
@@ -2608,19 +2698,25 @@ function proveExtractionReference(
     (reference.kind !== "local" && reference.members.includes(null))
   ) {
     if (
+      strict &&
+      intent === "invocation" &&
+      registration &&
       reference.kind === "import" &&
-      unsafe === "Unproven provider evaluation prefix"
+      isEagerProgramExecution(callee)
     ) {
-      const id = config?.resolvedSources?.import[reference.source];
-      if (
-        id &&
-        config?.exportOrigins?.[id]?.styleProviders?.includes(
-          JSON.stringify(reference.members)
-        )
-      )
+      const provider =
+        config?.flatProviderOrder?.providers[reference.source]?.[
+          registration.name
+        ];
+      if (provider === "build-only" || provider === "literal-style") {
+        const reason =
+          unsafe === "Unproven provider evaluation prefix"
+            ? "unproven initialization order"
+            : unsafe;
         throw callee.buildCodeFrameError(
-          `Cannot safely extract build-time provider ${reference.source}.${name}: unproven initialization order. Move the style call before application effects or into a CSS module.`
+          `Cannot safely extract build-time provider ${reference.source}.${registration.name}: ${reason}. Move the style call before application effects or into a CSS module.`
         );
+      }
     }
     if (reference.kind === "require" && strict)
       throw callee.buildCodeFrameError(

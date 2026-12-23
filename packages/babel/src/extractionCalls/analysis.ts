@@ -1,3 +1,8 @@
+import {
+  prepareFlatProviderOrder,
+  staticRequest
+} from "./flatProviderOrder.js";
+import { proveProviderPrefix } from "./providerPrefix.js";
 import { closedData } from "./capturedAuthoringOwner.js";
 import { hasDynamicScope } from "../optimizations/dynamicScope.js";
 import { createHash } from "node:crypto";
@@ -13,7 +18,6 @@ import {
   isExternalModule as isExternal,
   parseModuleProgram as parseProgram,
   exportedName,
-  type RuntimeModuleSource,
   type SourceModule as Module,
   type ModuleGraphFlow,
   type ModuleTarget as Target
@@ -26,11 +30,12 @@ import {
   staticMemberName
 } from "../commonjs/bindings.js";
 import { isIgnoredExtractionCall } from "../transforms/extractionPublication.js";
-import { isEagerProgramExecution, isProvablyUnexecuted } from "./evaluation.js";
 import {
-  commonJsDataPublications,
-  commonJsExports
-} from "../commonjs/modules.js";
+  isEagerProgramExecution,
+  isProvablyUnexecuted,
+  proveEvaluationOrder
+} from "./evaluation.js";
+import { commonJsExports } from "../commonjs/modules.js";
 import { isObjectPrototypeSetter } from "../staticCssEval/propertySelection.js";
 import { getStaticCssEvalLiteralRequireImportPath } from "../staticCssEval/cjsBindings.js";
 import {
@@ -1017,115 +1022,6 @@ function isSkippedOptionalArgument(path: NodePath<t.Node>): boolean {
   return false;
 }
 
-// A data export alone does not prove that loading the module is inert.
-// Use the runtime graph's verified bytes, never a fallback authoring AST.
-function literalModule(module: Module | undefined) {
-  if (!module?.runtimeSource) return;
-  const { program } = module;
-  const { body, interpreter } = program.node;
-  if (interpreter) return;
-  if (
-    body.every(
-      (s) =>
-        t.isEmptyStatement(s) ||
-        (t.isExportNamedDeclaration(s) &&
-          !s.source &&
-          (!s.declaration
-            ? !s.specifiers.length
-            : t.isVariableDeclaration(s.declaration, { kind: "const" }) &&
-              s.declaration.declarations.every(
-                ({ id, init }) => t.isIdentifier(id) && init && closedData(init)
-              )))
-    )
-  )
-    return "esm";
-  const writes = commonJsDataPublications(program);
-  if (
-    writes.size &&
-    body.every(
-      (s) =>
-        t.isEmptyStatement(s) ||
-        (t.isExpressionStatement(s) &&
-          t.isAssignmentExpression(s.expression) &&
-          writes.has(s.expression.right) &&
-          closedData(s.expression.right))
-    )
-  )
-    return "cjs";
-}
-
-// Like a literal style, this write has no dependencies on application
-// bindings. It stays in the application exactly once, even for a setter.
-function applicationDataWrite(module: Module | undefined) {
-  if (!module?.runtimeSource) return false;
-  const { body, interpreter, directives } = module.program.node;
-  const [statement] = body;
-  if (
-    interpreter ||
-    directives.length ||
-    body.length !== 1 ||
-    !t.isExpressionStatement(statement)
-  )
-    return false;
-  const value = statement.expression;
-  return (
-    t.isAssignmentExpression(value, { operator: "=" }) &&
-    t.isMemberExpression(value.left, { computed: false }) &&
-    t.isIdentifier(value.left.object, { name: "globalThis" }) &&
-    t.isIdentifier(value.left.property) &&
-    (t.isBooleanLiteral(value.right) ||
-      t.isStringLiteral(value.right) ||
-      t.isNumericLiteral(value.right) ||
-      t.isNullLiteral(value.right))
-  );
-}
-
-function initializedPrefixBindings(
-  program: NodePath<t.Program>,
-  demanded: ReadonlySet<string>
-) {
-  const bindings: Record<string, "primitive"> = Object.create(null);
-  if (hasDynamicScope(program)) return bindings;
-  // Literal const exports are initialized before the importer only when
-  // evaluation of the module cannot call back into it or close a cycle.
-  const leaf = program.node.body.every((statement) => {
-    const decl = t.isExportNamedDeclaration(statement)
-      ? statement.declaration
-      : statement;
-    return (
-      t.isEmptyStatement(decl) ||
-      t.isFunctionDeclaration(decl) ||
-      (t.isVariableDeclaration(decl, { kind: "const" }) &&
-        decl.declarations.every(
-          (d) =>
-            t.isIdentifier(d.id) &&
-            d.init &&
-            (t.isFunctionExpression(d.init) ||
-              t.isArrowFunctionExpression(d.init) ||
-              closedData(d.init))
-        ))
-    );
-  });
-  for (const statement of program.get("body")) {
-    if (!statement.isExportNamedDeclaration()) continue;
-    const declaration = statement.get("declaration");
-    const decl = declaration.node;
-    if (leaf && t.isVariableDeclaration(decl, { kind: "const" }))
-      for (const { id, init } of decl.declarations)
-        if (
-          t.isIdentifier(id) &&
-          demanded.has(id.name) &&
-          (t.isStringLiteral(init) ||
-            t.isNumericLiteral(init) ||
-            t.isBooleanLiteral(init) ||
-            t.isNullLiteral(init))
-        )
-          bindings[id.name] = "primitive";
-  }
-  return bindings;
-}
-
-/** One graph walk, driven by synchronous Node I/O or asynchronous bundler I/O. */
 /** Inspect only real ESM slots. A forwarded binding needs its own issuer's
  * selected module. Do not follow an expression or infer the returned object. */
 function exportedBindings(program: NodePath<t.Program>) {
@@ -1226,6 +1122,66 @@ function exportedBindings(program: NodePath<t.Program>) {
   return slots;
 }
 
+function initializedPrefixBindings(
+  program: NodePath<t.Program>,
+  inert: Readonly<Record<string, "call" | "construct">> | undefined,
+  demanded: ReadonlySet<string>
+) {
+  const bindings: Record<string, "primitive" | "inert-call"> =
+    Object.create(null);
+  if (hasDynamicScope(program)) return bindings;
+  // Literal const exports are initialized before the importer only when
+  // evaluation of the module cannot call back into it or close a cycle.
+  const leaf = program.node.body.every((statement) => {
+    const decl = t.isExportNamedDeclaration(statement)
+      ? statement.declaration
+      : statement;
+    return (
+      t.isEmptyStatement(decl) ||
+      t.isFunctionDeclaration(decl) ||
+      (t.isVariableDeclaration(decl, { kind: "const" }) &&
+        decl.declarations.every(
+          (d) =>
+            t.isIdentifier(d.id) &&
+            d.init &&
+            (t.isFunctionExpression(d.init) ||
+              t.isArrowFunctionExpression(d.init) ||
+              closedData(d.init))
+        ))
+    );
+  });
+  for (const statement of program.get("body")) {
+    if (!statement.isExportNamedDeclaration()) continue;
+    const declaration = statement.get("declaration");
+    const decl = declaration.node;
+    if (
+      declaration.isFunctionDeclaration() &&
+      declaration.node.id &&
+      demanded.has(declaration.node.id.name) &&
+      program.scope.getOwnBinding(declaration.node.id.name)?.constant &&
+      inert?.[JSON.stringify([declaration.node.id.name])] === "call" &&
+      proveEvaluationOrder(declaration.get("body"), {
+        binding: () => "unknown",
+        replay: () => "unknown"
+      }) === "proven"
+    )
+      bindings[declaration.node.id.name] = "inert-call";
+    if (leaf && t.isVariableDeclaration(decl, { kind: "const" }))
+      for (const { id, init } of decl.declarations)
+        if (
+          t.isIdentifier(id) &&
+          demanded.has(id.name) &&
+          (t.isStringLiteral(init) ||
+            t.isNumericLiteral(init) ||
+            t.isBooleanLiteral(init) ||
+            t.isNullLiteral(init))
+        )
+          bindings[id.name] = "primitive";
+  }
+  return bindings;
+}
+
+/** One graph walk, driven by synchronous Node I/O or asynchronous bundler I/O. */
 export function* analyzeExtractCalls(
   options: ExtractCallsAnalysisOptions,
   selectedPrefixProgram: (module: Module) => NodePath<t.Program> | undefined = (
@@ -1256,6 +1212,13 @@ export function* analyzeExtractCalls(
         : options.parserPlugins;
     return parseProgram(id, source, jsx, options.parserCache, parserPlugins);
   };
+  const authoringGraph = createModuleGraph({
+    onResolveBinding(module, binding) {
+      if (module.id === options.filename)
+        registrationBindings?.add(binding.identifier.name);
+    },
+    parse: parseDependencyProgram
+  });
   const {
     dependencies,
     combinedIntrinsicSnapshot,
@@ -1263,16 +1226,9 @@ export function* analyzeExtractCalls(
     resolveImport,
     load,
     bindingTarget,
-    authoringCallContract,
     valueTarget,
     resolveExport
-  } = createModuleGraph({
-    onResolveBinding(module, binding) {
-      if (module.id === options.filename)
-        registrationBindings?.add(binding.identifier.name);
-    },
-    parse: parseDependencyProgram
-  });
+  } = authoringGraph;
   // Consumer origins describe the values that run after host transforms.
   // Registered implementations and sidecar dependencies retain the authoring
   // graph; sharing its ASTs here would confuse two different module surfaces.
@@ -1749,6 +1705,7 @@ export function* analyzeExtractCalls(
       import: Record<string, string>;
       require: Record<string, string>;
     } = { import: Object.create(null), require: Object.create(null) };
+    const localImportSources = new Set<string>();
     const liveImportDeclarations: NodePath<t.ImportDeclaration>[] = [];
     const registeredReceiverPaths = new Map<string, string[][]>();
     const owner = {
@@ -1868,6 +1825,7 @@ export function* analyzeExtractCalls(
       if (runtimeId) liveImportDeclarations.push(statement);
 
       const names = id ? localTargets.get(id) : undefined;
+      if (names) localImportSources.add(source);
 
       if (names)
         imports[source] = [
@@ -2027,25 +1985,63 @@ export function* analyzeExtractCalls(
       );
     }
 
+    const staticSources = new Set(
+      owner.program.node.body.flatMap((statement) => {
+        const source = staticRequest(statement)?.source?.value;
+        return source ? [source] : [];
+      })
+    );
+    const importedCandidates = new Map<string, Set<string>>();
+    const flatCandidates = new Map<string, Set<string>>();
+    const pendingLoads = new Set<string>();
+    const literalLoads = new Set<string>();
     let lastEagerProviderCall = -1;
     const consumedPaths = new Map<string, string[][]>();
     if (hasTargets)
       owner.program.traverse({
         CallExpression(path) {
-          const start = path.node.start;
           if (
-            start == null ||
-            start <= lastEagerProviderCall ||
-            !isEagerProgramExecution(path) ||
-            isIgnoredExtractionCall(path)
-          )
+            !path.getFunctionParent() &&
+            path.parentPath.isVariableDeclarator() &&
+            path.parentPath.parentPath.parentPath?.isProgram() &&
+            t.isStringLiteral(path.node.arguments[0])
+          ) {
+            const source = getStaticCssEvalLiteralRequireImportPath(
+              path.node,
+              path.scope
+            );
+            if (source) pendingLoads.add(source);
+          }
+          const start = path.node.start;
+          if (!isEagerProgramExecution(path) || isIgnoredExtractionCall(path))
             return;
           const target = registeredCallee(path.get("callee"));
           if (
             target?.kind === "import" &&
             resolvedSources.import[target.source]
-          )
-            lastEagerProviderCall = start;
+          ) {
+            if (start != null)
+              lastEagerProviderCall = Math.max(lastEagerProviderCall, start);
+            const name = target.members[0];
+            if (staticSources.size > 1) {
+              const names =
+                importedCandidates.get(target.source) ?? new Set<string>();
+              names.add(target.members.join("."));
+              importedCandidates.set(target.source, names);
+            }
+            if (
+              target.members.length === 1 &&
+              name &&
+              localImportSources.has(target.source)
+            ) {
+              const names =
+                flatCandidates.get(target.source) ?? new Set<string>();
+              names.add(name);
+              for (const load of pendingLoads) literalLoads.add(load);
+              pendingLoads.clear();
+              flatCandidates.set(target.source, names);
+            }
+          }
         },
         "ReferencedIdentifier|MemberExpression"(path: NodePath<t.Node>) {
           const reference = getModuleReference(path);
@@ -2100,25 +2096,48 @@ export function* analyzeExtractCalls(
           !declaration.node.attributes?.length &&
           !declaration.node.assertions?.length;
         for (const specifier of declaration.node.specifiers) {
-          if (!t.isImportSpecifier(specifier)) continue;
           const binding = declaration.scope.getBinding(specifier.local.name);
-          if (!binding || !isWriteFreeImportAlias(binding)) continue;
-          const name = exportedName(specifier.imported);
+          if (!binding) continue;
           if (
             lastEagerProviderCall >= 0 &&
             plainImport &&
             !declaration.node.phase &&
-            binding.referencePaths.some(
-              (reference) =>
-                reference.node.end != null &&
-                reference.node.end <= lastEagerProviderCall &&
-                isEagerProgramExecution(reference)
-            )
+            (t.isImportNamespaceSpecifier(specifier) ||
+              isWriteFreeImportAlias(binding))
           ) {
-            const names = prefixNames.get(id) ?? new Set<string>();
-            names.add(name);
-            prefixNames.set(id, names);
+            for (const reference of binding.referencePaths) {
+              if (
+                reference.node.end == null ||
+                reference.node.end > lastEagerProviderCall ||
+                !isEagerProgramExecution(reference)
+              )
+                continue;
+              const names = prefixNames.get(id) ?? new Set<string>();
+              if (t.isImportSpecifier(specifier))
+                names.add(exportedName(specifier.imported));
+              else if (
+                t.isImportNamespaceSpecifier(specifier) &&
+                reference.key === "init" &&
+                reference.parentPath?.isVariableDeclarator() &&
+                t.isObjectPattern(reference.parentPath.node.id)
+              ) {
+                for (const property of reference.parentPath.node.id
+                  .properties) {
+                  const key = t.isObjectProperty(property)
+                    ? staticMemberName(property)
+                    : null;
+                  if (key != null) names.add(key);
+                }
+              }
+              if (names.size) prefixNames.set(id, names);
+            }
           }
+          if (
+            !t.isImportSpecifier(specifier) ||
+            !isWriteFreeImportAlias(binding)
+          )
+            continue;
+          const name = exportedName(specifier.imported);
           const renderCx =
             hasCssAttribute &&
             name === "cx" &&
@@ -2146,9 +2165,7 @@ export function* analyzeExtractCalls(
         exports: Record<string, string>;
         esModule: boolean;
         stableNamedBindings?: readonly string[];
-        literalModule?: "esm" | "cjs";
-        styleProviders?: readonly string[];
-        prefixBindings?: Readonly<Record<string, "primitive">>;
+        prefixBindings?: Readonly<Record<string, "primitive" | "inert-call">>;
         unknownExports?: readonly string[];
         unknownContents?: readonly string[];
         inertInvocations?: Readonly<Record<string, "call" | "construct">>;
@@ -2170,33 +2187,6 @@ export function* analyzeExtractCalls(
       string,
       ReturnType<typeof exportedBindings>
     >();
-    // This bounded proof needs only the executable factory and SDK bytes.
-    // Do not grant general object provenance to an incomplete runtime graph.
-    function* selectedSource(
-      id: string
-    ): ModuleGraphFlow<RuntimeModuleSource | undefined> {
-      const observed = consumerGraph.modules.get(id)?.runtimeSource;
-      if (observed) return observed;
-      const view = yield {
-        kind: "load",
-        id,
-        purpose: "consumer-runtime",
-        runtimeOnly: true,
-        registrationOrder: true
-      };
-      if (
-        view &&
-        typeof view === "object" &&
-        "source" in view &&
-        view.version &&
-        createHash("sha256").update(view.source).digest("hex") ===
-          view.sourceHash
-      ) {
-        for (const file of view.watchFiles) dependencies.add(file);
-        return view;
-      }
-    }
-
     function* stableImport(
       id: string,
       name: string,
@@ -2245,7 +2235,6 @@ export function* analyzeExtractCalls(
       );
       return !!next && (yield* stableImport(next, slot.name, seen));
     }
-    let passthrough: { id: string; name: string } | undefined;
     for (const id of new Set([
       ...Object.values(resolvedSources.import),
       ...Object.values(resolvedSources.require)
@@ -2262,76 +2251,6 @@ export function* analyzeExtractCalls(
         id,
         receiverPaths
       );
-      const literal =
-        lastEagerProviderCall >= 0
-          ? literalModule(consumerGraph.modules.get(id))
-          : undefined;
-      const styleProviders: string[] = [];
-      const implementation = modules.get(id);
-      const names = localTargets.get(id);
-      if (implementation && names && lastEagerProviderCall >= 0) {
-        const [sdk, factory] = implementation.program.node.body;
-        if (
-          implementation.program.node.body.length === 2 &&
-          t.isImportDeclaration(sdk) &&
-          !sdk.phase &&
-          !sdk.attributes?.length &&
-          !sdk.assertions?.length &&
-          sdk.specifiers.length === 1 &&
-          t.isExportNamedDeclaration(factory) &&
-          (t.isFunctionDeclaration(factory.declaration) ||
-            (t.isVariableDeclaration(factory.declaration, { kind: "const" }) &&
-              factory.declaration.declarations.length === 1))
-        ) {
-          for (const name of names) {
-            const target: Target | null = yield* resolveExport(
-              implementation,
-              name,
-              new Set()
-            );
-            if (
-              !target ||
-              "external" in target ||
-              target.module !== implementation
-            )
-              continue;
-            const contract = yield* authoringCallContract(target);
-            if (
-              contract?.terminal !== "style" ||
-              (yield* consumerGraph.resolveImport(id, sdk.source.value)) !==
-                contract.endpoint.id
-            )
-              continue;
-            const selected = yield* selectedSource(id);
-            if (!selected) continue;
-            try {
-              if (
-                !t.isNodesEquivalent(
-                  parseDependencyProgram(id, selected.source).node,
-                  implementation.program.node
-                )
-              )
-                continue;
-            } catch {
-              // An unsupported host dialect gives no initialization proof.
-              continue;
-            }
-            const endpoint = yield* selectedSource(contract.endpoint.id);
-            if (endpoint?.sourceHash === contract.endpoint.sourceHash) {
-              styleProviders.push(JSON.stringify([name]));
-              if (
-                options.configuredEntryImport &&
-                localTargets.size === 1 &&
-                names.size === 1 &&
-                contract.parameterCount === 1 &&
-                contract.arguments[0]?.kind === "parameter" &&
-                contract.arguments[0].index === 0
-              )
-                passthrough = { id, name };
-            }
-          }
-        }
-      }
       const demanded = liveImports.get(id);
       const requested = prefixNames.get(id);
       const selected = requested && consumerGraph.modules.get(id);
@@ -2339,15 +2258,17 @@ export function* analyzeExtractCalls(
       const prefixBindings =
         requested &&
         prefixProgram &&
-        initializedPrefixBindings(prefixProgram, requested);
+        initializedPrefixBindings(
+          prefixProgram,
+          origins.inertInvocations,
+          requested
+        );
       const stableNamedBindings: string[] = [];
       for (const name of demanded ?? []) {
         if (yield* stableImport(id, name)) stableNamedBindings.push(name);
       }
       stableNamedBindings.sort();
       if (
-        literal ||
-        styleProviders.length ||
         Object.keys(origins.exports).length ||
         (prefixBindings && Object.keys(prefixBindings).length) ||
         stableNamedBindings.length ||
@@ -2358,90 +2279,31 @@ export function* analyzeExtractCalls(
       )
         exportOrigins[id] = {
           ...origins,
-          ...(literal && { literalModule: literal }),
-          ...(styleProviders.length && { styleProviders }),
           ...(stableNamedBindings.length && { stableNamedBindings }),
           ...(prefixBindings &&
             Object.keys(prefixBindings).length > 0 && { prefixBindings })
         };
     }
 
-    // Only this direct call with a closed rule is independent of the
-    // hook's write. No other effect or statement acquires order authority.
-    const configuredPublication = () => {
-      const effect = options.configuredEntryImport;
-      if (!passthrough || !effect) return;
-      const statements = owner.program.get("body");
-      const first = statements.find((s) => !s.isImportDeclaration());
-      if (!first?.isExportNamedDeclaration()) return;
-      const declaration = first.get("declaration");
-      if (
-        !declaration.isVariableDeclaration({ kind: "const" }) ||
-        declaration.node.declarations.length !== 1
-      )
-        return;
-      const [item] = declaration.get("declarations");
-      const call = item?.get("init");
-      if (
-        !call?.isCallExpression() ||
-        call.node.start == null ||
-        !t.isIdentifier(item?.node.id) ||
-        call.node.arguments.length !== 1 ||
-        !t.isObjectExpression(call.node.arguments[0]) ||
-        !closedData(call.node.arguments[0]) ||
-        isIgnoredExtractionCall(call)
-      )
-        return;
-      const callee = call.get("callee");
-      const binding =
-        callee.isIdentifier() && callee.scope.getBinding(callee.node.name);
-      const ref = registeredCallee(callee);
-      if (
-        !binding ||
-        !binding.path.isImportSpecifier() ||
-        binding.referencePaths.length !== 1 ||
-        ref?.kind !== "import" ||
-        ref.members.length !== 1 ||
-        ref.members[0] !== passthrough.name ||
-        resolvedSources.import[ref.source] !== passthrough.id ||
-        effect === ref.source
-      )
-        return;
-      for (const { node } of statements) {
-        if (
-          t.isExportAllDeclaration(node) ||
-          (t.isExportNamedDeclaration(node) && node.source)
-        )
-          return;
-        if (!t.isImportDeclaration(node)) continue;
-        if (
-          node.phase ||
-          node.attributes?.length ||
-          node.assertions?.length ||
-          node.importKind === "type"
-        )
-          return;
-        const source = node.source.value;
-        if (source === ref.source) continue;
-        const id = resolvedSources.import[source];
-        if (!id) return;
-        if (source === effect) {
-          if (
-            node !== statements[0]?.node ||
-            node.specifiers.length ||
-            !applicationDataWrite(consumerGraph.modules.get(id))
-          )
-            return;
-        } else if (exportOrigins[id]?.literalModule !== "esm") return;
-      }
-      return {
-        source: ref.source,
-        name: passthrough.name,
-        effect,
-        start: call.node.start
-      };
-    };
-    const configuredStyle = configuredPublication();
+    const flatProviderOrder = yield* prepareFlatProviderOrder(
+      owner,
+      flatCandidates,
+      importedCandidates,
+      literalLoads,
+      options.importsChanged === true,
+      options.providerRoot,
+      authoringGraph,
+      consumerGraph,
+      parseDependencyProgram
+    );
+    const providerPrefix =
+      options.providerRoot &&
+      (yield* proveProviderPrefix(
+        owner,
+        imports,
+        options.providerRoot === "closed",
+        authoringGraph
+      ));
 
     // Both graphs have finished all requests. Earlier per-export snapshots
     // would miss a mutation discovered while resolving a later dependency.
@@ -2495,13 +2357,13 @@ export function* analyzeExtractCalls(
       localBindings: [...localBindings].sort(),
       requires,
       resolvedSources,
+      ...(providerPrefix && { providerPrefix }),
+      ...(flatProviderOrder && { flatProviderOrder }),
       exportOrigins,
-      ...(configuredStyle && { configuredStyle }),
       fingerprint: hasTargets
         ? JSON.stringify([
             // Identical source can resolve imports differently for each owner.
             fingerprintModuleId(owner.id),
-            ...(configuredStyle ? [["configured-style", configuredStyle]] : []),
             // Sidecar names are portable artifacts, not internal graph cache
             // keys. Keep absolute source identities and observation revisions
             // in the private snapshots; only semantic authority belongs here.
@@ -2520,6 +2382,20 @@ export function* analyzeExtractCalls(
               "prototype-absence-intrinsics",
               arrayMapIntrinsics.prototypeAbsenceIntact
             ],
+            ...(providerPrefix ? [providerPrefix] : []),
+            ...(flatProviderOrder
+              ? [
+                  {
+                    ...flatProviderOrder,
+                    ...(flatProviderOrder.importedStyle && {
+                      importedStyle: {
+                        rule: flatProviderOrder.importedStyle.rule,
+                        endpoint: flatProviderOrder.importedStyle.endpoint
+                      }
+                    })
+                  }
+                ]
+              : []),
             config,
             [...localTargets]
               .map(([id, names]) => [
@@ -2539,8 +2415,6 @@ export function* analyzeExtractCalls(
                   {
                     exports,
                     esModule,
-                    literalModule,
-                    styleProviders,
                     stableNamedBindings,
                     prefixBindings,
                     unknownExports,
@@ -2571,10 +2445,6 @@ export function* analyzeExtractCalls(
                       ];
                     })
                     .sort(),
-                  ...(styleProviders
-                    ? [["styleProviders", styleProviders]]
-                    : []),
-                  ...(literalModule ? [["literalModule", literalModule]] : []),
                   ...(prefixBindings
                     ? [
                         [
@@ -2683,7 +2553,7 @@ export function* analyzeExtractCalls(
   } catch (error) {
     throw new ExtractCallsError(
       `${registration}: ${error instanceof Error ? error.message : String(error)}`,
-      dependencies,
+      new Set([...dependencies, ...consumerGraph.dependencies]),
       { cause: error }
     );
   }

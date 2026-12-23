@@ -1,3 +1,4 @@
+import { internalResolveExtractCallsFile } from "@mincho-js/babel";
 import {
   hasNativeCssIntrinsicEffects,
   hasValidatedPatternIntrinsicEffects
@@ -162,6 +163,7 @@ async function transformWithInputs(
     options.inputSourceMap,
     options.commonJsToEsm,
     babel,
+    provider ? "selected-provider/v1" : "selected-files/v1",
     consumerRuntimeSource ? "consumer-runtime/v2" : undefined,
     process.env.NODE_ENV,
     process.env.BABEL_ENV
@@ -300,6 +302,8 @@ async function transformWithInputs(
         true
       );
 
+      for (const { file, digest } of result.ruleFiles ?? [])
+        runtimeInputs.set(file, digest);
       const files = [
         options.filename,
         ...(result.staticCssEval?.dependencyFiles ?? []),
@@ -349,6 +353,15 @@ async function transformWithInputs(
       };
     },
     async (snapshot) => {
+      for (const { source, file } of snapshot.result.ruleFiles ?? [])
+        if (
+          internalResolveExtractCallsFile(
+            options.filename,
+            source,
+            "import"
+          ) !== file
+        )
+          return false;
       const { observations, witnesses } = snapshot;
       const fresh = new Map<string, StaticCssEvalLoadedSource>();
       const changed = new Set<string>();

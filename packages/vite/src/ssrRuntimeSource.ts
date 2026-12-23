@@ -16,6 +16,12 @@ import { extractedSidecarIdPrefix } from "./cssState.js";
 interface NativeRequest {
   url: string;
   load?: LoadObservation;
+  retry?: EnvironmentModuleNode;
+  imports?: {
+    owner: EnvironmentModuleNode;
+    sidecar: EnvironmentModuleNode;
+    receipt: { code: string; current: () => boolean };
+  };
 }
 
 interface LoadObservation {
@@ -35,14 +41,31 @@ interface Attempt {
   generation: number;
   hmr: number;
   capture?: Capture;
+  probe?: TransformRequest;
+}
+
+interface TransformRequest {
+  input: string;
+  supersededNode?: EnvironmentModuleNode;
+  started?: { node: EnvironmentModuleNode; attempt: Attempt };
+  finishProbe?: (failed: boolean) => void;
+}
+
+interface Delivery {
+  generation: number;
+  hmr: number;
+  readers: WeakSet<object>;
 }
 
 interface Capture {
+  input: string;
+  revision: number;
   source: string;
   marker?: string;
   result?: TransformResult;
   publishedCode?: string;
   dependencies: Set<EnvironmentModuleNode>;
+  edges: EnvironmentModuleNode[];
   inputs: ReadonlySet<string>;
   possibleWatches: string[];
 }
@@ -75,24 +98,19 @@ function observeWatchChanges(
   native: AsyncLocalStorage<NativeRequest>
 ) {
   const graph = env.moduleGraph;
-  const updateModuleInfo = graph.updateModuleInfo;
-  graph.updateModuleInfo = function (node, ...args) {
-    const load = native.getStore()?.load;
-    // Vite's timestamp check protects the cached result, but import analysis
-    // writes watch edges earlier. Let the old caller finish without replacing
-    // the newer request's edges or reporting any pruned imports.
-    if (load?.superseded && load.node === node)
-      return Promise.resolve(undefined);
-    return updateModuleInfo.call(this, node, ...args);
-  };
-
   let active = 0;
   const changes = {
     revision: 0,
     files: new Map<string, number>(),
-    record(file: string) {
+    // Standalone transforms aren't inside duringRequest. Keep the last
+    // notification for graph-owned inputs without retaining retired nodes.
+    revisions: new WeakMap<EnvironmentModuleNode, number>(),
+    record(file: string, beforeGraphUpdate = false) {
+      const revision = ++changes.revision;
+      for (const node of graph.getModulesByFile(file) ?? [])
+        changes.revisions.set(node, revision);
       // Import analysis may not have created a node for this file yet.
-      if (active) changes.files.set(file, ++changes.revision);
+      if (active && !beforeGraphUpdate) changes.files.set(file, revision);
     }
   };
   const onFileChange = graph.onFileChange;
@@ -156,6 +174,8 @@ function observeWatchChanges(
           throw error;
         // Vite has released the failed pending request. Retry through the
         // host once, including load, so the new watch set belongs to it.
+        const request = native.getStore();
+        if (request) request.retry = error.node;
         return transform.call(this, url);
       }
     });
@@ -191,11 +211,13 @@ function publishedSource(
       const end = result.code.lastIndexOf(trailer);
       if (
         end < 0 ||
+        (capture.result &&
+          result.code.slice(0, end) !== capture.publishedCode) ||
         !result.code.endsWith(capture.marker, end) ||
         !/^[A-Za-z0-9+/]+=*\n$/.test(result.code.slice(end + trailer.length))
       )
         return;
-    }
+    } else if (capture.result) return;
   }
   capture.result = result;
   capture.publishedCode = result.code;
@@ -217,11 +239,21 @@ export function createSsrRuntimeSourceObserver() {
   const requestLoad = new AsyncLocalStorage<{
     observation?: LoadObservation;
   }>();
+  const requestTransform = new AsyncLocalStorage<TransformRequest>();
   const attempts = new WeakMap<EnvironmentModuleNode, Attempt>();
+  const prepared = new WeakSet<EnvironmentModuleNode>();
+  const delivered = new WeakMap<TransformResult, Delivery>();
   const transforms = new WeakMap<
     object,
-    { attempt: Attempt; load: LoadObservation }
+    { attempt: Attempt; load: LoadObservation; input: string }
   >();
+
+  // Keep the committed watch edges visible to onFileChange while a direct
+  // transform is pending, but don't let readers consume that publication.
+  function readable(node: EnvironmentModuleNode) {
+    const attempt = attempts.get(node);
+    return attempt?.probe ? undefined : attempt;
+  }
 
   const serverOnly: Plugin["applyToEnvironment"] = (environment) =>
     environment.config.consumer === "server";
@@ -231,14 +263,99 @@ export function createSsrRuntimeSourceObserver() {
     applyToEnvironment: serverOnly,
     perEnvironmentWatchChangeDuringDev: true,
     watchChange(file, { event }) {
-      // Vite routes only updates through moduleGraph.onFileChange.
-      if (event !== "update" && this.environment.mode === "dev")
-        changes.get(this.environment)?.record(normalizePath(file));
+      // Updates reach onFileChange after watchChange has settled.
+      if (this.environment.mode === "dev")
+        changes
+          .get(this.environment)
+          ?.record(normalizePath(file), event === "update");
     },
     configureServer(server) {
       for (const env of Object.values(server.environments)) {
         if (env.config.consumer !== "server") continue;
         changes.set(env, observeWatchChanges(env, attempts, native));
+        // Vite 7 passes the invocation's options object to fetchModule.
+        // The hot channel identifies the runner that owns its evaluated
+        // modules. A standalone fetch has no such client.
+        const clients = new WeakMap<object, object>();
+        env.hot.on(
+          "vite:invoke",
+          (payload: { name?: string; data?: unknown[] }, client) => {
+            if (payload?.name !== "fetchModule") return;
+            const options = payload.data?.[2];
+            if (options && typeof options === "object")
+              clients.set(options, client);
+          }
+        );
+        const fetch = env.fetchModule;
+        env.fetchModule = async function (url, importer, options) {
+          let result = await fetch.call(this, url, importer, options);
+          const client = options && clients.get(options);
+          if (!client) return result;
+          const node =
+            "id" in result
+              ? env.moduleGraph.getModuleById(result.id)
+              : env.moduleGraph.urlToModuleMap.get(url);
+          const current = node?.transformResult;
+          if (!node || !current) return result;
+          // Soft invalidation can republish the same forwarding transform.
+          // Its evaluated imports still belong to the earlier generation.
+          const generation = node.lastInvalidationTimestamp;
+          const hmr = node.lastHMRTimestamp;
+          let delivery = delivered.get(current);
+          if (delivery?.generation !== generation || delivery.hmr !== hmr) {
+            delivery = { generation, hmr, readers: new WeakSet() };
+            delivered.set(current, delivery);
+          }
+          if (delivery.readers.has(client)) return result;
+
+          // A warm transform can still be new to this runner. Verify the
+          // actual publication, including a replacement warmed after the
+          // sidecar read, before overriding Vite's evaluated-cache hit.
+          if ("cache" in result && prepared.has(node) && node.id) {
+            const attempt = readable(node);
+            const capture = attempt?.capture;
+            if (
+              attempt?.environment !== env ||
+              !capture ||
+              capture.dependencies !== node.importedModules ||
+              publishedSource(capture, current, node.id) === undefined
+            )
+              throw new Error(
+                "[mincho] Cannot verify published CSS dependency " + node.id
+              );
+            result = await fetch.call(this, url, importer, {
+              ...options,
+              cached: false
+            });
+            if (
+              !("id" in result) ||
+              result.id !== node.id ||
+              node.transformResult !== current ||
+              node.lastInvalidationTimestamp !== generation ||
+              node.lastHMRTimestamp !== hmr ||
+              readable(node) !== attempt ||
+              capture.dependencies !== node.importedModules ||
+              result.code !== current.code
+            )
+              throw new Error(
+                "[mincho] SSR publication changed during fetch of " + url
+              );
+            result = { ...result, invalidate: true };
+          }
+          if ("id" in result && result.code === current.code)
+            delivery.readers.add(client);
+          return result;
+        };
+        // Vite 7 commits import and watch edges before checking whether the
+        // request can publish its result. A displaced load still owes its
+        // caller transformed JS, but cannot replace the live node's edges.
+        const graph = env.moduleGraph;
+        const updateModuleInfo = graph.updateModuleInfo;
+        graph.updateModuleInfo = function (...args) {
+          if (requestTransform.getStore()?.supersededNode === args[0])
+            return Promise.resolve(undefined);
+          return updateModuleInfo.apply(this, args);
+        };
         const container = env.pluginContainer;
         const load = container.load;
         container.load = function (id) {
@@ -255,6 +372,27 @@ export function createSsrRuntimeSourceObserver() {
               )
                 pending.delete(id);
               throw error;
+            }
+          });
+        };
+        const transform = container.transform;
+        container.transform = function (...args) {
+          const request: TransformRequest = { input: args[0] };
+          return requestTransform.run(request, async () => {
+            try {
+              const result = await transform.apply(this, args);
+              request.finishProbe?.(false);
+              return result;
+            } catch (error) {
+              request.finishProbe?.(true);
+              // A later hook failed before publication. Only this invocation
+              // can release its attempt for a retry in the same generation.
+              const started = request.started;
+              if (started && attempts.get(started.node) === started.attempt)
+                attempts.delete(started.node);
+              throw error;
+            } finally {
+              request.supersededNode = undefined;
             }
           });
         };
@@ -307,13 +445,17 @@ export function createSsrRuntimeSourceObserver() {
     },
     transform: {
       order: "pre",
-      handler(_source, id) {
+      handler(source, id) {
         const env = this.environment;
         if (env.mode !== "dev") return;
         const own = native.getStore()?.load;
+        const request = requestTransform.getStore();
         // A superseded transform can still run, but cannot publish. Leave
         // the live request and its capture intact in either completion order.
-        if (own?.superseded && own.node?.id === id) return;
+        if (own?.superseded && own.node?.id === id) {
+          if (request) request.supersededNode = own.node;
+          return;
+        }
         const loads = pendingLoads.get(env);
         const load = loads?.get(id);
         loads?.delete(id);
@@ -323,6 +465,57 @@ export function createSsrRuntimeSourceObserver() {
         const generation = node.lastInvalidationTimestamp;
         const hmr = node.lastHMRTimestamp;
         const attempt = { environment: env, generation, hmr };
+        const capture = prior?.capture;
+        const result = node.transformResult;
+        const events = changes.get(env);
+        if (
+          request &&
+          !load &&
+          !native.getStore() &&
+          prior &&
+          !prior.probe &&
+          prior.environment === env &&
+          prior.generation === generation &&
+          prior.hmr === hmr &&
+          capture &&
+          capture.input === request.input &&
+          result &&
+          capture.result === result &&
+          events &&
+          publishedSource(capture, result, id) !== undefined
+        ) {
+          // A successful direct transform can change graph ownership even
+          // when Vite keeps the same result and the input bytes match.
+          const code = result.code;
+          const unchanged = (edge: EnvironmentModuleNode) =>
+            (events.revisions.get(edge) ?? 0) <= capture.revision;
+          prior.probe = request;
+          request.finishProbe = (failed) => {
+            if (attempts.get(node) !== prior || prior.probe !== request) return;
+            prior.probe = undefined;
+            if (
+              failed &&
+              !loads?.has(id) &&
+              env.moduleGraph.getModuleById(id) === node &&
+              node.transformResult === result &&
+              result.code === code &&
+              node.lastInvalidationTimestamp === generation &&
+              node.lastHMRTimestamp === hmr &&
+              node.importedModules === capture.dependencies &&
+              node.importedModules.size === capture.edges.length &&
+              unchanged(node) &&
+              capture.edges.every(
+                (edge) => node.importedModules.has(edge) && unchanged(edge)
+              ) &&
+              addedImports(this)?.every((file) =>
+                capture.inputs.has(normalizePath(file))
+              )
+            )
+              return;
+            attempts.set(node, attempt);
+          };
+          return;
+        }
         attempts.set(node, attempt);
         // A direct or overlapping invocation can replace graph watch edges
         // without publishing a replacement for the cached transform result.
@@ -332,8 +525,14 @@ export function createSsrRuntimeSourceObserver() {
           (load.generation === undefined || load === own) &&
           !node.transformResult &&
           !(prior?.generation === generation && prior.hmr === hmr)
-        )
-          transforms.set(this, { attempt, load });
+        ) {
+          if (request) request.started = { node, attempt };
+          transforms.set(this, {
+            attempt,
+            load,
+            input: request?.input ?? source
+          });
+        }
       }
     }
   };
@@ -420,9 +619,12 @@ export function createSsrRuntimeSourceObserver() {
           ? `\n/* mincho-ssr-generation:${randomUUID()} */`
           : undefined;
         attempt.capture = {
+          input: started.input,
+          revision: load.revision,
           source,
           marker,
           dependencies: node.importedModules,
+          edges: [...node.importedModules],
           inputs,
           possibleWatches
         };
@@ -433,7 +635,12 @@ export function createSsrRuntimeSourceObserver() {
     }
   };
 
-  async function read(env: DevEnvironment, id: string, watches: Set<string>) {
+  async function read(
+    env: DevEnvironment,
+    id: string,
+    watches: Set<string>,
+    purpose: "runtime" | "sidecar" | "imports" = "runtime"
+  ) {
     const graph = env.moduleGraph;
     const node =
       graph.getModuleById(id) ?? (await graph.ensureEntryFromUrl(id));
@@ -442,7 +649,7 @@ export function createSsrRuntimeSourceObserver() {
     const hmr = node.lastHMRTimestamp;
     const result =
       node.transformResult ?? (await env.transformRequest(node.url));
-    const issued = attempts.get(node);
+    const issued = readable(node);
     const root = issued?.capture;
     if (
       !result ||
@@ -461,6 +668,21 @@ export function createSsrRuntimeSourceObserver() {
       return;
     const source = publishedSource(root, result, id);
     if (source === undefined) return;
+    if (purpose === "imports") {
+      // The running issuer already selected its bindings. Refreshing a child
+      // can clear the issuer's transform while its sidecar is loading. Reject
+      // a new transform or graph, and check the selected child's bytes separately.
+      return {
+        code: source,
+        current: () =>
+          graph.getModuleById(id) === node &&
+          readable(node) === issued &&
+          issued.capture === root &&
+          node.importedModules === root.dependencies &&
+          (!node.transformResult || node.transformResult === result) &&
+          publishedSource(root, result, id) !== undefined
+      };
+    }
     const seen = new Set<EnvironmentModuleNode>();
     const checks: (() => boolean)[] = [];
     const pending = [node];
@@ -470,18 +692,31 @@ export function createSsrRuntimeSourceObserver() {
       seen.add(child);
       if (child.file) watches.add(child.file);
       pending.push(...child.importedModules);
-      const attempt = attempts.get(child);
+      const attempt = readable(child);
       const cached = child.transformResult;
       const dependencies = child.importedModules;
       const invalidation = child.lastInvalidationTimestamp;
       const hmrTimestamp = child.lastHMRTimestamp;
       const capture = attempt?.capture;
+      // A cold descendant has no bytes to authenticate yet. Its first
+      // publication gets its own receipt when the sidecar reads that edge.
+      // Still reject an intervening invalidation or replacement of the node.
+      if (purpose === "sidecar" && !cached && child.id) {
+        const childId = child.id;
+        checks.push(
+          () =>
+            graph.getModuleById(childId) === child &&
+            child.lastInvalidationTimestamp === invalidation &&
+            child.lastHMRTimestamp === hmrTimestamp
+        );
+        continue;
+      }
       checks.push(
         () =>
           child.lastInvalidationTimestamp === invalidation &&
           child.lastHMRTimestamp === hmrTimestamp &&
           child.transformResult === cached &&
-          attempts.get(child) === attempt &&
+          readable(child) === attempt &&
           attempt?.capture === capture &&
           child.importedModules === dependencies
       );
@@ -509,11 +744,40 @@ export function createSsrRuntimeSourceObserver() {
         if (capture.possibleWatches.some((file) => !owned.has(file))) return;
       }
     }
+    if (purpose === "sidecar" && (generation || hmr)) prepared.add(node);
     return {
       code: source,
       current: () =>
         graph.getModuleById(id) === node && checks.every((check) => check())
     };
+  }
+
+  // A stale watch retries the sidecar inside the same native request.
+  // The runner is still executing the original owner, even if its cached
+  // transform was cleared. Never carry its selection to another request.
+  async function ownerImports(
+    env: DevEnvironment,
+    owner: EnvironmentModuleNode,
+    sidecar: EnvironmentModuleNode | undefined,
+    watches: Set<string>
+  ) {
+    const request = native.getStore();
+    if (request?.retry && request.imports) {
+      const saved = request.imports;
+      if (
+        request.retry === sidecar &&
+        saved.sidecar === sidecar &&
+        saved.owner === owner &&
+        owner.importedModules.has(sidecar)
+      )
+        return saved.receipt;
+      return;
+    }
+    if (!owner.id || !owner.transformResult) return;
+    const receipt = await read(env, owner.id, watches, "imports");
+    if (request && receipt && sidecar && owner.importedModules.has(sidecar))
+      request.imports = { owner, sidecar, receipt };
+    return receipt;
   }
 
   function observedWatchlessLoad(context: Rollup.PluginContext, owner: Plugin) {
@@ -530,5 +794,12 @@ export function createSsrRuntimeSourceObserver() {
     load.possibleWatches = [];
   }
 
-  return { input, terminal, issuers, observedWatchlessLoad, read };
+  return {
+    input,
+    terminal,
+    issuers,
+    observedWatchlessLoad,
+    read,
+    ownerImports
+  };
 }

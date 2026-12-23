@@ -129,6 +129,24 @@ barrel, so use component/group subpaths for selective loading. The installed
 consumer checks record that limitation and verify subpath CSS and dependency
 order. Small libraries can use the fixed single-stylesheet contract above.
 
+In a CJS-only client library, Rollup turns a retained static import of an
+external package into a `require` call. For CSS evaluation, Mincho checks that
+stock production Vite and browser esbuild resolve that call to the same file
+from every output directory. A package's `browser` condition can take
+precedence over its top-level `require` condition. Bundled imports keep the
+producer's selection.
+
+This check covers unchanged bare package specifiers, flat output layouts and
+JavaScript files containing only named literal data exports such as
+`exports.tone = "green"` or `export const tone = "green"`. It assumes the
+same package installation at build and consumption time. Vite's default
+watcher ignores changes inside `node_modules`.
+
+One stylesheet cannot represent different runtime values. When the bundlers
+disagree or the build mixes ESM and CJS, Mincho leaves CSS evaluation on the
+original import path. Use a common data export or bundle the dependency in
+these cases, and when using custom resolution or output paths.
+
 ## Package dependency analysis
 
 `libraryCss.analysis` accepts `"auto"` (the default), `"worker"` or `"inline"`.

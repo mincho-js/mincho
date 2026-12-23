@@ -71,6 +71,8 @@ export function createReplayAnalysis(scope: NodePath["scope"]) {
     requireReplaySafety: true
   };
   let skipped: ReadonlySet<t.AssignmentPattern> | undefined;
+  const defaults = () =>
+    (skipped ??= collectSkippedPatternDefaults(program, environment));
   const results = new WeakMap<t.Node, CallResultProof | null>();
   function artifactResult(
     call: NodePath<t.CallExpression | t.OptionalCallExpression>
@@ -126,6 +128,7 @@ export function createReplayAnalysis(scope: NodePath["scope"]) {
           environment.standardPrototypeAbsence &&
           extra?.standardPrototypeAbsence !== false,
         prototypeMutationKeys: environment.prototypeMutationKeys,
+        defaultSelection: extra?.defaultSelection,
         canReplayIteration: extra?.canReplayIteration,
         canReplayOwnRead: (source, operation) =>
           (source === selected &&
@@ -137,8 +140,7 @@ export function createReplayAnalysis(scope: NodePath["scope"]) {
     },
     skippedDefaults: {
       has(pattern: t.AssignmentPattern) {
-        skipped ??= collectSkippedPatternDefaults(program, environment);
-        return skipped.has(pattern);
+        return defaults().has(pattern);
       }
     }
   };

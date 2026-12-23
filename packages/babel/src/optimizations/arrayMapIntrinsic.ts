@@ -1,3 +1,4 @@
+import { closedPatternKey } from "../staticCssEval/closedLocalReturn.js";
 import { branchEvaluationFacts } from "../extractionCalls/evaluation.js";
 import {
   collectRuntimeSourceEvidence,
@@ -289,7 +290,10 @@ function safeRoot(
 }
 
 /** Pattern properties perform Get without a MemberExpression in the AST. */
-function hasProtectedPatternRead(path: NodePath<t.ObjectPattern>): boolean {
+function hasProtectedPatternRead(
+  path: NodePath<t.ObjectPattern>,
+  evidence: RuntimeSourceEvidence
+): boolean {
   return (
     isRuntimeSourceReference(path) &&
     path.get("properties").some((property) => {
@@ -305,10 +309,18 @@ function hasProtectedPatternRead(path: NodePath<t.ObjectPattern>): boolean {
         )
       )
         return false;
+      const keyPath = property.get("key") as NodePath<t.Node>;
+      const callee = keyPath.isCallExpression()
+        ? keyPath.get("callee")
+        : undefined;
       const key =
         !property.node.computed && t.isIdentifier(property.node.key)
           ? property.node.key.name
-          : literalKey(property.get("key") as NodePath<t.Node>);
+          : (literalKey(keyPath) ??
+            (callee?.isIdentifier() &&
+            !evidence.mayHaveUnmodeledShadow(callee.scope, callee.node.name)
+              ? closedPatternKey(keyPath)
+              : undefined));
       return (
         key === undefined ||
         [
@@ -353,7 +365,7 @@ function observeArrayMapMutation(
   let observed = false;
   program.traverse({
     ObjectPattern(path) {
-      if (!observed && hasProtectedPatternRead(path)) observed = true;
+      if (!observed && hasProtectedPatternRead(path, evidence)) observed = true;
     },
     ThisExpression(path) {
       if (
@@ -919,7 +931,7 @@ function observeFreshPatternRealm(
       : unexecutedPatternObservations(program, evidence, shared);
   program.traverse({
     ObjectPattern(path) {
-      if (hasProtectedPatternRead(path)) revoke();
+      if (hasProtectedPatternRead(path, evidence)) revoke();
     },
     enter(path) {
       if (skipped.has(path.node) || branches.excludesChild(path)) path.skip();

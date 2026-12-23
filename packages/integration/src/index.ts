@@ -1,4 +1,5 @@
 export { PreparationGraph as internalPreparationGraph } from "./preparationGraph.js";
+export { localGraphResolver as internalLocalGraphResolver } from "./compileResolution.js";
 export {
   internalCanBypassJsxRuntimeGuards,
   internalHasExplicitJsxRuntimeImport,
@@ -35,6 +36,7 @@ export {
 } from "./babel.js";
 export {
   compile,
+  literalData as internalLiteralData,
   currentPackageInfo as internalGetCurrentPackageInfo
 } from "./compile.js";
 export {

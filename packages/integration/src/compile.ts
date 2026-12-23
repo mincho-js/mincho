@@ -54,6 +54,7 @@ import {
 } from "@babel/core";
 import {
   minchoStyledComponentPlugin,
+  internalVerifyRuleInput,
   internalIsRuntimeSourceReference
 } from "@mincho-js/babel";
 import { addFileScope } from "@vanilla-extract/integration";
@@ -73,6 +74,7 @@ import { AsyncResource } from "node:async_hooks";
 import {
   basename,
   dirname,
+  extname,
   isAbsolute,
   join,
   relative,
@@ -84,6 +86,8 @@ import { effectiveLoader, isScriptLoader } from "./scriptLoaders.js";
 import { internalStripStaticCssEvalRequestQuery } from "./staticCssEvalUtils.js";
 
 export interface CompileOptions {
+  /** @internal The sidecar may replay only these verified host reads. */
+  ruleInputs?: import("./babel.js").BabelTransformResult["ruleInputs"];
   /** @internal Environment-owned compilation cache and native asset replay. */
   cache?: CompilationCache;
   cacheBridge?: CompileCacheBridge;
@@ -99,20 +103,47 @@ export interface CompileOptions {
   loader?: BuildOptions["loader"];
   alias?: BuildOptions["alias"];
   define?: BuildOptions["define"];
+  /** @internal Parser settings of the esbuild application consuming this script. */
+  scriptOptions?: Pick<
+    BuildOptions,
+    | "preserveSymlinks"
+    | "nodePaths"
+    | "resolveExtensions"
+    | "jsx"
+    | "jsxFactory"
+    | "jsxFragment"
+    | "jsxImportSource"
+    | "jsxDev"
+    | "jsxSideEffects"
+    | "tsconfig"
+    | "tsconfigRaw"
+  >;
   /** @internal Host-owned literal replacements that require an injected binding. */
   defineSource?: string;
-  /** @internal Only bundled SSR importers use application resolution. */
-  resolveOnlyBundled?: boolean;
+  /** @internal Only bundled SSR importers use application resolution.
+   * "build" also confines application defines to the bundled role. */
+  resolveOnlyBundled?: boolean | "build";
+  /** @internal Resolve application scripts from their real issuer, including relative imports. */
+  resolveApplicationImports?: boolean | "files";
   /** @internal Source of a bundled module in the current host graph. */
   readBundledSource?: (id: string) => Promise<string | null>;
   /** @internal Application resolution for a package import and its file-backed descendants. */
   resolveHostPackage?: (
     args: OnResolveArgs,
-    possibleBrowserDisable?: boolean
+    possibleBrowserDisable?: boolean,
+    publishedIssuer?: string
   ) => Promise<
-    | { path: string; suffix?: string; sideEffects?: boolean }
+    | {
+        path: string;
+        suffix?: string;
+        sideEffects?: boolean;
+        nativeJsx?: boolean;
+        /** Published ESM for a retained application data dependency. */
+        readSource?: () => Promise<string>;
+      }
     | { nativeRequireError: Message }
-    | { path: string; external: true }
+    | { runtimeExternal: string }
+    | { path: string; external: true; requireTarget?: string }
     | {
         path: string;
         empty: "native" | "default";
@@ -529,18 +560,81 @@ function physicalSourcePath(filePath: string): string {
 const bundledNamespace = "mincho-ssr-bundled";
 const emptyNamespace = "mincho-host-empty";
 
-function inertPackageModule(source: string, allowCommonJs = false) {
+/** @internal Parser and core ASTs share Babel's runtime node contract. */
+export function literalData(value: unknown, objects: boolean): boolean {
+  if (!t.isNode(value)) return false;
+  return (
+    t.isStringLiteral(value) ||
+    (t.isTemplateLiteral(value) && !value.expressions.length) ||
+    t.isNumericLiteral(value) ||
+    (t.isUnaryExpression(value) &&
+      (value.operator === "-" || value.operator === "+") &&
+      t.isNumericLiteral(value.argument) &&
+      Number.isFinite(value.argument.value)) ||
+    t.isBooleanLiteral(value) ||
+    t.isNullLiteral(value) ||
+    (objects &&
+      t.isArrayExpression(value) &&
+      value.elements.every((element) => literalData(element, true))) ||
+    (t.isObjectExpression(value) &&
+      value.properties.every(
+        (field) =>
+          objects &&
+          t.isObjectProperty(field) &&
+          !field.computed &&
+          ((t.isIdentifier(field.key) && field.key.name !== "__proto__") ||
+            (t.isStringLiteral(field.key) && field.key.value !== "__proto__") ||
+            t.isNumericLiteral(field.key)) &&
+          literalData(field.value, true)
+      ))
+  );
+}
+
+function isInstalledPath(path: string) {
+  return path.split(sep).includes("node_modules");
+}
+
+function inertPackageModule(
+  source: string,
+  allowCommonJs = false,
+  published?: "js" | "ts" | "package"
+) {
   let ast;
   try {
     ast = parseSync(source, {
       babelrc: false,
       configFile: false,
-      sourceType: "unambiguous"
+      sourceType: "unambiguous",
+      ...(published === "ts" && { parserOpts: { plugins: ["typescript"] } })
     });
   } catch {
     return false;
   }
-  return (
+  const fileData = published === "js" || published === "ts";
+  const locals = new Set<string>();
+  // Only earlier const objects verified by literalData can supply an own
+  // property. The module check excludes intervening writes and calls.
+  const objects = new Map<string, t.ObjectExpression>();
+  function readsOwnData(value: t.Expression | null | undefined) {
+    if (
+      !t.isMemberExpression(value, { computed: false }) ||
+      !t.isIdentifier(value.object) ||
+      !t.isIdentifier(value.property)
+    )
+      return false;
+    const { name } = value.property;
+    return objects
+      .get(value.object.name)
+      ?.properties.some(
+        (field) =>
+          t.isObjectProperty(field) &&
+          (t.isIdentifier(field.key, { name }) ||
+            t.isStringLiteral(field.key, { value: name }))
+      );
+  }
+  const imports = new Set<string>();
+  const forwarded = new Set<string>();
+  const inert =
     !!ast &&
     ast.program.body.every((node) => {
       if (
@@ -562,24 +656,117 @@ function inertPackageModule(source: string, allowCommonJs = false) {
           t.isStringLiteral(right.object.arguments[0])
         );
       }
+      if (fileData && t.isImportDeclaration(node)) {
+        if (
+          !node.specifiers.length ||
+          node.importKind === "type" ||
+          !(
+            /^\.{1,2}[/\\]/.test(node.source.value) ||
+            isAbsolute(node.source.value)
+          )
+        )
+          return false;
+        return node.specifiers.every((spec) => {
+          if (
+            t.isImportNamespaceSpecifier(spec) ||
+            (t.isImportSpecifier(spec) && spec.importKind === "type")
+          )
+            return false;
+          imports.add(spec.local.name);
+          return true;
+        });
+      }
+      if (fileData && t.isExportDefaultDeclaration(node))
+        return literalData(node.declaration, true);
+      if (
+        t.isExportAllDeclaration(node) ||
+        (t.isExportNamedDeclaration(node) && node.source)
+      ) {
+        // Package re-exports retain the bundled/external role checks below.
+        const request = node.source!.value;
+        if (
+          published &&
+          !(fileData && /^\.{1,2}[/\\]/.test(request)) &&
+          !isAbsolute(request)
+        )
+          return false;
+        return t.isExportAllDeclaration(node)
+          ? fileData
+          : node.specifiers.every((spec) => t.isExportSpecifier(spec));
+      }
+      if (fileData && t.isExportNamedDeclaration(node) && !node.declaration) {
+        return node.specifiers.every((spec) => {
+          if (!t.isExportSpecifier(spec)) return false;
+          forwarded.add(spec.local.name);
+          return true;
+        });
+      }
+      const declaration = t.isExportNamedDeclaration(node)
+        ? node.declaration
+        : fileData
+          ? node
+          : undefined;
       return (
-        t.isExportNamedDeclaration(node) &&
-        (node.source
-          ? node.specifiers.every((spec) => t.isExportSpecifier(spec))
-          : t.isVariableDeclaration(node.declaration, { kind: "const" }) &&
-            node.declaration.declarations.every(
-              ({ id, init }) =>
-                t.isIdentifier(id) &&
-                (t.isStringLiteral(init) ||
-                  t.isNumericLiteral(init) ||
-                  t.isBooleanLiteral(init) ||
-                  t.isNullLiteral(init) ||
-                  (t.isObjectExpression(init) && !init.properties.length))
-            ))
+        t.isVariableDeclaration(declaration, { kind: "const" }) &&
+        declaration.declarations.every(({ id, init }) => {
+          if (!t.isIdentifier(id)) return false;
+          // Vite's define pass can leave a closed conditional in the
+          // published ESM. Neither arm may introduce executable code.
+          if (
+            !literalData(init, !!published) &&
+            !(published === "js" && readsOwnData(init)) &&
+            !(
+              fileData &&
+              t.isConditionalExpression(init) &&
+              t.isBooleanLiteral(init.test) &&
+              literalData(init.consequent, true) &&
+              literalData(init.alternate, true)
+            )
+          )
+            return false;
+          if (published === "js" && t.isObjectExpression(init))
+            objects.set(id.name, init);
+          locals.add(id.name);
+          return true;
+        })
       );
-    })
+    });
+  // A single named re-export can pass a projection check to its actual
+  // child. Any other statement could initialize or observe the same object.
+  if (inert && fileData && ast?.program.body.length === 1) {
+    const statement = ast.program.body[0];
+    if (
+      t.isExportNamedDeclaration(statement) &&
+      statement.source &&
+      /^\.{1,2}\//.test(statement.source.value) &&
+      !statement.attributes?.length &&
+      !statement.assertions?.length &&
+      statement.specifiers.length === 1
+    ) {
+      const spec = statement.specifiers[0];
+      if (
+        t.isExportSpecifier(spec) &&
+        t.isIdentifier(spec.exported, { name: spec.local.name })
+      )
+        return { name: spec.local.name, request: statement.source.value };
+    }
+  }
+  // Lists may precede the bindings. Keep the published module as the
+  // issuer only when every import is forwarded and every export accounted for.
+  return (
+    inert &&
+    [...imports].every((name) => forwarded.has(name)) &&
+    [...forwarded].every((name) => locals.has(name) || imports.has(name)) &&
+    (imports.size ? "forwarding" : true)
   );
 }
+
+const loadKey = (
+  path: string,
+  suffix?: string,
+  attributes?: Record<string, string>
+) =>
+  JSON.stringify([path, suffix ?? "", Object.entries(attributes ?? {}).sort()]);
 
 function createCompileSourceSelection(
   readFile: CompileOptions["readFile"],
@@ -606,6 +793,7 @@ function createCompileSourceSelection(
     // after that mapping wins a real, unqualified file edge.
     fileScopeRuntime: undefined as string | undefined,
     hostFiles,
+    publishedData: new Map<string, { source: string; forwarding: boolean }>(),
     applicationFiles,
     selectHostFile(file: string, importer: string) {
       if (!applicationFiles.has(file)) hostFiles.set(file, importer);
@@ -1070,6 +1258,25 @@ type RememberFileSpelling = (
   supplied?: SuppliedFileLoader
 ) => void;
 
+// A global child define also rewrites Node-owned SSR dependencies. Apply the
+// host transform only to the entry and files selected for the bundled role.
+async function defineApplicationSource(
+  source: string,
+  file: string,
+  loader: Loader,
+  define: BuildOptions["define"]
+) {
+  if (!define) return source;
+  return (
+    await defaultEsbuild.transform(source, {
+      loader,
+      sourcefile: file,
+      jsx: "preserve",
+      define
+    })
+  ).code;
+}
+
 function createScopedOnLoadPlugin(
   entryPackage: { dirname: string; name: string },
   observation: CompileInputObservation,
@@ -1090,7 +1297,8 @@ function createScopedOnLoadPlugin(
   deferLoad: (path: string) => boolean = () => false,
   entry?: string,
   compilerLoaders?: BuildOptions["loader"],
-  ssrRoles = false
+  ssrRoles = false,
+  applicationDefines?: BuildOptions["define"]
 ) {
   return {
     name: "mincho:custom-extract-scope",
@@ -1106,16 +1314,41 @@ function createScopedOnLoadPlugin(
         AsyncResource.bind(
           async (args: {
             path: string;
+            namespace: string;
             suffix?: string;
             with?: Record<string, string>;
           }) => {
             // Attribute variants can also give a physical file multiple metafile keys.
             if (args.suffix || args.with?.type || /[?#]/.test(args.path))
               rememberSpelling(args, build);
-            const supply = (contents: string | Uint8Array, loader: Loader) => {
+            const supply = async (
+              contents: string | Uint8Array,
+              loader: Loader
+            ) => {
               rememberSpelling(args, build, { owner: "compiler", loader });
+              if (
+                applicationDefines &&
+                typeof contents === "string" &&
+                isScriptLoader(loader) &&
+                (args.namespace === bundledNamespace ||
+                  sources.hostFiles.has(args.path) ||
+                  sources.applicationFiles.has(args.path))
+              )
+                contents = await defineApplicationSource(
+                  contents,
+                  args.path,
+                  loader,
+                  applicationDefines
+                );
               return { contents, loader, resolveDir: dirname(args.path) };
             };
+            const published = sources.publishedData.get(
+              loadKey(args.path, args.suffix, args.with)
+            );
+            if (published !== undefined) {
+              observeAuthorSource(published.source);
+              return supply(published.source, "js");
+            }
             let loader = effectiveLoader(
               args.path,
               build.initialOptions.loader
@@ -1591,6 +1824,7 @@ async function compileUncached(
 
   if (
     staticStyles &&
+    !options.ruleInputs?.length &&
     nativeBuild &&
     options.format !== "esm" &&
     !alias &&
@@ -1651,8 +1885,7 @@ async function compileUncached(
   };
   observeAuthorSource(contents);
   const hostOwnsEntry =
-    options.resolveOnlyBundled ||
-    originalPath.split(sep).includes("node_modules");
+    options.resolveOnlyBundled || isInstalledPath(originalPath);
   const sources = createCompileSourceSelection(
     readFile,
     observation.callerReadsText,
@@ -1674,7 +1907,12 @@ async function compileUncached(
   // A file loader can select a resolveDir different from its own directory.
   const relativeEdges = new Map<
     string,
-    { file: string; atTerminal: boolean; request: OnResolveArgs } | null
+    {
+      file: string;
+      atTerminal: boolean;
+      request: OnResolveArgs;
+      nativeWinner?: boolean;
+    } | null
   >();
   const edgeKey = (
     issuer: string,
@@ -1951,11 +2189,7 @@ async function compileUncached(
       );
     }
   };
-  type ConfigSample = {
-    directory: string;
-    receipt: Awaited<ReturnType<PrepareDirectoryTsconfig>>;
-  };
-  const localConfigs = new Map<string, ConfigSample | null>();
+  const nativeConfigEdges = new Map<string, string>();
   let implicitConfig: PrepareDirectoryTsconfig | undefined;
   const defineNamespace = "mincho-host-defines";
   const defineSource = options.defineSource;
@@ -2005,32 +2239,29 @@ async function compileUncached(
           : { contents: "", loader: "empty" };
       });
       if (observation.configureTsconfig) {
+        // With caller plugins we cannot probe the resolver chain. Sample the
+        // actual script load before a reader can edit its project. Only native
+        // fallthrough in the completed graph adopts this sample.
+        if (nativeBuild && !trustedPlugins && options.readFile)
+          build.onLoad(
+            { filter: /.*/, namespace: "file" },
+            AsyncResource.bind(async ({ path }) => {
+              if (isScriptLoader(effectiveLoader(path, loader)))
+                await implicitConfig?.(dirname(path), "sample");
+              return undefined;
+            })
+          );
         // Sample before any nested build.resolve() can populate esbuild's
         // directory cache. Only a real load in the completed graph adopts it.
         build.onResolve(
           { filter: /.*/, namespace: "file" },
           AsyncResource.bind(async (args) => {
-            if (
-              !implicitConfig ||
-              !args.resolveDir ||
-              !(isAbsolute(args.path) || /^\.{1,2}[/\\]/.test(args.path))
-            )
-              return undefined;
-            const directory = dirname(resolve(args.resolveDir, args.path));
-            const receipt = await implicitConfig(directory);
-            if (!isLookup(args)) {
-              const key = edgeKey(
-                args.importer,
-                args.kind,
-                args.path,
-                args.with
-              );
-              const prior = localConfigs.get(key);
-              if (prior === undefined)
-                localConfigs.set(key, { directory, receipt });
-              else if (prior && prior.directory !== directory)
-                localConfigs.set(key, null);
-            }
+            if (!implicitConfig || !args.resolveDir) return;
+            const directory =
+              isAbsolute(args.path) || /^\.{1,2}[/\\]/.test(args.path)
+                ? dirname(resolve(args.resolveDir, args.path))
+                : args.resolveDir;
+            await implicitConfig(directory, "sample");
             return undefined;
           })
         );
@@ -2097,9 +2328,18 @@ async function compileUncached(
     }
   };
   let graph: EvaluationDependencyGraph | undefined;
+  // Native aliases and tsconfig paths can select a different JSX project.
+  // Sample that project before the reader runs even without cache replay.
   const resolution =
-    cache && nativeBuild && trustedPlugins
-      ? createCompileResolutionObserver(options)
+    (cache || alias || options.readFile) && nativeBuild && trustedPlugins
+      ? createCompileResolutionObserver(
+          options,
+          AsyncResource.bind((file: string) =>
+            isScriptLoader(effectiveLoader(file, loader))
+              ? implicitConfig?.(dirname(file), "sample")
+              : undefined
+          )
+        )
       : undefined;
   const source = getScopedSourceWithCache({
     contents,
@@ -2140,16 +2380,6 @@ async function compileUncached(
   });
   const browserData: Array<FileLoad & { adopt: () => void }> = [];
   const pendingBrowser = new Map<string, FileLoad>();
-  const loadKey = (
-    path: string,
-    suffix?: string,
-    attributes?: Record<string, string>
-  ) =>
-    JSON.stringify([
-      path,
-      suffix ?? "",
-      Object.entries(attributes ?? {}).sort()
-    ]);
   const rememberSpelling: RememberFileSpelling = (args, build, supplied) => {
     const id = loadKey(args.path, args.suffix, args.with);
     if (supplied || !spellings.has(id))
@@ -2168,11 +2398,17 @@ async function compileUncached(
     Map<string, { args: OnResolveArgs; receipt: ConfigReceipt }>
   >();
 
+  const pendingReads = new Map(
+    options.ruleInputs?.map(
+      (input) => [input, { issuer: filePath, request: input.source }] as const
+    )
+  );
   async function selectHostFile(args: OnResolveArgs, build: PluginBuild) {
     if (
       !options.resolveHostPackage ||
       (options.resolveOnlyBundled &&
         args.pluginData !== bundledIssuer &&
+        !sources.publishedData.has(loadKey(args.importer)) &&
         !sources.hostFiles.has(args.importer)) ||
       !["import-statement", "dynamic-import", "require-call"].includes(
         args.kind
@@ -2180,6 +2416,7 @@ async function compileUncached(
     )
       return;
     consultedHost = true;
+    const issuer = sources.publishedData.get(loadKey(args.importer));
     const selected = await options.resolveHostPackage(
       args.importer === filePath
         ? {
@@ -2195,7 +2432,8 @@ async function compileUncached(
           : args,
       args.importer === filePath
         ? sourcePackageInfo.possibleBrowserDisable
-        : sources.browserDisableIssuers.has(args.importer)
+        : sources.browserDisableIssuers.has(args.importer),
+      issuer?.source
     );
     if (!selected) return;
     if ("nativeRequireError" in selected) {
@@ -2222,6 +2460,10 @@ async function compileUncached(
       }
       return { errors: [error] };
     }
+    if ("runtimeExternal" in selected) {
+      packageWatchFiles.add(selected.runtimeExternal);
+      return { path: selected.runtimeExternal, external: true };
+    }
     if ("external" in selected) {
       if (selected.path !== args.path)
         throw new Error(
@@ -2230,6 +2472,8 @@ async function compileUncached(
       externalEdges.add(
         edgeKey(args.importer, args.kind, args.path, args.with)
       );
+      // Retain this role in the completed graph, including intersection checks.
+      if (selected.requireTarget) return { path: selected.requireTarget };
       return;
     }
     if ("empty" in selected) {
@@ -2237,7 +2481,88 @@ async function compileUncached(
       emptyFiles.set(identity.path, empty);
       return { ...identity, namespace: emptyNamespace };
     }
-    return selectFileInstance(selected, args);
+    const { readSource, nativeJsx, ...file } = selected;
+    if (nativeJsx) {
+      // A plugin-returned path bypasses per-file JSX settings. Fall through
+      // only when the child will natively select the same file instance.
+      const { path, ...request } = args;
+      const local = await trackLookup(build.resolve)(path, request);
+      if (
+        !local.external &&
+        !local.errors.length &&
+        local.namespace === "file" &&
+        local.path === file.path &&
+        local.suffix === (file.suffix ?? "")
+      )
+        return;
+    }
+    if (readSource) {
+      const source = await readSource();
+      const installed = isInstalledPath(file.path);
+      // Only data and static re-exports can cross from the published graph.
+      // Keep the actual ESM as the issuer for each subsequent host lookup.
+      const data = inertPackageModule(
+        source,
+        false,
+        installed ? "package" : "js"
+      );
+      for (const [input, edge] of pendingReads) {
+        if (edge.issuer !== args.importer || edge.request !== args.path)
+          continue;
+        if (
+          args.importer === filePath &&
+          typeof data === "object" &&
+          data.name === input.name &&
+          !input.preset &&
+          !file.suffix &&
+          !Object.keys(args.with).length
+        ) {
+          // Leave the obligation pending until the host supplies the leaf.
+          pendingReads.set(input, { issuer: file.path, request: data.request });
+          continue;
+        }
+        if (!internalVerifyRuleInput(input, file.path, source))
+          throw new Error(
+            "initializer cannot be safely repeated for " +
+              args.path +
+              " from " +
+              originalPath +
+              " (" +
+              file.path +
+              ")"
+          );
+        pendingReads.delete(input);
+      }
+      if (data) {
+        const key = loadKey(file.path, file.suffix, args.with);
+        const previous = sources.publishedData.get(key);
+        if (previous !== undefined && previous.source !== source)
+          throw new Error("Conflicting host inputs for " + file.path);
+        sources.publishedData.set(key, {
+          source,
+          forwarding: data === "forwarding"
+        });
+        packageWatchFiles.add(file.path);
+        return file;
+      }
+      const disk = await sources.read(file.path);
+      if (
+        source !== disk ||
+        inertPackageModule(
+          disk,
+          false,
+          installed
+            ? "package"
+            : effectiveLoader(file.path, loader) === "ts"
+              ? "ts"
+              : "js"
+        )
+      )
+        throw new Error(
+          "Cannot evaluate transformed CSS data dependency " + file.path
+        );
+    }
+    return selectFileInstance(file, args);
   }
 
   async function selectFileInstance(
@@ -2274,12 +2599,60 @@ async function compileUncached(
     return selected;
   }
 
+  // Extension and index resolution can select a different lexical file and
+  // config directory. Ask stock esbuild with the child's settings before any
+  // source read, without calling SDK hooks. Only a completed edge can adopt it.
+  async function sampleNativeRelative(args: OnResolveArgs) {
+    if (
+      !nativeBuild ||
+      args.resolveDir !== dirname(args.importer) ||
+      options.resolveHostPackage
+    )
+      return;
+    const request = internalStripStaticCssEvalRequestQuery(args.path);
+    // A missing spelling may select a substituted extension or index.
+    // Let the pinned resolver determine which substitutions exist.
+    if (
+      extname(request) &&
+      (await observeRelativeTarget(resolve(args.resolveDir, request)))
+    )
+      return;
+    const key = edgeKey(args.importer, args.kind, args.path, args.with);
+    const sample = relativeEdges.get(key);
+    if (!sample?.atTerminal) return;
+    const resolver = localGraphResolver(childBuildOptions!);
+    try {
+      const selected = await resolver.select(
+        args.path,
+        args.importer,
+        args.kind,
+        args.with,
+        true
+      );
+      if (
+        selected.errors.length ||
+        selected.external ||
+        selected.namespace !== "file" ||
+        !selected.path
+      )
+        return;
+      const physical = await observeRelativeTarget(selected.path);
+      if (!physical) return;
+      sample.file = selected.path + selected.suffix;
+      sample.nativeWinner = true;
+      await implicitConfig?.(dirname(physical), "sample");
+    } finally {
+      await resolver.dispose();
+    }
+  }
+
   function registerRelativeInputs(build: PluginBuild, atTerminal: boolean) {
     if (terminalKnown !== atTerminal) return;
     build.onResolve(
-      { filter: /^\.{1,2}[/\\]/, namespace: "file" },
+      { filter: /^(?:\.{1,2}[/\\]|[/\\]|[a-zA-Z]:[/\\])/, namespace: "file" },
       async (args) => {
-        if (!args.resolveDir || isLookup(args)) return undefined;
+        if (!args.resolveDir || !args.importer || isLookup(args))
+          return undefined;
         const file = resolve(args.resolveDir, args.path);
         const key = edgeKey(args.importer, args.kind, args.path, args.with);
         const previous = relativeEdges.get(key);
@@ -2291,6 +2664,7 @@ async function compileUncached(
         )
           relativeEdges.set(key, null);
         await observeRelativeTarget(file);
+        if (atTerminal) await sampleNativeRelative(args);
         const suffix = args.path.search(/[?#]/);
         if (suffix > 0) {
           // The winning load distinguishes a literal delimiter from a suffix.
@@ -2349,15 +2723,33 @@ async function compileUncached(
       registerRelativeInputs(build, true);
       if (options.resolveHostPackage && terminalKnown && nativeBuild) {
         build.onResolve(
-          { filter: /^(?:\.{1,2}[/\\]|#)/, namespace: "file" },
+          {
+            filter: /^(?:\.{1,2}[/\\]|#|[/\\]|[a-zA-Z]:[/\\])/,
+            namespace: "file"
+          },
           async (args) => {
             // A package import uses its issuer's manifest even inside the app.
+            const files = options.resolveApplicationImports === "files";
+            const path = files
+              ? internalStripStaticCssEvalRequestQuery(args.path)
+              : args.path;
+            const selectedLoader = effectiveLoader(path, loader);
             const applicationImport =
-              args.path.startsWith("#") &&
+              (args.path.startsWith("#") ||
+                (options.resolveApplicationImports &&
+                  (files || !/[?#]/.test(args.path)) &&
+                  (!extname(path) ||
+                    isScriptLoader(selectedLoader) ||
+                    (files &&
+                      (selectedLoader === "json" ||
+                        selectedLoader === "text" ||
+                        args.with.type === "json" ||
+                        args.with.type === "text"))))) &&
               (args.importer === filePath ||
                 sources.applicationFiles.has(args.importer));
             if (
               (!applicationImport &&
+                !sources.publishedData.has(loadKey(args.importer)) &&
                 !sources.hostFiles.has(args.importer) &&
                 args.pluginData !== bundledIssuer) ||
               !args.resolveDir ||
@@ -2439,6 +2831,18 @@ async function compileUncached(
           return undefined;
         }
       );
+      // A resolver returning a file path bypasses native parser settings,
+      // even if it returns the same path as esbuild. Only fallthrough reaches
+      // this last hook. Nested resolution queries never own a graph edge.
+      if (implicitConfig && terminalKnown)
+        build.onResolve({ filter: /.*/, namespace: "file" }, (args) => {
+          if (!isLookup(args) && args.resolveDir)
+            nativeConfigEdges.set(
+              edgeKey(args.importer, args.kind, args.path, args.with),
+              args.resolveDir
+            );
+          return undefined;
+        });
       build.onLoad(
         { filter: /.*/, namespace: "file" },
         AsyncResource.bind(async (args) => {
@@ -2457,6 +2861,8 @@ async function compileUncached(
   const terminalSetup = terminal.setup;
   let laterPlugins: boolean | undefined = false;
   const deferredRoleLoads = new Set<string>();
+  const applicationDefines =
+    options.resolveOnlyBundled === "build" ? options.define : undefined;
   const scopedFallback = createScopedOnLoadPlugin(
     sourcePackageInfo,
     observation,
@@ -2479,14 +2885,22 @@ async function compileUncached(
     (path) => deferredRoleLoads.has(path),
     originalPath,
     loader,
-    options.resolveOnlyBundled
+    !!options.resolveOnlyBundled,
+    applicationDefines
+  );
+  const entrySource = await defineApplicationSource(
+    source,
+    filePath,
+    "tsx",
+    applicationDefines
   );
   const suppliedFallbackSetup = scopedFallback.setup;
   const result = await measureCompilationPhase("esbuild", () =>
     esbuild.build({
       ...compilationResolutionOptions(options),
+      ...(applicationDefines && { define: undefined }),
       stdin: {
-        contents: source,
+        contents: entrySource,
         loader: "tsx",
         resolveDir: dirname(filePath),
         sourcefile: basename(filePath)
@@ -2639,7 +3053,9 @@ async function compileUncached(
                         }),
                         filePath,
                         cwd,
-                        build,
+                        build: options.resolveApplicationImports
+                          ? { ...build, resolve: trackLookup(build.resolve) }
+                          : build,
                         readFile: sources.read,
                         parser: cache?.parser,
 
@@ -2834,6 +3250,15 @@ async function compileUncached(
       }
     }
   }
+  // Opaque, external or intercepted loads cannot authorize a repeated Get.
+  for (const read of pendingReads.keys())
+    throw new Error(
+      "Cannot verify selected producer " +
+        read.source +
+        " from " +
+        originalPath +
+        " before repeating its initializer"
+    );
   const authorMetafile = result.metafile && {
     ...result.metafile,
     inputs: Object.fromEntries(
@@ -2951,8 +3376,9 @@ async function compileUncached(
   for (const { request, result } of proof?.records ?? []) {
     packageResults.set(mappedRequestKey(request.specifier, request), result);
   }
-  // Keep the spelling of a real relative link as an invalidation input.
+  // Keep the spelling of a selected file link as an invalidation input.
   // The completed edge supplies the target for the publication check.
+  const configDirectories = new Set<string>();
   for (const [issuer, input] of Object.entries(authorMetafile?.inputs ?? {})) {
     for (const edge of input.imports) {
       if (edge.external || !edge.original) continue;
@@ -2963,16 +3389,13 @@ async function compileUncached(
         edge.with
       );
       const loaded = dataFiles.get(edge.path);
-      if (implicitConfig && loaded && isScriptLoader(loaded.supplied?.loader)) {
-        const dir = dirname(loaded.file);
-        const sample = localConfigs.get(key);
-        if (sample?.directory === dir) sample.receipt("before-resolution");
-        else {
-          // A selected directory first learned from the metafile can rebuild
-          // on a future edit, but cannot certify this resolution retroactively.
-          const late = await implicitConfig(dir);
-          late("watch-only");
-        }
+      const resolveDir = nativeConfigEdges.get(key);
+      if (resolveDir) {
+        if (loaded && isScriptLoader(loaded.supplied?.loader))
+          configDirectories.add(dirname(loaded.file));
+        // Bare imports can use paths/baseUrl from the issuer even for stdin.
+        if (!isAbsolute(edge.original) && !/^\.{1,2}[/\\]/.test(edge.original))
+          configDirectories.add(resolveDir);
       }
       const packages = pendingPackages.get(key);
       if (packages) {
@@ -3004,7 +3427,6 @@ async function compileUncached(
             );
           }
       }
-      if (!/^\.{1,2}[/\\]/.test(edge.original)) continue;
       const data = dataFiles.get(edge.path);
       if (data === null) continue;
       const target = data?.file ?? resolve(graphCwd, edge.path);
@@ -3013,8 +3435,32 @@ async function compileUncached(
       let lexical = sample.file;
       if (data?.suffix && edge.original.endsWith(data.suffix))
         lexical = lexical.slice(0, -data.suffix.length);
-      if (!lexical || lexical === target || !graphPaths.has(target)) continue;
+      if (!lexical || !graphPaths.has(target)) continue;
       const physical = await relativeTargets.get(lexical);
+      // A stable winning file does not imply a stable extensionless request.
+      // Recheck only completed native selections missing a cache manifest.
+      if (sample.nativeWinner && sample.atTerminal && physical === target) {
+        // Watch the request directory even when the file winner lives in
+        // a subdirectory. A sibling can replace an index or extension.
+        const request = internalStripStaticCssEvalRequestQuery(
+          sample.request.path
+        );
+        if (!extname(request)) {
+          watchDirs.add(dirname(resolve(sample.request.resolveDir, request)));
+          // An earlier extension can also appear beside the selected index.
+          watchDirs.add(dirname(lexical));
+        }
+        if (!cache || !proof)
+          observation.observeResolution(lexical, () =>
+            selectedPackageFileMatches(
+              { ...childBuildOptions!, preserveSymlinks: true },
+              sample.request,
+              lexical,
+              data?.suffix ?? ""
+            )
+          );
+      }
+      if (lexical === target) continue;
       // A preliminary match can invalidate even if an opaque resolver selected
       // the same file. Only terminal fallthrough can recover a mismatched sample.
       if (physical !== target) {
@@ -3041,6 +3487,9 @@ async function compileUncached(
       await observation.observeSelection(lexical, target);
     }
   }
+  if (implicitConfig)
+    for (const directory of configDirectories)
+      await implicitConfig(directory, "select");
   for (const adopt of selectedInputs) adopt();
   for (const [mapping, target] of mappedLinks)
     await observation.observeSelection(mapping, target);
@@ -3053,7 +3502,7 @@ async function compileUncached(
     ].sort((left, right) =>
       JSON.stringify(left).localeCompare(JSON.stringify(right))
     ),
-    resolutions: proof,
+    resolutions: cache ? proof : undefined,
     consultedHost,
     pluginWatchFiles: [...pluginWatchFiles],
     watchDirs: [...watchDirs],

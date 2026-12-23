@@ -1,6 +1,13 @@
+import { minchoBabelPlugin, type PluginOptions } from "@mincho-js/babel";
 import { registrationFixture } from "./test/registeredOrder.js";
 import { describe, expect, it, onTestFinished as afterTest, vi } from "vitest";
-import { parseSync, template, types as t, type PluginObj } from "@babel/core";
+import {
+  parseSync,
+  transformSync,
+  template,
+  types as t,
+  type PluginObj
+} from "@babel/core";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createRequire, SourceMap } from "node:module";
@@ -1419,32 +1426,223 @@ describe("babelTransformSource", () => {
     }
   );
 
-  it("checks the entire selected CommonJS leaf before moving a style", async () => {
-    const files = {
-      "/virtual/palette.cjs": 'exports.button={color:"red"};',
-      "/virtual/factory.js":
-        'import {style} from "@vanilla-extract/css"; export const make=rule=>style(rule);'
-    };
-    const authoring = registrationFixture(files);
-    const selected = registrationFixture({
-      ...files,
-      "/virtual/palette.cjs":
-        'events.push("observe");' + files["/virtual/palette.cjs"]
+  it("uses standalone Babel source only at an ordered registration site", async () => {
+    const parent = join(process.cwd(), ".cache");
+    await mkdir(parent, { recursive: true });
+    const root = await mkdtemp(join(parent, "standalone-order-"));
+    afterTest(() => rm(root, { recursive: true, force: true }));
+    const factory =
+      'import {style} from "@vanilla-extract/css"; export const make=rule=>style(rule);';
+    const palette = 'exports.button={color:"red"};';
+    await Promise.all([
+      writeFile(join(root, "factory.js"), factory),
+      writeFile(join(root, "palette.cjs"), palette)
+    ]);
+    const fixture = registrationFixture({
+      "/virtual/factory.js": factory,
+      "/virtual/palette.cjs": palette
     });
+    const options: PluginOptions = {
+      extractCalls: { "./factory.js": ["make"] },
+      result: ["", ""]
+    };
+    const compile = (body: string) =>
+      transformSync('import {make} from "./factory.js";' + body, {
+        filename: join(root, "owner.js"),
+        root,
+        configFile: false,
+        parserOpts: {
+          plugins: [["decorators", { decoratorsBeforeExport: false }]]
+        },
+        babelrc: false,
+        plugins: [[minchoBabelPlugin(), options]]
+      })!.code!;
+    const value = 'export const chip=make({color:"green"});';
+    const load = 'const palette=require("./palette.cjs");';
+    expect(() => compile(load + value)).toThrow(
+      /build-time provider.*initialization order/
+    );
+    expect(() => compile("export @sealed class View {}" + value)).toThrow(
+      /build-time provider.*initialization order/
+    );
+    // Host bytes alone cannot turn standalone Node resolution into an
+    // application-owned import/require selection.
     await expect(
       babelTransformSource({
-        filename: "/virtual/owner.js",
-        root: "/virtual",
-        source:
-          'import {make} from "./factory.js"; const palette=require("./palette.cjs"); export const chip=make({color:"green"});',
+        filename: join(root, "owner.js"),
+        root,
+        source: 'import {make} from "./factory.js";' + load + value,
         babel: {
-          extractCalls: { "./factory.js": ["make"] },
-          staticCssEvalSourceProvider: authoring.provider,
-          consumerRuntimeSource: selected.runtime
+          extractCalls: options.extractCalls,
+          consumerRuntimeSource: (id) =>
+            fixture.runtime(
+              id.startsWith(root + "/")
+                ? "/virtual/" + id.slice(root.length + 1)
+                : id
+            )
         }
       })
     ).rejects.toThrow(/build-time provider.*initialization order/);
+    const code = compile(value + load);
+    const build: string[] = [],
+      app: string[] = [];
+    const sheet = fixture.sheet(options.result[1], build);
+    const result = fixture.graph(app, { [options.result[0]]: sheet.values })(
+      code
+    );
+    expect(sheet.css).toMatch(
+      new RegExp("\\." + result.chip + "\\s*\\{\\s*color: green;")
+    );
+    expect(build).toEqual(["/virtual/factory.js"]);
+    expect(app).toEqual(["/virtual/factory.js", "/virtual/palette.cjs"]);
   });
+
+  it.each(["runtime", "style", "opaque package"] as const)(
+    "preserves independently evaluated dependency order for a %s factory",
+    async (terminal) => {
+      const specifier =
+        terminal === "opaque package" ? "custom-styles" : "./factory.js";
+      const file =
+        terminal === "opaque package" ? specifier : "/virtual/factory.js";
+      const writer =
+        'import {cell} from "./cell.js"; events.push("observe"); cell.color="blue";';
+      const factory = `import {cell} from "./cell.js";
+        ${terminal === "style" ? 'import {style} from "@vanilla-extract/css";' : ""}
+        events.push("factory:"+cell.color);
+        export function make() { events.push("make:"+cell.color);
+          return ${terminal === "style" ? "style({color:cell.color})" : "cell.color"}; }`;
+      const source = `import {make} from "${specifier}"; export const chip=make();`;
+      const fixture = registrationFixture({
+        "/virtual/cell.js": 'export const cell={color:"red"};',
+        [file]: factory,
+        "/virtual/observe.js": writer
+      });
+      const native: string[] = [];
+      const original = 'import "./observe.js";' + source;
+      const nativeValue =
+        terminal === "style"
+          ? fixture.sheet(original, native)
+          : fixture.graph(native)(original);
+      expect(native).toEqual([
+        "/virtual/observe.js",
+        "/virtual/cell.js",
+        "observe",
+        file,
+        "factory:blue",
+        "make:blue"
+      ]);
+      const pre = vi.fn();
+      const transform = babelTransformSource({
+        filename: "/virtual/owner.js",
+        root: "/virtual",
+        source,
+        babel: {
+          extractCalls: { [specifier]: ["make"] },
+          staticCssEvalSourceProvider: fixture.provider,
+          consumerRuntimeSource: fixture.runtime,
+          configFile: false,
+          babelrc: false,
+          plugins: [
+            (): PluginObj => ({
+              pre(file) {
+                pre();
+                file.ast.program.body.unshift(
+                  t.importDeclaration([], t.stringLiteral("./observe.js"))
+                );
+              },
+              visitor: {}
+            })
+          ]
+        }
+      });
+      if (terminal === "style") {
+        expect(nativeValue.css).toMatch(/color: blue;/);
+        await expect(transform).rejects.toThrow(
+          /build-time provider.*initialization order/
+        );
+      } else {
+        const transformed = await transform;
+        const build: string[] = [],
+          app: string[] = [];
+        const sheet = fixture.sheet(transformed.result[1], build);
+        const result = fixture.graph(app, {
+          [transformed.result[0]]: sheet.values
+        })(transformed.code);
+        expect(result.chip).toBe("blue");
+        expect(app).toEqual(native);
+        expect(build).toEqual([]);
+      }
+      expect(pre).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([
+    "absent",
+    "effectful",
+    "throwing",
+    "shadowed",
+    "open",
+    "stale hash",
+    "missing export",
+    "opaque deferred dependency"
+  ] as const)(
+    "declines a literal palette across a %s execution boundary",
+    async (mode) => {
+      const data = 'exports.button={color:"red"};';
+      const files = {
+        "/virtual/flag.cjs":
+          'globalThis.orderProbe.push("flag"); exports.enabled=true;',
+        "/virtual/palette.cjs": data,
+        "/virtual/factory.js":
+          'import {style} from "@vanilla-extract/css"; export const make=rule=>style(rule);'
+      };
+      const { provider } = registrationFixture(files);
+      const selected = registrationFixture({
+        ...files,
+        "/virtual/palette.cjs":
+          mode === "throwing"
+            ? 'throw new Error("palette-first");'
+            : mode === "effectful"
+              ? 'events.push("palette");' + data
+              : data
+      });
+      const source = `import {make${mode === "missing export" ? ", missing" : ""}} from "./factory.js"; ${mode === "shadowed" ? 'const require = () => {throw new Error("local-first");};' : ""}
+        ${mode === "opaque deferred dependency" ? 'export function readFlag(){return require("./flag.cjs").enabled;}' : ""} const palette=require("./palette.cjs");export const chip=make({color:"green"});`;
+      await expect(
+        babelTransformSource({
+          filename: "/virtual/owner.js",
+          root: "/virtual",
+          source,
+          babel: {
+            extractCalls: { "./factory.js": ["make"] },
+            staticCssEvalSourceProvider: provider,
+            providerRoot: mode === "open" ? "open" : undefined,
+            consumerRuntimeSource:
+              mode === "absent"
+                ? undefined
+                : mode === "stale hash"
+                  ? async (id) => {
+                      const view = await selected.runtime(id);
+                      return view?.source !== undefined
+                        ? { ...view, sourceHash: "stale" }
+                        : view;
+                    }
+                  : selected.runtime
+          }
+        })
+      ).rejects.toThrow(
+        mode === "opaque deferred dependency"
+          ? /build-time provider.*Escaped CommonJS namespace/
+          : /build-time provider.*initialization order/
+      );
+      if (mode === "throwing" || mode === "shadowed") {
+        const events: string[] = [];
+        expect(() => selected.graph(events)(source)).toThrow(
+          mode === "throwing" ? "palette-first" : "local-first"
+        );
+      }
+    }
+  );
 
   it.each(
     (["esm", "cjs"] as const).flatMap((form) =>

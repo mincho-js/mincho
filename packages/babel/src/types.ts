@@ -21,14 +21,33 @@ export interface MinchoCompilationMetadata {
   sidecar: string;
 }
 
+/** @internal A repeated read must be checked against the selected module. */
+export interface RuleInput {
+  source: string;
+  name: string;
+  keys: string[];
+  spread?: string[];
+  preset?: true;
+  effects: string[];
+}
+
 export interface PluginOptions {
+  /** @internal Integration validates these before publishing a sidecar. */
+  ruleInputs?: RuleInput[];
   diagnostics?: boolean;
   /** @internal Hand optional authored runtime requests to the host normalizer. */
   stageCommonJsRuntimeRequests?: boolean;
   /** @internal Integration can reconcile stable dead imports after generation. */
   stageEsmGeneratorImports?: boolean;
   /** @internal Preserve authored declaration names in property-mangled sidecars. */
-  preserveCssKeys?: boolean;
+  preserveCssKeys?:
+    | boolean
+    | {
+        mangleProps: readonly [source: string, flags: string];
+        mangleQuoted?: boolean;
+        reserveProps?: readonly [source: string, flags: string];
+        unmangled: string[];
+      };
   result: [string, string];
 
   /** Additional build-time calls; local files are relative to the Babel root. */
@@ -123,6 +142,8 @@ export interface ProgramScope extends Scope {
     bindings: Array<NodePath<t.Node>>;
     nodes: Array<t.Node>;
     cssFile: string;
+    filename?: string;
+    ruleInputs?: RuleInput[];
     extractCalls?: PreparedExtractCalls;
     jsxCssPropImportSource?: string;
   };

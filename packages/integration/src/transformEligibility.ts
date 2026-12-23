@@ -26,6 +26,7 @@ async function inspectTransformEligibility(
     jsxCssProp,
     experimental: _experimental,
     diagnostics: _diagnostics,
+    deferRuleInputs: _deferRuleInputs,
     staticCssEvalSourceProvider: _provider,
     consumerRuntimeSource: _runtimeSource,
     staticCssEvalProjectEngine: _engine,

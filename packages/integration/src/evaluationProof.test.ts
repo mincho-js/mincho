@@ -71,6 +71,47 @@ describe("attested compiler scope effect proof", () => {
 });
 
 describe("closed upstream scope ownership", () => {
+  it("attributes scopes across empty define initializers only", async () => {
+    const result = await compile({
+      filePath,
+      originalPath: filePath,
+      resolverCache: new Map(),
+      define: { "process.env": "{}" },
+      contents:
+        'import {style} from "@vanilla-extract/css"; export const box=style({backgroundImage:"url(./box.svg)"});'
+    });
+    const context = { cssScopeOrigins: result.cssScopeOrigins };
+    expect(
+      proveCssScopeOwnership(result.source, context)?.cssScopeOrigins.map(
+        (s) => s.origin
+      )
+    ).toEqual([filePath]);
+    expect(
+      proveReusableEvaluation(result.source, undefined, context)
+    ).toBeUndefined();
+    for (const changed of [
+      result.source.replace(
+        '"<define:process.env>"() {',
+        '"<define:process.env>"() { run();'
+      ),
+      result.source.replace("if (err) throw err[0];", "if (err) run();"),
+      result.source.replace(
+        "    init_define_process_env();",
+        "    init_define_process_env(1);"
+      )
+    ]) {
+      expect(changed).not.toBe(result.source);
+      expect(
+        proveCssScopeOwnership(changed, {
+          cssScopeOrigins: issueCssScopeRuntimeOrigins(
+            changed,
+            result.cssScopeOrigins
+          )
+        })
+      ).toBeUndefined();
+    }
+  });
+
   it("derives literal scopes from authenticated proxy origins, not mutable hints", async () => {
     const result = await compile({
       filePath,

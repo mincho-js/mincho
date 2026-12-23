@@ -4380,7 +4380,12 @@ function analyzeAliasedMutationUnchecked(
           { inspect: returnedEffects, unresolved },
           false
         );
-        if (bindingPatternReadsSource(childPattern.node)) unresolved(origins);
+        if (bindingPatternReadsSource(childPattern.node)) {
+          unresolved(origins);
+          // An unknown slot can be undefined. Its default has independent
+          // origins even when the incoming object cannot reach the rule.
+          inspectNested(childPattern, references.select(origins, null));
+        }
       } else {
         excludedNames.add(name);
         const values = references.select(origins, name, undefined, false, {
@@ -4409,32 +4414,31 @@ function analyzeAliasedMutationUnchecked(
     // identifies the getter but cannot establish that its read executes.
     if (
       path.isExpressionStatement() &&
-      operand.isMemberExpression() &&
+      (operand.isMemberExpression() ||
+        (operand.isOptionalMemberExpression() &&
+          evaluation.valueNullish(operand.get("object")) !== true)) &&
       !isDormantModuleFunction(operand.getFunctionParent(), operand) &&
       !isProvablyUnexecuted(operand)
     ) {
       const name = selectedMemberName(operand);
-      const object = operand.get("object");
+      const object = child(operand, "object");
       const afterOwnDelete =
         program.node.sourceType === "module" &&
         name !== null &&
         memberName(operand.node) === name &&
+        operand.isMemberExpression() &&
         immediatelyFollowsDelete(operand, name, path) &&
         !(storeEvidence ??= collectRuntimeSourceEvidence(program))
           .hasGlobalEval;
-      if (name !== null)
-        references.select(
-          observedOperandOrigins(object, activeOrigin),
-          name,
-          undefined,
-          false,
-          {
-            ...(afterOwnDelete && { afterOwnDelete: true as const }),
-            inspect: returnedEffects,
-            unresolved: (values) =>
-              observeUnresolved(operand, values, sourceRuleTargets)
-          }
-        );
+      const origins = observedOperandOrigins(object, activeOrigin);
+      const effects: NamedGetEffects = {
+        ...(afterOwnDelete && { afterOwnDelete: true as const }),
+        inspect: returnedEffects,
+        unresolved: (values) =>
+          observeUnresolved(operand, values, sourceRuleTargets)
+      };
+      if (name === null) references.inspectGetters(origins, effects, false);
+      else references.select(origins, name, undefined, false, effects);
     }
     const operations = operationsAfterValue(path);
     if (!operations) return;

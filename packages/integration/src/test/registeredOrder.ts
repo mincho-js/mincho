@@ -68,10 +68,8 @@ export function registrationFixture(files: Record<string, string>) {
       source: string,
       module: { exports: Record<string, unknown> } = { exports: {} }
     ) {
-      // This fixture executes TSX through esbuild in both module graphs.
-      const loader = "tsx";
       const { code } = transformSync(source, {
-        loader,
+        loader: "tsx",
         target: "es2020",
         format: "cjs",
         tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },

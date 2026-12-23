@@ -31,16 +31,28 @@ type Asset = {
 export class EsbuildAssets {
   private readonly cache = new Map<string, Promise<Asset>>();
   private readonly urls = new Map<string, Asset>();
-  private readonly cwd: string;
+  private readonly setupCwd: string;
   private readonly requestedMetafile: boolean;
   private layout?: Promise<EntryLayout>;
 
   constructor(private readonly build: PluginBuild) {
-    this.cwd = build.initialOptions.absWorkingDir ?? process.cwd();
+    this.setupCwd = build.initialOptions.absWorkingDir ?? process.cwd();
     this.requestedMetafile = build.initialOptions.metafile === true;
 
     // Needed even with write:true to detect collisions with native outputs.
     build.initialOptions.metafile = true;
+  }
+
+  private get options() {
+    const host = this.build.initialOptions;
+    return getBuildTransaction(host)?.wrapperInputs?.options ?? host;
+  }
+
+  private get cwd() {
+    return (
+      getBuildTransaction(this.build.initialOptions)?.wrapperInputs?.options
+        .absWorkingDir ?? this.setupCwd
+    );
   }
 
   beginBuild(): void {
@@ -50,7 +62,7 @@ export class EsbuildAssets {
   }
 
   async load(path: string, suffix: string, input?: Buffer): Promise<string> {
-    const options = this.build.initialOptions;
+    const options = this.options;
     const loader = getAssetLoader(path, options);
     const transaction = getBuildTransaction(this.build.initialOptions);
     const contents =
@@ -123,7 +135,7 @@ export class EsbuildAssets {
 
   /** Supply native asset values to the isolated ordinary css() evaluation. */
   getCompileLoaders(): BuildOptions["loader"] {
-    const entries = Object.entries(this.build.initialOptions.loader ?? {});
+    const entries = Object.entries(this.options.loader ?? {});
 
     // esbuild validates file loaders before running onLoad. The bridge below
     // supplies JS modules and owns their assets, so the isolated evaluation
@@ -162,7 +174,7 @@ export class EsbuildAssets {
             args.suffix.split("#", 1)[0]?.slice(1)
           );
 
-          const loader = findAssetLoader(args.path, this.build.initialOptions);
+          const loader = findAssetLoader(args.path, this.options);
           if (!query.has("raw") && !query.has("url") && !loader) return;
 
           const bytes = await readInput(args.path);
@@ -189,7 +201,7 @@ export class EsbuildAssets {
       }
     };
 
-    const options = this.build.initialOptions;
+    const options = this.options;
 
     return {
       plugin,
@@ -274,7 +286,7 @@ export class EsbuildAssets {
       }
 
       // Validate every collision before publishing any additional file.
-      if (this.build.initialOptions.write === false) {
+      if (this.options.write === false) {
         result.outputFiles ??= [];
         result.outputFiles.push(
           ...[...extraFiles.values()].sort(compareOutputPaths)
@@ -297,7 +309,7 @@ export class EsbuildAssets {
   }
 
   private async getEntryLayout(): Promise<EntryLayout> {
-    const options = this.build.initialOptions;
+    const options = this.options;
     const entries = getEntryPoints(options);
     if (entries.length === 0 && !options.stdin) {
       return {
@@ -413,7 +425,7 @@ export class EsbuildAssets {
     outbase: string;
     helperDirectory: string;
   }): Promise<Asset> {
-    const options = this.build.initialOptions;
+    const options = this.options;
     const result = await this.build.esbuild.build({
       absWorkingDir: this.cwd,
       entryPoints: [

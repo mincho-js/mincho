@@ -2,13 +2,42 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { readFileSync, realpathSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { compilerAuthoringEndpoint } from "./authoringContract.js";
+import { createHash } from "node:crypto";
+import {
+  compilerAuthoringEndpoint,
+  stockMinchoCssEndpoint
+} from "./authoringContract.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore This test runs as ESM; ignore import.meta for CJS declaration emission.
 const fixtureRequire = createRequire(import.meta.url);
 
 describe("authoring endpoint host conditions", () => {
+  it("certifies both root exports against the linked SDK package", () => {
+    const root = join(
+      dirname(fixtureRequire.resolve("@mincho-js/css")),
+      "../.."
+    );
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    for (const mode of ["import", "require"]) {
+      const id = realpathSync(
+        join(root, pkg.exports["."][mode].default)
+      ).replaceAll("\\", "/");
+      expect(stockMinchoCssEndpoint(id)).toEqual({
+        id,
+        version: pkg.version,
+        sourceHash: createHash("sha256").update(readFileSync(id)).digest("hex")
+      });
+      expect(
+        stockMinchoCssEndpoint(join(root, pkg.exports["."][mode].types))
+      ).toBeUndefined();
+      expect(
+        stockMinchoCssEndpoint(
+          join(root, "../other-install", pkg.exports["."][mode].default)
+        )
+      ).toBeUndefined();
+    }
+  });
   it.each([
     ["@vanilla-extract/css", "style", "vanilla-extract-css.esm.js"],
     ["@vanilla-extract/css", "style", "vanilla-extract-css.browser.esm.js"],
