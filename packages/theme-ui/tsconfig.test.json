@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.lib.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./.cache/typescript/tsbuildinfo-test",
+    "outDir": "./.cache/test-types",
+    "declarationDir": "./.cache/test-types"
+  },
+  "references": [{ "path": "./tsconfig.lib.json" }],
+  "include": ["src/**/*.test.ts"],
+  "exclude": ["dist", "_release"]
+}

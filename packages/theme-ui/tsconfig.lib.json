@@ -8,5 +8,5 @@
     "declarationDir": "./dist/esm"
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["dist", "_release"]
+  "exclude": ["dist", "_release", "src/**/*.test.ts"]
 }
