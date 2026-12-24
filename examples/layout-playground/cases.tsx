@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { Box, HStack, Item, VStack } from "@mincho-js/react/layout";
+import { Box, HStack, Item, VStack } from "@mincho-js/layout-react";
 import {
   LayoutError,
   nativeItems,

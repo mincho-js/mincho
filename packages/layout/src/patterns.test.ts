@@ -5,7 +5,7 @@ import {
   setAdapter
 } from "@vanilla-extract/css/adapter";
 import { endFileScope, setFileScope } from "@vanilla-extract/css/fileScope";
-import { box, compileLayoutClass, hstack, item, stackLayout } from "./index.js";
+import { box, compileLayoutClass, hstack, item, stackLayout } from "./css.js";
 import { resolveLayout } from "./layout.js";
 
 const output: unknown[] = [];

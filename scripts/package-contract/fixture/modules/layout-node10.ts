@@ -3,7 +3,7 @@ import { selectors } from "@mincho-js/css/selectors";
 import { selectors as rootSelectors } from "@mincho-js/css";
 import { normalizeStack } from "@mincho-js/css/layout/core";
 import type { ComponentPropsWithRef } from "react";
-import { HStack, type BoxProps, type ItemProps } from "@mincho-js/react/layout";
+import { HStack, type BoxProps, type ItemProps } from "@mincho-js/layout-react";
 import { squircle } from "@mincho-js/css/squircle";
 import { getSquirclePath } from "@mincho-js/css/squircle/core";
 import * as squircleReact from "@mincho-js/react/squircle";
@@ -40,3 +40,26 @@ void [custom, missing];
 const condition: selectors.Condition = rootSelectors.first();
 const selector: string = selectors.children(".list", ".item", condition);
 void selector;
+
+// Both independent entries and legacy paths expose the same layout contract.
+import { normalizeStack as independentNormalizeStack } from "@mincho-js/layout";
+import {
+  normalizeStack as independentCoreNormalizeStack,
+  type BoxOptions as IndependentBoxOptions
+} from "@mincho-js/layout/core";
+import { hstack as independentHStackPattern } from "@mincho-js/layout/css";
+
+const independentBox: BoxProps<"a"> = {
+  as: "a",
+  href: "/",
+  width: 100
+};
+const independentCoreBox: IndependentBoxOptions = independentBox;
+void [
+  independentNormalizeStack,
+  independentCoreNormalizeStack,
+  independentHStackPattern,
+  HStack,
+  independentBox,
+  independentCoreBox
+];

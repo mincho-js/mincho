@@ -1,8 +1,15 @@
-# Layout components
+# @mincho-js/layout-react
 
-Intent-first layout patterns (`@mincho-js/css/layout`) and React DOM components
-(`@mincho-js/react/layout`). The pure model lives in `@mincho-js/css/layout/core`. Numeric lengths are CSS
-pixels. `Box` preserves natural content flow; `Stack`, `HStack` and `VStack`
+Install `@mincho-js/layout-react` with React and declare
+`@mincho-js/layout` as a direct dependency when using its core, CSS authoring
+or stylesheet entries, as in the examples below. CSS authoring also requires
+`@vanilla-extract/css`. The framework-independent model lives in
+[`@mincho-js/layout/core`](../layout/README.md); the class patterns live in
+`@mincho-js/layout/css`. The legacy `@mincho-js/css/layout`,
+`@mincho-js/css/layout/core` and `@mincho-js/css/layout.css` entries remain
+compatible.
+
+Numeric lengths are CSS pixels. `Box` preserves natural content flow; `Stack`, `HStack` and `VStack`
 arrange children with Flexbox. `Item` describes an exceptional sibling relation.
 
 This first version implements a **native CSS subset** of the layout contract.
@@ -55,7 +62,7 @@ handles ordinary TS/TSX files without the additional Vite plugin.
 
 ```ts
 // toolbar.css.ts
-import { hstack } from "@mincho-js/css/layout";
+import { hstack } from "@mincho-js/layout/css";
 
 export const toolbar = hstack({
   width: 400,
@@ -89,7 +96,7 @@ runtime layout values.
 For a fixed, known DOM sequence, compile all sibling relations together:
 
 ```ts
-import { stackLayout } from "@mincho-js/css/layout";
+import { stackLayout } from "@mincho-js/layout/css";
 
 export const actions = stackLayout(
   { axis: "horizontal", width: 400, gap: 12 },
@@ -110,7 +117,7 @@ the same element: compose decoration with its one layout class instead.
 ## React DOM
 
 ```tsx
-import { HStack, Item } from "@mincho-js/react/layout";
+import { HStack, Item } from "@mincho-js/layout-react";
 
 <HStack width="stretch" gap={8} padding={24} align="center">
   <Item width={100} gapAfter="stretch">
@@ -173,7 +180,7 @@ query without forcing style calculation. For SSR, import the stylesheet so the
 server markup is styled before hydration:
 
 ```ts
-import "@mincho-js/css/layout.css";
+import "@mincho-js/layout/layout.css";
 ```
 
 To provide the sheet yourself, mark its `<style>` or stylesheet `<link>` with
@@ -185,6 +192,12 @@ siblings mixed with relations are errors. Use a relative `Box` to contain
 overlays. `Box` and `Item` start a natural-flow context for descendants.
 
 ### Compiled layout JSX
+
+For compiled Layout JSX with `@mincho-js/vite` or `@mincho-js/esbuild`,
+install `@mincho-js/css` and `@vanilla-extract/css` as direct application
+dependencies in addition to the packages used by the runtime examples. The
+compiled output uses the legacy CSS entries, so a transitive installation
+is not sufficient for strict dependency resolvers such as Yarn PnP.
 
 Production builds through `@mincho-js/vite` or `@mincho-js/esbuild` lower
 static Layout subtrees as part of the styled-component optimization by default
@@ -295,13 +308,13 @@ hugging parent or explicit spacing with distributed `justify`, run only in
 development, where Stacks pass their semantics through context. After mounting,
 the two modes differ when `process.env.NODE_ENV` is replaced by your bundler:
 
-|                  | Development                                                                                                                                                      | Production   |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Context, effects | Parent context, registrations and a validation loop per Stack                                                                                                    | None         |
-| DOM reads        | Computed styles of the Stack and its direct children                                                                                                             | None         |
-| Observation      | Subtree mutations, Stack and child sizes, window resize                                                                                                          | None         |
+|                  | Development                                                                                                                                                        | Production   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------ |
+| Context, effects | Parent context, registrations and a validation loop per Stack                                                                                                      | None         |
+| DOM reads        | Computed styles of the Stack and its direct children                                                                                                               | None         |
+| Observation      | Subtree mutations, Stack and child sizes, window resize                                                                                                            | None         |
 | Checks           | Parent-dependent checks, participant checks, duplicate boundary spaces, mixed text/out-of-flow siblings, CSS-hidden siblings, external CSS, custom `as` forwarding | Not detected |
-| Errors           | Thrown to the nearest React error boundary; Stacks end `valid`, `hidden` or `error`                                                                              | Not detected |
+| Errors           | Thrown to the nearest React error boundary; Stacks end `valid`, `hidden` or `error`                                                                                | Not detected |
 
 Development observes the DOM because computed styles can change without a DOM
 mutation, for example through media queries, container queries or ancestor
@@ -339,9 +352,16 @@ Run `yarn workspace @examples/layout-playground check` to check the demo's types
 
 ## Validation
 
-`yarn workspace @mincho-js/css test src/layout` covers normalization and
-extraction; `yarn workspace @mincho-js/react test src/layout` covers SSR. `yarn workspace @examples/layout-playground test:browser` checks real
-Chromium geometry, conditional roots, RTL, refs, StrictMode and hydration.
+From the repository root after installing dependencies, run
+`yarn test --filter=@mincho-js/layout --filter=@mincho-js/layout-react`.
+The root task builds the required workspace outputs before running the
+normalization, class-pattern and React SSR tests. Direct workspace test commands
+assume those build outputs already exist.
+
+For the playground browser and type checks, prepare workspace outputs using
+`yarn build --filter=@examples/layout-playground` from the repository root.
+`yarn workspace @examples/layout-playground test:browser` checks real Chromium
+geometry, conditional roots, RTL, refs, StrictMode and hydration.
 Install its browser with `yarn workspace @examples/layout-playground playwright install chromium`;
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` can select an existing browser.
 

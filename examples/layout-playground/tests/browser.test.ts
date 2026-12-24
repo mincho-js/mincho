@@ -5,7 +5,7 @@ import type { Browser, Page } from "playwright";
 import { resolve } from "node:path";
 import { createElement as h } from "react";
 import { renderToString } from "react-dom/server";
-import { HStack, Item } from "@mincho-js/react/layout";
+import { HStack, Item } from "@mincho-js/layout-react";
 import type * as Fixture from "./browser.fixture.js";
 
 declare global {

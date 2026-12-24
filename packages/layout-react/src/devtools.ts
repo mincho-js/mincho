@@ -15,7 +15,7 @@ import {
   useState
 } from "react";
 import type { ReactElement, Ref, RefCallback } from "react";
-import { fail } from "@mincho-js/css/layout/core";
+import { fail } from "@mincho-js/layout/core";
 import {
   registrations,
   stackContexts,
@@ -24,15 +24,12 @@ import {
   validateSizingDependency
 } from "./dom.js";
 import type { Registration, StackContextValue } from "./dom.js";
-import { checkParent } from "@mincho-js/css/layout/core";
+import { checkParent } from "@mincho-js/layout/core";
 import { attachRef } from "./refs.js";
-import type { LayoutKind, LayoutProps } from "@mincho-js/css/layout/core";
-import { normalizeBox } from "@mincho-js/css/layout/core";
-import type {
-  NormalizedBox,
-  NormalizedStack
-} from "@mincho-js/css/layout/core";
-import type { NativeStyle } from "@mincho-js/css/layout/core";
+import type { LayoutKind, LayoutProps } from "@mincho-js/layout/core";
+import { normalizeBox } from "@mincho-js/layout/core";
+import type { NormalizedBox, NormalizedStack } from "@mincho-js/layout/core";
+import type { NativeStyle } from "@mincho-js/layout/core";
 
 /** Parent semantics for development checks; production renders no Provider. */
 const LayoutParent = /* @__PURE__ */ createContext<StackContextValue | null>(

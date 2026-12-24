@@ -70,7 +70,7 @@ const sheets = new WeakMap<Document, Element>();
 /**
  * Installs the sheet in the host's document at commit, without a style/layout
  * read. A matching style/link marker lets applications own the sheet instead.
- * Server rendering needs `@mincho-js/css/layout.css` before hydration.
+ * Server rendering needs `@mincho-js/layout/layout.css` before hydration.
  */
 export function ensureLayoutStylesheet(document: Document) {
   const installed = sheets.get(document);

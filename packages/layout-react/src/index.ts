@@ -1,12 +1,12 @@
-import { layoutPropKeys, isLayoutOwnedStyle } from "@mincho-js/css/layout/core";
+import { layoutPropKeys, isLayoutOwnedStyle } from "@mincho-js/layout/core";
 import { createElement, forwardRef, useMemo } from "react";
 import type { CSSProperties, ElementType, ReactNode, Ref } from "react";
 import { useDevLayout } from "./devtools.js";
-import { fail } from "@mincho-js/css/layout/core";
-import { resolveLayout } from "@mincho-js/css/layout/core";
-import type { LayoutKind, LayoutProps } from "@mincho-js/css/layout/core";
+import { fail } from "@mincho-js/layout/core";
+import { resolveLayout } from "@mincho-js/layout/core";
+import type { LayoutKind, LayoutProps } from "@mincho-js/layout/core";
 import { mergeRefs } from "./refs.js";
-import { ensureLayoutStylesheet } from "@mincho-js/css/layout/core";
+import { ensureLayoutStylesheet } from "@mincho-js/layout/core";
 import type {
   BoxOptions,
   HStackOptions,
@@ -14,16 +14,16 @@ import type {
   ItemOptions,
   StackOptions,
   VStackOptions
-} from "@mincho-js/css/layout/core";
+} from "@mincho-js/layout/core";
 import type { LayoutComponent } from "./react-types.js";
 
 declare const process: { env: { NODE_ENV?: string } };
 
 export type * from "./react-types.js";
-export type * from "@mincho-js/css/layout/core";
-export { LayoutError } from "@mincho-js/css/layout/core";
+export type * from "@mincho-js/layout/core";
+export { LayoutError } from "@mincho-js/layout/core";
 export { inspectLayout } from "./dom.js";
-export { layoutCss } from "@mincho-js/css/layout/core";
+export { layoutCss } from "@mincho-js/layout/core";
 
 /*
  * Production renders only: declarations come from props, and the shared

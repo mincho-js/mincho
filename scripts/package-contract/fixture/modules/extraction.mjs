@@ -55,6 +55,7 @@ for (const mode of ["import", "require"]) {
     "extract-calls-commonjs",
     "layout",
     "layout-calls",
+    "layout-package-calls",
     "commonjs-conditions"
   ]) {
     const root = join(import.meta.dirname, "../extraction", name);
@@ -138,7 +139,7 @@ for (const mode of ["import", "require"]) {
     }
 
     for (const { code, css, label } of outputs) {
-      if (name === "layout" || name === "layout-calls") {
+      if (["layout", "layout-calls", "layout-package-calls"].includes(name)) {
         assert.doesNotMatch(
           code,
           /normalizeBox|normalizeRelations|appendCss/,
@@ -147,7 +148,7 @@ for (const mode of ["import", "require"]) {
       }
       const runtime = evaluate(code);
 
-      if (name === "layout" || name === "layout-calls") {
+      if (["layout", "layout-calls", "layout-package-calls"].includes(name)) {
         assertClasses(css, runtime.toolbar, label);
         assertClasses(css, runtime.staticLayout.className, label);
         for (const id of ["a", "b"]) {

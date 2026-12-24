@@ -56,6 +56,15 @@ export const builtInExtractionCalls: Readonly<
     "stackLayout",
     "compileLayoutClass"
   ],
+  "@mincho-js/layout/css": [
+    "box",
+    "stack",
+    "hstack",
+    "vstack",
+    "item",
+    "stackLayout",
+    "compileLayoutClass"
+  ],
   "@vanilla-extract/css": vanillaExtractAPIs,
   "@vanilla-extract/recipes": ["recipe"],
   "@vanilla-extract/sprinkles": [
