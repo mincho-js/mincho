@@ -1806,6 +1806,11 @@ const button = rules({
 
 ## Contributing
 
+When building this workspace from a fresh checkout, use
+`yarn build --filter=@mincho-js/css` from the repository root. The root build
+schedules the workspace dependencies (including `@mincho-js/layout`) first;
+a direct `yarn workspace @mincho-js/css build` assumes those outputs already exist.
+
 We welcome contributions! Please see our [Contributing Guide](/CONTRIBUTING.md) for more details.
 
 ## License

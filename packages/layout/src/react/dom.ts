@@ -1,11 +1,8 @@
-import { fail, layoutStaticAttribute } from "@mincho-js/css/layout/core";
-import { mainSize, normalizeBox } from "@mincho-js/css/layout/core";
-import { nativeItems } from "@mincho-js/css/layout/core";
-import type {
-  NormalizedBox,
-  NormalizedStack
-} from "@mincho-js/css/layout/core";
-import type { ItemRequirements, LayoutItem } from "@mincho-js/css/layout/core";
+import { fail, layoutStaticAttribute } from "../core.js";
+import { mainSize, normalizeBox } from "../core.js";
+import { nativeItems } from "../core.js";
+import type { NormalizedBox, NormalizedStack } from "../core.js";
+import type { ItemRequirements, LayoutItem } from "../core.js";
 
 /** What development diagnostics read from a parent Stack. */
 export interface StackContextValue {

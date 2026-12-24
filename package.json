@@ -68,6 +68,7 @@
     "@changesets/cli": "catalog:",
     "@mincho-js/css": "workspace:^",
     "@mincho-js/debug-log": "workspace:^",
+    "@mincho-js/layout": "workspace:^",
     "@monorepo-utils/workspaces-to-typescript-project-references": "catalog:",
     "@types/eslint": "catalog:",
     "@types/node": "catalog:",

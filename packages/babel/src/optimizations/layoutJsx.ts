@@ -17,7 +17,7 @@ import { registerImportMethod } from "../utils.js";
  * for the actual parent, so no component, context or effect remains. Elements
  * that need runtime values or behavior stay components.
  */
-const componentSource = "@mincho-js/react/layout";
+const componentSources = ["@mincho-js/react/layout", "@mincho-js/layout/react"];
 const classSource = "@mincho-js/css/layout";
 const stylesheetSource = "@mincho-js/css/layout.css";
 const kinds = ["Box", "Stack", "HStack", "VStack", "Item"] as const;
@@ -41,7 +41,9 @@ interface LoweringPlan {
 }
 
 function layoutKind(name: NodePath<t.Node>): Kind | undefined {
-  return kinds.find((kind) => name.referencesImport(componentSource, kind));
+  return kinds.find((kind) =>
+    componentSources.some((source) => name.referencesImport(source, kind))
+  );
 }
 
 function isStatic(value: unknown): value is Static {

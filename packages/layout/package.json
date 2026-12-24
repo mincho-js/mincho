@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@mincho-js/layout",
+  "description": "Intent-first native CSS layout patterns and React components",
+  "version": "0.0.0",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mincho-js/mincho.git",
+    "directory": "packages/layout"
+  },
+  "bugs": {
+    "url": "https://github.com/mincho-js/mincho/issues"
+  },
+  "homepage": "https://github.com/mincho-js/mincho/tree/main/packages/layout#readme",
+  "typings": "./dist/esm/index.d.ts",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.mjs",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./core": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      }
+    },
+    "./css": {
+      "import": {
+        "types": "./dist/esm/css.d.ts",
+        "default": "./dist/esm/css.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs/css.d.cts",
+        "default": "./dist/cjs/css.cjs"
+      }
+    },
+    "./react": {
+      "import": {
+        "types": "./dist/esm/react/index.d.ts",
+        "default": "./dist/esm/react/index.mjs"
+      },
+      "require": {
+        "types": "./dist/cjs/react/index.d.cts",
+        "default": "./dist/cjs/react/index.cjs"
+      }
+    },
+    "./layout.css": "./dist/esm/layout.css"
+  },
+  "publishConfig": {
+    "directory": "_release/package"
+  },
+  "files": [
+    "README.md",
+    "dist/",
+    "**/package.json"
+  ],
+  "scripts": {
+    "clean": "yarn g:clean",
+    "build": "yarn g:build",
+    "build:watch": "yarn g:build-watch",
+    "coverage": "yarn g:coverage",
+    "test": "yarn g:test",
+    "lint": "yarn g:lint",
+    "fix": "yarn g:fix",
+    "check": "yarn g:check"
+  },
+  "prettier": "prettier-config-custom",
+  "devDependencies": {
+    "@mincho-js/debug-log": "workspace:^",
+    "@types/node": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vanilla-extract/css": "catalog:",
+    "eslint-config-custom": "workspace:^",
+    "prettier-config-custom": "workspace:^",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "tsconfig-custom": "workspace:^",
+    "tslib": "catalog:",
+    "vite": "catalog:",
+    "vite-config-custom": "workspace:^",
+    "vitest": "catalog:"
+  },
+  "peerDependencies": {
+    "@vanilla-extract/css": "*",
+    "react": ">=16.8.0"
+  },
+  "peerDependenciesMeta": {
+    "@vanilla-extract/css": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  }
+}

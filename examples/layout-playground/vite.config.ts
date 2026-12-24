@@ -20,13 +20,13 @@ export default defineConfig({
       {
         find: "@mincho-js/react/layout",
         replacement: fileURLToPath(
-          new URL("../../packages/react/src/layout/index.ts", import.meta.url)
+          new URL("../../packages/layout/src/react/index.ts", import.meta.url)
         )
       },
       {
         find: "@mincho-js/css/layout/core",
         replacement: fileURLToPath(
-          new URL("../../packages/css/src/layout/core.ts", import.meta.url)
+          new URL("../../packages/layout/src/core.ts", import.meta.url)
         )
       }
     ]

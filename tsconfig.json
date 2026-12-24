@@ -24,6 +24,9 @@
       "path": "packages/integration"
     },
     {
+      "path": "packages/layout"
+    },
+    {
       "path": "packages/preset-tailwind"
     },
     {

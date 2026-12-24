@@ -14,6 +14,16 @@ function lower(source: string, styledComponents?: boolean) {
 }
 
 describe("styledComponents layout lowering", () => {
+  it("recognizes the independent Layout React entry", () => {
+    const { code, result } = babelTransform(
+      'import { HStack } from "@mincho-js/layout/react"; export const C = () => <HStack gap={8} />;',
+      { optimize: { styledComponents: true } }
+    );
+    expect(code).toContain('data-mincho-layout="HStack"');
+    expect(code).toContain('import "@mincho-js/css/layout.css";');
+    expect(result[1]).toContain('compileLayoutClass("HStack", {');
+  });
+
   it.each([
     "<Item width={p.width} />",
     "{p.list.map(x => <Item width={x.width} />)}",

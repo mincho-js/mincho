@@ -246,6 +246,7 @@
   "dependencies": {
     "@emotion/hash": "catalog:",
     "@fastify/deepmerge": "catalog:",
+    "@mincho-js/layout": "workspace:^",
     "@mincho-js/transform-to-vanilla": "workspace:^",
     "clsx": "catalog:",
     "postcss-selector-parser": "catalog:"
@@ -257,6 +258,7 @@
     "eslint-config-custom": "workspace:^",
     "playwright": "catalog:",
     "prettier-config-custom": "workspace:^",
+    "react": "catalog:",
     "tsconfig-custom": "workspace:^",
     "tslib": "catalog:",
     "vite": "catalog:",
@@ -264,6 +266,12 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "@vanilla-extract/css": "*"
+    "@vanilla-extract/css": "*",
+    "react": ">=16.8.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
   }
 }

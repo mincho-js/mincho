@@ -1,5 +1,10 @@
 # Layout components
 
+Layout is also available in the independent [@mincho-js/layout](../../layout/README.md) package.
+The canonical entry points are `@mincho-js/layout/core`,
+`@mincho-js/layout/css`, and `@mincho-js/layout/react`; the existing paths
+used below remain compatible.
+
 Intent-first layout patterns (`@mincho-js/css/layout`) and React DOM components
 (`@mincho-js/react/layout`). The pure model lives in `@mincho-js/css/layout/core`. Numeric lengths are CSS
 pixels. `Box` preserves natural content flow; `Stack`, `HStack` and `VStack`
@@ -295,13 +300,13 @@ hugging parent or explicit spacing with distributed `justify`, run only in
 development, where Stacks pass their semantics through context. After mounting,
 the two modes differ when `process.env.NODE_ENV` is replaced by your bundler:
 
-|                  | Development                                                                                                                                                      | Production   |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
-| Context, effects | Parent context, registrations and a validation loop per Stack                                                                                                    | None         |
-| DOM reads        | Computed styles of the Stack and its direct children                                                                                                             | None         |
-| Observation      | Subtree mutations, Stack and child sizes, window resize                                                                                                          | None         |
+|                  | Development                                                                                                                                                        | Production   |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------ |
+| Context, effects | Parent context, registrations and a validation loop per Stack                                                                                                      | None         |
+| DOM reads        | Computed styles of the Stack and its direct children                                                                                                               | None         |
+| Observation      | Subtree mutations, Stack and child sizes, window resize                                                                                                            | None         |
 | Checks           | Parent-dependent checks, participant checks, duplicate boundary spaces, mixed text/out-of-flow siblings, CSS-hidden siblings, external CSS, custom `as` forwarding | Not detected |
-| Errors           | Thrown to the nearest React error boundary; Stacks end `valid`, `hidden` or `error`                                                                              | Not detected |
+| Errors           | Thrown to the nearest React error boundary; Stacks end `valid`, `hidden` or `error`                                                                                | Not detected |
 
 Development observes the DOM because computed styles can change without a DOM
 mutation, for example through media queries, container queries or ancestor

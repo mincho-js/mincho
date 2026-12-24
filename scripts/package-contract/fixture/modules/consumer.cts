@@ -265,3 +265,25 @@ function checkScopedRecipes() {
   const Button = styled.button(rules.raw({ base: { px: "small" } }));
   return { className, Button };
 }
+
+// Both independent entries and legacy paths expose the same layout contract.
+import { normalizeStack as independentNormalizeStack } from "@mincho-js/layout";
+import { normalizeStack as independentCoreNormalizeStack } from "@mincho-js/layout/core";
+import { hstack as independentHStackPattern } from "@mincho-js/layout/css";
+import {
+  HStack as IndependentHStack,
+  type BoxProps as IndependentBoxProps
+} from "@mincho-js/layout/react";
+
+const independentBox: IndependentBoxProps<"a"> = {
+  as: "a",
+  href: "/",
+  width: 100
+};
+void [
+  independentNormalizeStack,
+  independentCoreNormalizeStack,
+  independentHStackPattern,
+  IndependentHStack,
+  independentBox
+];

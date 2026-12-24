@@ -1,19 +1,18 @@
 import type { ComponentPropsWithRef, ReactElement, ElementType } from "react";
-import type { WithAsProp } from "../index.js";
 import type {
   BoxOptions,
   HStackOptions,
   ItemOptions,
   StackOptions,
   VStackOptions
-} from "@mincho-js/css/layout/core";
+} from "../core.js";
 
 export type LayoutTag = keyof HTMLElementTagNameMap;
 type HostProps<T extends ElementType> = ComponentPropsWithRef<T>;
-type PolymorphicProps<T extends ElementType, P> = P &
-  WithAsProp<T> & {
-    debugLayout?: boolean;
-  } & Omit<HostProps<T>, keyof P | "as" | "dir" | "color">;
+type PolymorphicProps<T extends ElementType, P> = P & {
+  as?: T;
+  debugLayout?: boolean;
+} & Omit<HostProps<T>, keyof P | "as" | "dir" | "color">;
 
 export type BoxProps<T extends ElementType = "div"> = PolymorphicProps<
   T,

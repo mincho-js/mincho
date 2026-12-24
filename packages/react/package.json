@@ -158,6 +158,7 @@
   "dependencies": {
     "@mincho-js/css": "workspace:^",
     "@mincho-js/csstype": "catalog:",
+    "@mincho-js/layout": "workspace:^",
     "@mincho-js/transform-to-vanilla": "workspace:^"
   },
   "devDependencies": {
