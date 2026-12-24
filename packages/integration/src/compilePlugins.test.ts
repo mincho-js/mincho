@@ -54,6 +54,37 @@ async function scopePackageDirectory(root: string, installed: boolean) {
   return dir;
 }
 
+it.skipIf(process.platform === "win32")(
+  "watches the real file selected alongside injected define inputs",
+  async () => {
+    const { root } = await fixture();
+    const real = join(root, "<define:PALETTE>");
+    const unread = join(root, "<define:UNUSED>");
+    await Promise.all([
+      fs.writeFile(real, 'export default "teal"'),
+      fs.writeFile(unread, 'export default "pink"')
+    ]);
+    const filePath = join(root, "entry.js");
+    const result = await compile({
+      cwd: root,
+      filePath,
+      originalPath: filePath,
+      resolverCache: new Map(),
+      contents:
+        'import color from "./<define:PALETTE>"; export const colors = [color, PALETTE.accent];',
+      define: { PALETTE: '{"accent":"navy"}', UNUSED: "[]" }
+    });
+    expect(result.watchFiles).toContain(real);
+    expect(result.watchFiles).not.toContain(unread);
+    const mod = { exports: {} };
+    runInNewContext(result.source, {
+      module: mod,
+      require: createRequire(join(process.cwd(), "package.json"))
+    });
+    expect(mod.exports).toMatchObject({ colors: ["teal", "navy"] });
+  }
+);
+
 describe("caller loaders in child compilation", () => {
   it.each([false, true])(
     "retains virtual public APIs without granting artifact provenance (emits: %s)",

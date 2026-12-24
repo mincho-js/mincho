@@ -1,3 +1,7 @@
+import { readFileSync } from "node:fs";
+import { parseDefineRulesPresetArtifactV5 } from "@mincho-js/css/defineRules/registry";
+import { resolveExtractCallsFile } from "../extractionCalls/filesystem.js";
+import { isExternalModule, parseModuleProgram } from "../moduleGraph.js";
 import {
   hasCapturedPatternOwner,
   isIgnoredExtractionCall,
@@ -6,9 +10,14 @@ import {
 } from "./extractionPublication.js";
 import {
   getModuleReference,
+  getExtractionModuleReference,
+  isProvenModuleDataRead,
+  isWriteFreeImportAlias,
+  isWriteTarget,
   type ModuleReference
 } from "../commonjs/bindings.js";
 import {
+  isObjectPrototypeSetter,
   selectObjectLiteralMember,
   staticPropertyName
 } from "../staticCssEval/propertySelection.js";
@@ -28,10 +37,29 @@ import {
   createReplayAnalysis,
   type ReplayAnalysis
 } from "../extractionCalls/replayAnalysis.js";
-import type { ProgramScope } from "../types.js";
-import { isSupportedStaticCssPrimitiveLiteral } from "../staticCssEval/sameFile/primitives.js";
+import type { ProgramScope, RuleInput } from "../types.js";
+import { analyzeAliasedStaticCssEvalBindingMutation } from "../staticCssEval/sameFile/mutationAliases.js";
+import {
+  isSupportedStaticCssPrimitiveLiteral,
+  isUnaryNumericLiteral
+} from "../staticCssEval/sameFile/primitives.js";
 import { patternSelectionEnvironment } from "../jsxCssProp/patternExpressions.js";
-import { hasRuntimeBinding } from "../optimizations/runtimeSourceReference.js";
+import {
+  hasRuntimeBinding,
+  isRuntimeSourceReference
+} from "../optimizations/runtimeSourceReference.js";
+import {
+  isTransparentCssRuleWrapperExpression,
+  unwrapTransparentCssRuleExpression
+} from "../staticCssEval/candidates.js";
+import {
+  getterRuleWrites,
+  type ProjectedRuleWrite
+} from "./getterRuleWrites.js";
+import {
+  isRulesExtractionCall,
+  referencesMinchoMember
+} from "../extractionCalls/rules.js";
 import { hasDynamicScope } from "../optimizations/dynamicScope.js";
 
 interface ExtractionBindings {
@@ -41,10 +69,12 @@ interface ExtractionBindings {
   owners: Map<string, Binding>;
   references: WeakMap<t.Identifier, Binding>;
   extractedReferences: WeakSet<t.Node>;
-  publishedRuleArguments: WeakSet<t.Node>;
+  publishedRuleReads: WeakSet<t.Node>;
+  orderedSnapshots: WeakSet<t.Node>;
   executedBranches: WeakMap<t.Node, readonly string[]>;
   selectedRoots: WeakSet<t.VariableDeclaration>;
   writeStatements: WeakSet<t.Node>;
+  getterStores: WeakMap<t.Node, Set<t.Node>>;
   selfInitializers: WeakMap<t.VariableDeclarator, t.VariableDeclaration>;
   initializerDependencies: WeakMap<t.VariableDeclarator, t.VariableDeclarator>;
 }
@@ -64,10 +94,12 @@ function getState(program: ProgramScope): ExtractionBindings {
       owners: new Map(),
       references: new WeakMap(),
       extractedReferences: new WeakSet(),
-      publishedRuleArguments: new WeakSet(),
+      publishedRuleReads: new WeakSet(),
+      orderedSnapshots: new WeakSet(),
       executedBranches: new WeakMap(),
       selectedRoots: new WeakSet(),
       writeStatements: new WeakSet(),
+      getterStores: new WeakMap(),
       selfInitializers: new WeakMap(),
       initializerDependencies: new WeakMap()
     };
@@ -120,6 +152,7 @@ function isPrimitiveLiteral(node: t.Node): boolean {
   return (
     t.isStringLiteral(node) ||
     t.isNumericLiteral(node) ||
+    (t.isExpression(node) && isUnaryNumericLiteral(node)) ||
     t.isBooleanLiteral(node) ||
     t.isNullLiteral(node)
   );
@@ -136,7 +169,7 @@ function isClosedInitializer(path: NodePath<t.Expression | null | undefined>) {
   );
 }
 
-type DataWrite = Binding | NodePath<t.ExpressionStatement>;
+type DataWrite = Binding | NodePath<t.ExpressionStatement> | ProjectedRuleWrite;
 
 /** Only the write itself may execute again on the sidecar's private object. */
 function isOnlyWrite(expression: t.Node | null | undefined, write: t.Node) {
@@ -194,79 +227,1148 @@ function isStockCss(reference: ModuleReference | null | undefined) {
   );
 }
 
-function isStockCssRuleRead(
-  call: NodePath<t.CallExpression>,
-  rule: t.Node,
-  consumer?: ModuleReference
-) {
-  const args = call.node.arguments;
-  if (args[0] !== rule) return false;
-  const reference = consumer ?? getModuleReference(call.get("callee"));
-  // A literal debug ID cannot mutate the rule before css snapshots it.
-  return (
-    isStockCss(reference) &&
-    (args.length === 1 ||
-      (reference?.kind === "import" &&
-        args.length === 2 &&
-        t.isStringLiteral(args[1])))
-  );
+// Only the style operand may own a store. Labels and selectors are checked
+// for safe evaluation separately.
+function ruleArgument(reference: ModuleReference | null | undefined) {
+  if (
+    reference?.source !== "@mincho-js/css" ||
+    reference.unsafe ||
+    reference.members.length !== 1
+  )
+    return;
+  switch (reference.members[0]) {
+    case "css":
+    case "rules":
+      return 0;
+    case "globalCss":
+      return 1;
+  }
 }
 
-/** An ESM rule can replay a direct write to its own literal field at the
- * original statement or sibling declarator. The CSS call snapshots the rule. */
-function precedingEsmRuleWrites(
-  binding: Binding,
-  read: NodePath<t.Identifier | t.JSXIdentifier>,
-  published: WeakSet<t.Node>
-): DataWrite[] | null {
+function ruleOperands(call: NodePath<t.CallExpression>) {
+  const callee = call.get("callee");
+  const direct = ruleArgument(getModuleReference(callee));
+  const recipe = direct === undefined && isRulesExtractionCall(callee, true);
+  const extended =
+    recipe &&
+    callee.isMemberExpression() &&
+    staticPropertyName(callee.node.property, callee.node.computed) ===
+      "extends";
+  const index = recipe ? (extended ? 1 : 0) : direct;
+  const args = call.get("arguments");
+  return {
+    recipe,
+    rule: index === undefined ? undefined : args[index],
+    // The parent is a recipe handle. Its capture is checked independently.
+    others: args.filter((_, i) => i !== index && !(extended && i === 0))
+  };
+}
+
+/** Follow evaluated data operands, never a call's result or a deferred capture.
+ * A member or copy in a local initializer observes the value there, even if
+ * its result is consumed by a much later publication. */
+function ruleReadSite(read: NodePath<t.Node>, analysis: ReplayAnalysis) {
+  let value = read;
+  let observes = false;
+  while (value.parentPath) {
+    const parent = value.parentPath;
+    if (parent.isCallExpression()) {
+      if (
+        value.listKey === "arguments" &&
+        parent.node.arguments.length === 1 &&
+        isRawHelper(parent.get("callee"))
+      ) {
+        value = parent;
+        continue;
+      }
+      if (ruleOperands(parent).rule === value && !value.isSpreadElement())
+        return parent;
+      return;
+    }
+    if (parent.isVariableDeclarator()) {
+      if (
+        value.key === "init" &&
+        ruleScope(parent.parentPath) &&
+        (!t.isIdentifier(parent.node.id) || (observes && ruleAlias(value)))
+      )
+        return parent;
+      return;
+    }
+    if (parent.isFunction() || parent.isStatement()) return;
+    const plan = analysis.branches.plan(parent);
+    if (
+      plan.kind !== "known" ||
+      !plan.operands.some((operand) => operand.path === value)
+    )
+      return;
+    if (plan.operation === "observation") {
+      if (
+        !parent.isMemberExpression() &&
+        !parent.isOptionalMemberExpression() &&
+        !(
+          parent.isSpreadElement() &&
+          (parent.parentPath.isObjectExpression() ||
+            parent.parentPath.isArrayExpression())
+        )
+      )
+        return;
+      observes = true;
+    } else if (plan.operation !== "inert") return;
+    if (
+      parent.isArrayExpression() ||
+      parent.isObjectExpression() ||
+      analysis.branches.result(parent) === value
+    )
+      observes = true;
+    value = parent;
+  }
+}
+
+function moduleDeclaration(declaration: NodePath<t.Node>) {
+  const parent = declaration.parentPath;
+  return parent?.isExportNamedDeclaration() ? parent.parentPath : parent;
+}
+
+function ruleScope(declaration: NodePath<t.Node>) {
+  const scope = moduleDeclaration(declaration);
+  if (
+    scope?.isProgram() ||
+    (scope?.isBlockStatement() &&
+      scope.parentPath.isFunction() &&
+      scope.key === "body")
+  )
+    return scope;
+}
+
+function ruleDeclaration(value: NodePath<t.Node>) {
+  const call = value.parentPath;
+  if (
+    value.listKey === "arguments" &&
+    call?.isCallExpression() &&
+    call.node.arguments.length === 1 &&
+    isRawHelper(call.get("callee"))
+  )
+    value = call;
+  const declaration = value.parentPath;
+  if (
+    !declaration?.isVariableDeclarator() ||
+    value.key !== "init" ||
+    !ruleScope(declaration.parentPath)
+  )
+    return;
+  return declaration;
+}
+
+function ruleAlias(value: NodePath<t.Node>) {
+  const declaration = ruleDeclaration(value);
+  if (!declaration) return;
+  const id = declaration.get("id");
+  if (!id.isIdentifier()) return;
+  const binding = id.scope.getBinding(id.node.name);
+  if (binding?.constant && binding.path === declaration) return binding;
+}
+
+function ruleDataBinding(binding: Binding) {
   // A read may name an immutable alias of the original literal.
   while (binding.path.isVariableDeclarator()) {
     const init = binding.path.get("init");
-    if (!init.isIdentifier() || localAlias(init) !== binding) break;
+    if (!init.isIdentifier() || !t.isIdentifier(binding.path.node.id)) break;
     const prior = init.scope.getBinding(init.node.name);
+    // Imports and generated class identifiers belong to the publication
+    // scheduler. Only local declarations can lead to a writable literal.
+    if (!prior?.path.isVariableDeclarator()) break;
     if (
-      !prior?.path.isVariableDeclarator() ||
+      ruleAlias(init) !== binding ||
       !initializationDominatesRead(prior.path, init)
     )
       return null;
     binding = prior;
   }
-  const declaration = binding.path;
-  if (
-    !binding.constant ||
-    !declaration.isVariableDeclarator() ||
-    !t.isIdentifier(declaration.node.id) ||
-    !t.isObjectExpression(declaration.node.init)
-  )
-    return [];
-  const root = declaration.parentPath;
-  const program = root.parentPath;
-  if (!program?.isProgram()) return [];
+  return binding;
+}
 
+// A local allocation carries its own slots and their identities. An imported
+// value alone proves nothing about its members, coercions or identity.
+type RuleData = "scalar" | "opaque" | "choice" | t.Function | RuleAllocation;
+
+function ruleFunctionReturn(fn: RuleData | undefined) {
+  if (
+    !fn ||
+    typeof fn === "string" ||
+    fn instanceof RuleAllocation ||
+    fn.async ||
+    fn.generator
+  )
+    return;
+  const body = fn.body;
+  const result = t.isBlockStatement(body)
+    ? body.body.length === 1 &&
+      t.isReturnStatement(body.body[0]) &&
+      body.body[0].argument
+    : body;
+  if (result) return { fn, result: unwrapTransparentCssRuleExpression(result) };
+}
+
+function isClosedRuleFunction(fn: RuleData | undefined) {
+  const body = ruleFunctionReturn(fn);
+  return (
+    !!body &&
+    !body.fn.params.length &&
+    isSupportedStaticCssPrimitiveLiteral(body.result)
+  );
+}
+
+class RuleAllocation extends Map<string, RuleData> {
+  readonly owner?: Binding;
+  readonly projections = new Set<Binding>();
+  readonly array: boolean;
+  readonly literal: t.ObjectExpression | t.ArrayExpression;
+
+  constructor(path: NodePath<t.ObjectExpression | t.ArrayExpression>) {
+    super();
+    this.literal = path.node;
+    this.array = path.isArrayExpression();
+    const declaration = path.findParent((parent) =>
+      parent.isVariableDeclarator()
+    );
+    if (declaration?.isVariableDeclarator()) {
+      const init = declaration.get("init");
+      if (init.isExpression()) this.owner = ruleAlias(init);
+    }
+  }
+}
+
+function ruleMember(
+  receiver: RuleData | undefined,
+  member: NodePath<t.MemberExpression | t.OptionalMemberExpression>,
+  analysis: ReplayAnalysis
+) {
+  const property = member.get("property");
+  const literal =
+    member.node.computed && property.isIdentifier() && !isWriteTarget(member)
+      ? analysis.branches.initializedConst(property)
+      : undefined;
+  const key = staticPropertyName(
+    literal?.node ?? member.node.property,
+    member.node.computed
+  );
+  if (!(receiver instanceof RuleAllocation) || key === null) return;
+  // Array length is an own scalar, but never an element of a spread.
+  if (receiver.array && key === "length" && !isWriteTarget(member))
+    return "scalar";
+  return receiver.get(key);
+}
+
+// The proof describes the initial slots. Don't keep using it after a store
+// which could turn a scalar snapshot into a shared reference or remove a key.
+function preservesRuleSlots(
+  before: RuleData,
+  after: RuleData | undefined
+): boolean {
+  if (!(before instanceof RuleAllocation)) return after === "scalar";
+  if (
+    !(after instanceof RuleAllocation) ||
+    before.array !== after.array ||
+    before.size !== after.size
+  )
+    return false;
+  for (const [key, field] of before)
+    if (!preservesRuleSlots(field, after.get(key))) return false;
+  return true;
+}
+
+// Erased wrappers preserve a member's receiver. Stop at real value
+// operations (including sequences), which can discard the reference.
+function ruleAccessPath(reference: NodePath<t.Node>) {
+  const members: NodePath<t.MemberExpression | t.OptionalMemberExpression>[] =
+    [];
+  let slot = reference;
+  while (slot.parentPath) {
+    const parent = slot.parentPath;
+    if (
+      slot.key === "object" &&
+      (parent.isMemberExpression() || parent.isOptionalMemberExpression())
+    )
+      members.push(parent);
+    else if (
+      slot.key !== "expression" ||
+      !parent.isExpression() ||
+      !isTransparentCssRuleWrapperExpression(parent.node)
+    )
+      break;
+    slot = parent;
+  }
+  const call = slot.parentPath;
+  const invocation =
+    slot.key === "callee" &&
+    (call?.isCallExpression() || call?.isOptionalCallExpression())
+      ? call
+      : undefined;
+  return { slot, members, invocation };
+}
+
+function ruleAccess(
+  reference: NodePath<t.Node>,
+  shape: RuleAllocation,
+  analysis: ReplayAnalysis
+) {
+  const { slot, members, invocation } = ruleAccessPath(reference);
+  let observed: RuleData | undefined = shape;
+  for (const member of members)
+    observed = ruleMember(observed, member, analysis);
+  return { slot, observed, invocation };
+}
+
+// Keep the live import. A copied member must be primitive and a spread
+// must enumerate only own primitive values, including every observed key.
+function importedRuleMember(
+  member: NodePath<t.Node>,
+  program: ProgramScope,
+  projection?: string[] | "preset"
+) {
+  const preset = projection === "preset";
+  const spread = preset ? undefined : projection;
+  const keys: string[] = [];
+  let object: NodePath<t.Node> = member;
+  while (object.isMemberExpression() || object.isOptionalMemberExpression()) {
+    const key = staticPropertyName(object.node.property, object.node.computed);
+    if (key === null) return false;
+    keys.unshift(key);
+    const current: NodePath<t.MemberExpression | t.OptionalMemberExpression> =
+      object;
+    object = current.get("object");
+  }
+  if (!object.isIdentifier()) return false;
+  const binding = object.scope.getBinding(object.node.name);
+  if (
+    !binding ||
+    !isWriteFreeImportAlias(binding) ||
+    !binding.path.isImportSpecifier() ||
+    !binding.path.parentPath.isImportDeclaration()
+  )
+    return false;
+  if (
+    !binding.referencePaths.every((ref) => {
+      if (!isRuntimeSourceReference(ref)) return true;
+      // The whole preset must only reach this factory configuration.
+      if (preset) return ref.node === member.node;
+      if (spread)
+        return (
+          ref.parentPath?.isSpreadElement() &&
+          ref.parentPath.parentPath?.isObjectExpression()
+        );
+      const { slot, members, invocation } = ruleAccessPath(ref);
+      let prefix = 0;
+      for (const read of members) {
+        if (prefix === keys.length) break;
+        const key = staticPropertyName(read.node.property, read.node.computed);
+        if (key === null) return false;
+        prefix = key === keys[prefix] ? prefix + 1 : keys.length;
+      }
+      // Giving another binding a prefix object could allow a later write
+      // to the projected field, even with a constant producer binding.
+      return (
+        prefix === keys.length &&
+        members.length > 0 &&
+        !isWriteTarget(slot) &&
+        !invocation
+      );
+    })
+  )
+    return false;
+  const { filename, ruleInputs, effectImports, extractCalls } =
+    program.minchoData;
+  const source = binding.path.parentPath.node.source.value;
+  if (!projection && extractCalls?.resolvedSources?.import[source])
+    return isProvenModuleDataRead(member);
+  if (!filename || (!preset && !/^\.{1,2}\//.test(source))) return false;
+  const imported = binding.path.node.imported;
+  const name = t.isIdentifier(imported) ? imported.name : imported.value;
+  // A second binding of this export can expose the same mutable object.
+  if (
+    preset &&
+    Object.values(program.bindings).some(
+      (other) =>
+        other !== binding &&
+        other.referenced &&
+        other.path.parentPath?.isImportDeclaration() &&
+        other.path.parentPath.node.source.value === source &&
+        (other.path.isImportNamespaceSpecifier() ||
+          (other.path.isImportDefaultSpecifier() && name === "default") ||
+          (other.path.isImportSpecifier() &&
+            staticPropertyName(other.path.node.imported, false) === name))
+    )
+  )
+    return false;
+  const input: RuleInput = {
+    source,
+    name,
+    keys,
+    spread,
+    ...(preset && { preset: true }),
+    effects: [...(effectImports ?? [])]
+  };
+  if (ruleInputs) {
+    if (
+      !ruleInputs.some((read) => JSON.stringify(read) === JSON.stringify(input))
+    )
+      ruleInputs.push(input);
+    return true;
+  }
+  if (input.effects.length)
+    throw new Error(
+      "unproven initialization order for " +
+        source +
+        " through " +
+        input.effects.join(", ")
+    );
+  const file = resolveExtractCallsFile(filename, source, "import");
+  if (!file || isExternalModule(file)) return false;
+  try {
+    return verifyRuleInput(input, file, readFileSync(file, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+export function verifyRuleInput(
+  { name, keys, spread, preset }: RuleInput,
+  file: string,
+  source: string
+) {
+  let found = false;
+  try {
+    const producer = parseModuleProgram(file, source);
+    for (const node of producer.node.body) {
+      if (
+        !t.isExportNamedDeclaration(node) ||
+        !t.isVariableDeclaration(node.declaration, { kind: "const" })
+      )
+        return false;
+      for (const { id, init } of node.declaration.declarations) {
+        if (!t.isIdentifier(id) || !init || !ownDataLiteral(init)) return false;
+        if (id.name !== name) continue;
+        if (preset) {
+          // Published presets are JSON. Validate the selected export and its
+          // graph hashes without executing producer code or trusting its name.
+          if (
+            !t.isObjectExpression(init) ||
+            init.start == null ||
+            init.end == null
+          )
+            return false;
+          parseDefineRulesPresetArtifactV5(
+            JSON.parse(source.slice(init.start, init.end))
+          );
+          found = true;
+          continue;
+        }
+        let value: t.Node = init;
+        for (const key of keys) {
+          if (!t.isObjectExpression(value)) return false;
+          const field: t.ObjectExpression["properties"][number] | undefined =
+            value.properties.findLast(
+              (prop) =>
+                t.isObjectProperty(prop) &&
+                staticPropertyName(prop.key, false) === key
+            );
+          if (!t.isObjectProperty(field)) return false;
+          value = field.value;
+        }
+        if (spread) {
+          if (!t.isObjectExpression(value)) return false;
+          const fields = literalDataFields(value);
+          found =
+            !!fields &&
+            [...fields.values()].every(Boolean) &&
+            spread.every((key) => fields.has(key));
+        } else found = isPrimitiveLiteral(value);
+      }
+    }
+  } catch {
+    return false;
+  }
+  return found;
+}
+
+function scalarWrites(
+  binding: Binding,
+  read: NodePath<t.Identifier | t.JSXIdentifier>
+) {
+  if (
+    !binding.path.isVariableDeclarator() ||
+    !initializationDominatesRead(binding.path, read)
+  )
+    return null;
+  const writes: DataWrite[] = [];
+  const body = moduleDeclaration(binding.path.parentPath);
+  for (const change of binding.constantViolations) {
+    if (!change.isAssignmentExpression({ operator: "=" })) return null;
+    const target = change.get("left");
+    if (
+      !target.isIdentifier({ name: binding.identifier.name }) ||
+      !isPrimitiveLiteral(change.node.right) ||
+      !change.parentPath.isExpressionStatement() ||
+      change.parentPath.parentPath !== body ||
+      change.node.end == null ||
+      read.node.start == null ||
+      change.getFunctionParent() !== read.getFunctionParent() ||
+      !initializationDominatesRead(binding.path, target)
+    )
+      return null;
+    if (change.node.end <= read.node.start) writes.push(change.parentPath);
+  }
+  return writes;
+}
+
+// A rule factory is observed through a method call, never as style data.
+// Keep this proof local to that read, so publishing the receiver itself or
+// reading a getter still requires the ordinary allocation proof.
+function isRuleFactoryRead(
+  binding: Binding,
+  init: NodePath<t.Expression>,
+  read: NodePath<t.Node>
+) {
+  if (!binding.constant || binding.kind !== "const") return false;
+  const member = read.parentPath;
+  const call = member?.parentPath;
+  const method =
+    member?.isMemberExpression() &&
+    read.key === "object" &&
+    member.key === "callee" &&
+    call?.isCallExpression()
+      ? staticPropertyName(member.node.property, member.node.computed)
+      : null;
+  if (init.isCallExpression()) {
+    const factory = getModuleReference(init.get("callee"));
+    if (
+      factory?.source !== "@mincho-js/css" ||
+      factory.unsafe ||
+      factory.members[0] !== "defineRules" ||
+      isIgnoredExtractionCall(init)
+    )
+      return false;
+    const extended =
+      factory.members.length === 2 && factory.members[1] === "extends";
+    const args = init.get("arguments");
+    if (
+      (!extended && factory.members.length !== 1) ||
+      args.length !== (extended ? 2 : 1) ||
+      (extended && !args[0]?.isIdentifier())
+    )
+      return false;
+    const config = args[extended ? 1 : 0]!;
+    if (!config.isObjectExpression() || !isRuleConfig(config, true))
+      return false;
+    const parent =
+      member?.isCallExpression() &&
+      read.listKey === "arguments" &&
+      read.key === 0 &&
+      referencesMinchoMember(
+        member.get("callee"),
+        "defineRules",
+        "extends",
+        true
+      );
+    // A direct projection of a closed preset calls the same css factory
+    // as owner.css(...). Do not duplicate defaults or computed reads.
+    const id = binding.path.isVariableDeclarator() && binding.path.node.id;
+    if (id && t.isObjectPattern(id))
+      return (
+        !extended &&
+        member?.isCallExpression() === true &&
+        read.key === "callee" &&
+        id.properties.every(
+          (property) =>
+            t.isObjectProperty(property) &&
+            !property.computed &&
+            t.isIdentifier(property.value) &&
+            (t.isIdentifier(property.key, { name: "css" }) ||
+              t.isIdentifier(property.key, { name: "preset" }))
+        ) &&
+        id.properties.some(
+          (property) =>
+            t.isObjectProperty(property) &&
+            t.isIdentifier(property.key, { name: "css" }) &&
+            property.value === binding.identifier
+        )
+      );
+    if (!parent && method !== "css") return false;
+    // Later exports and writes still require the scoped strategy. They
+    // cannot affect a preceding synchronous call.
+    return binding.referencePaths.every(
+      (ref) =>
+        ref.node === read.node ||
+        ref.parentPath?.isExportSpecifier() ||
+        (!read.getFunctionParent() &&
+          !ref.getFunctionParent() &&
+          (ref.node.start ?? -1) > (read.node.start ?? Infinity)) ||
+        (ref.key === "object" &&
+          ref.parentPath?.isMemberExpression() &&
+          ref.parentPath.key === "callee" &&
+          ref.parentPath.parentPath.isCallExpression() &&
+          staticPropertyName(
+            ref.parentPath.node.property,
+            ref.parentPath.node.computed
+          ) === "css")
+    );
+  }
+  if (!method || !call?.isCallExpression() || !init.isObjectExpression())
+    return false;
+  const [fn] = init.node.properties;
+  if (
+    init.node.properties.length !== 1 ||
+    !t.isObjectMethod(fn, { kind: "method" }) ||
+    fn.computed ||
+    fn.async ||
+    fn.generator ||
+    staticPropertyName(fn.key, false) !== method ||
+    !binding.referencePaths.every((ref) => ref.node === read.node) ||
+    !fn.params.every((param) => t.isIdentifier(param)) ||
+    !call.node.arguments.every(isPrimitiveLiteral)
+  )
+    return false;
+  const [statement] = fn.body.body;
+  if (
+    fn.body.body.length !== 1 ||
+    !t.isReturnStatement(statement) ||
+    !t.isObjectExpression(statement.argument)
+  )
+    return false;
+  return statement.argument.properties.every(
+    (field) =>
+      t.isObjectProperty(field) &&
+      !field.computed &&
+      !isObjectPrototypeSetter(field) &&
+      (isPrimitiveLiteral(field.value) ||
+        (t.isIdentifier(field.value) &&
+          fn.params.some(
+            (param) =>
+              t.isIdentifier(param) &&
+              t.isIdentifier(field.value, { name: param.name })
+          )))
+  );
+}
+
+function isRuleConfig(value: NodePath<t.Node>, root = false): boolean {
+  if (value.isObjectExpression())
+    return value.get("properties").every((field) => {
+      if (
+        !field.isObjectProperty() ||
+        field.node.computed ||
+        isObjectPrototypeSetter(field.node)
+      )
+        return false;
+      const item = field.get("value");
+      if (isRuleConfig(item)) return true;
+      return (
+        root &&
+        staticPropertyName(field.node.key, false) === "presets" &&
+        item.isIdentifier() &&
+        importedRuleMember(
+          item,
+          field.scope.getProgramParent() as ProgramScope,
+          "preset"
+        )
+      );
+    });
+  if (value.isArrayExpression())
+    return value
+      .get("elements")
+      .every((item) => item.isExpression() && isRuleConfig(item));
+  return (
+    isPrimitiveLiteral(value.node) ||
+    (value.isIdentifier() && !value.scope.getBinding(value.node.name))
+  );
+}
+
+/** Check every operation in the pattern, even when only one name is read.
+ * The allocation describes own data only. Its uses up to the binding site
+ * must separately pass the same ordered write check as a member read. */
+function ruleProjections(
+  declaration: NodePath<t.VariableDeclarator>,
+  source: RuleAllocation,
+  analysis: ReplayAnalysis,
+  data: (node: NodePath<t.Node>) => RuleData | undefined
+) {
+  const id = declaration.get("id");
+  const defaults = new Map<t.AssignmentPattern, boolean | undefined>();
+  if (
+    source.literal !== declaration.node.init &&
+    (!analysis.environment.localRealm?.observation.bindingsCurrent ||
+      analysis.environment.localRealm.observation.hasGlobalEval ||
+      source.owner?.scope.path.isProgram({ sourceType: "script" }))
+  )
+    return;
+  if (
+    !analysis.everyPattern(
+      id,
+      (part) => part.isExpression() && !!data(part),
+      source.literal,
+      undefined,
+      {
+        nativeArrayIteration: analysis.environment.nativeArrayIteration,
+        defaultSelection: (pattern, taken) => defaults.set(pattern, taken)
+      }
+    )
+  )
+    return;
+
+  const selected = new Map<Binding, RuleData>();
+  function project(
+    part: NodePath<t.Node>,
+    value: RuleData | undefined
+  ): boolean {
+    if (part.isIdentifier()) {
+      const binding = part.scope.getBinding(part.node.name);
+      if (
+        !binding ||
+        binding.path !== declaration ||
+        binding.identifier !== part.node ||
+        !binding.constant
+      )
+        return false;
+      // The pattern's effects have already been checked. An unused sibling
+      // needs no identity, but an unknown value cannot prove a read safe.
+      if (!value || value === "opaque") return !binding.referenced;
+      selected.set(binding, value);
+      return true;
+    }
+    if (part.isRestElement()) return project(part.get("argument"), undefined);
+    if (part.isAssignmentPattern()) {
+      // A scalar slot initially containing undefined may have been overwritten.
+      // Only absent slots or a fresh initializer prove a taken default here.
+      const taken = defaults.get(part.node);
+      if (taken && (!value || declaration.node.init === source.literal))
+        return project(part.get("left"), data(part.get("right")));
+      return taken === false && project(part.get("left"), value);
+    }
+    if (!(value instanceof RuleAllocation)) return false;
+    if (part.isObjectPattern()) {
+      return part.get("properties").every((property) => {
+        if (!property.isObjectProperty()) return project(property, undefined);
+        const key = staticPropertyName(
+          property.node.key,
+          property.node.computed
+        );
+        return (
+          key !== null &&
+          project(
+            property.get("value"),
+            value.array && key === "length" ? "scalar" : value.get(key)
+          )
+        );
+      });
+    }
+    if (part.isArrayPattern() && value.array)
+      return part
+        .get("elements")
+        .every(
+          (element, index) =>
+            !element.node ||
+            project(element as NodePath<t.Node>, value.get(String(index)))
+        );
+    return false;
+  }
+  if (!project(id, source)) return;
+  for (const [binding, value] of selected)
+    if (value instanceof RuleAllocation) value.projections.add(binding);
+  return selected;
+}
+
+function bindingData(
+  binding: Binding,
+  init: NodePath<t.Expression>,
+  analysis: ReplayAnalysis,
+  data: (node: NodePath<t.Node>) => RuleData | undefined
+) {
+  const value = data(init);
+  if (!binding.path.isVariableDeclarator()) return;
+  if (t.isIdentifier(binding.path.node.id)) return value;
+  if (value instanceof RuleAllocation)
+    return ruleProjections(binding.path, value, analysis, data)?.get(binding);
+}
+
+// Both public raw helpers return their operand. Check the full member
+// path so a local lookalike or overwritten method cannot authorize replay.
+function isRawReference(reference: ModuleReference | null) {
+  return (
+    reference?.source === "@mincho-js/css" &&
+    !reference.unsafe &&
+    reference.members.length === 2 &&
+    (reference.members[0] === "css" || reference.members[0] === "rules") &&
+    reference.members[1] === "raw"
+  );
+}
+
+function isRawHelper(path: NodePath<t.Node>) {
+  if (!isRawReference(getModuleReference(path))) return false;
+  const safe = getExtractionModuleReference(path, (callee, role) => {
+    if (role !== "callee") return false;
+    const reference = getModuleReference(callee);
+    return ruleArgument(reference) !== undefined || isRawReference(reference);
+  });
+  return !!safe && !safe.unsafe;
+}
+
+function ruleData(
+  analysis: ReplayAnalysis,
+  program: ProgramScope,
+  reads?: Set<t.Node>
+) {
+  const known = new Map<t.Node, RuleData | undefined>();
+  function data(value: NodePath<t.Node>): RuleData | undefined {
+    reads?.add(value.node);
+    if (known.has(value.node)) return known.get(value.node);
+    known.set(value.node, undefined);
+    const result = describe(value);
+    known.set(value.node, result);
+    return result;
+  }
+  function describe(value: NodePath<t.Node>): RuleData | undefined {
+    if (value.isIdentifier()) {
+      if (isPublishedSidecarValue(program, value)) return "opaque";
+      const binding = value.scope.getBinding(value.node.name);
+      if (!binding)
+        return value.node.name === "undefined" ? "scalar" : undefined;
+      if (isWriteFreeImportAlias(binding)) return "opaque";
+      if (binding.constant && binding.path.isFunctionDeclaration())
+        return binding.path.node;
+      if (!binding.constant && binding.path.isVariableDeclarator()) {
+        const init = binding.path.get("init");
+        if (
+          (!init.node || (init.isExpression() && data(init) === "scalar")) &&
+          scalarWrites(binding, value)
+        )
+          return "scalar";
+        return;
+      }
+      if (
+        !binding.constant ||
+        !binding.path.isVariableDeclarator() ||
+        (!initializationDominatesRead(binding.path, value) &&
+          !(
+            binding.kind === "var" &&
+            binding.scope.path.isProgram() &&
+            binding.path.node.end != null &&
+            value.node.start != null &&
+            binding.path.node.end < value.node.start &&
+            sharesExecutionContext(
+              binding.path.parentPath,
+              value,
+              analysis,
+              binding
+            )
+          ))
+      )
+        return;
+      const init = binding.path.get("init");
+      return init.isExpression()
+        ? bindingData(binding, init, analysis, data)
+        : undefined;
+    }
+    // Creating a lazy entry doesn't run its body. Its captures are collected
+    // separately and cannot establish an eager read for a write.
+    if (value.isArrowFunctionExpression() || value.isFunctionExpression())
+      return value.node;
+    if (value.isCallExpression() || value.isOptionalCallExpression()) {
+      const call: NodePath<t.CallExpression | t.OptionalCallExpression> = value;
+      if (value.isCallExpression() && isRawHelper(value.get("callee"))) {
+        const args = value.get("arguments");
+        if (args.length === 1 && args[0]?.isExpression()) return data(args[0]);
+        return;
+      }
+      if (value.isCallExpression() && analysis.closedMathCall(value))
+        return "scalar";
+      if (
+        isClosedRuleFunction(data(call.get("callee"))) &&
+        call.get("arguments").every((arg) => arg.isExpression() && data(arg))
+      )
+        return "scalar";
+      return;
+    }
+    if (value.isFunction() || isObjectPrototypeSetter(value.node)) return;
+    if (value.isObjectExpression()) {
+      const slots = new RuleAllocation(value);
+      for (const property of value.get("properties")) {
+        if (property.isSpreadElement()) {
+          const argument = property.get("argument");
+          const source = data(argument);
+          if (!(source instanceof RuleAllocation)) {
+            if (!argument.isIdentifier()) return;
+            const observed: string[] = [];
+            for (const ref of slots.owner?.referencePaths ?? []) {
+              const access = ref.parentPath;
+              if (ref.key !== "object" || !access?.isMemberExpression())
+                continue;
+              const key = staticPropertyName(
+                access.node.property,
+                access.node.computed
+              );
+              if (key === null) return;
+              observed.push(key);
+            }
+            if (!importedRuleMember(argument, program, observed)) return;
+            for (const key of observed) slots.set(key, "scalar");
+            continue;
+          }
+          for (const [key, slot] of source) slots.set(key, slot);
+        } else if (
+          property.isObjectMethod({ kind: "method", computed: false })
+        ) {
+          // Creating a method does not execute its body. Invoking it still
+          // requires a closed function and proved arguments.
+          const key = staticPropertyName(property.node.key, false);
+          if (key === null) return;
+          slots.set(key, property.node);
+        } else {
+          if (!property.isObjectProperty()) return;
+          if (isObjectPrototypeSetter(property.node)) {
+            // A literal null prototype contributes no own slot. Pattern
+            // selection still has to prove the exact Get and default.
+            if (
+              property.get("value").isNullLiteral() &&
+              value.parentPath.isVariableDeclarator() &&
+              t.isObjectPattern(value.parentPath.node.id)
+            )
+              continue;
+            return;
+          }
+          const key = staticPropertyName(
+            property.node.key,
+            property.node.computed
+          );
+          const field = data(property.get("value"));
+          if (key === null || !field) return;
+          slots.set(key, field);
+        }
+      }
+      return slots;
+    }
+    if (value.isArrayExpression()) {
+      const slots = new RuleAllocation(value);
+      for (const element of value.get("elements")) {
+        if (element.isSpreadElement()) {
+          const source = data(element.get("argument"));
+          const root = program.path;
+          if (
+            !(source instanceof RuleAllocation) ||
+            !source.array ||
+            !root.isProgram() ||
+            !patternSelectionEnvironment(root, analysis.environment)
+              .nativeArrayIteration
+          )
+            return;
+          for (const slot of source.values())
+            slots.set(String(slots.size), slot);
+          continue;
+        }
+        if (!element.isExpression()) return;
+        const field = data(element);
+        if (!field) return;
+        slots.set(String(slots.size), field);
+      }
+      return slots;
+    }
+    if (value.isMemberExpression() || value.isOptionalMemberExpression()) {
+      const member: NodePath<t.MemberExpression | t.OptionalMemberExpression> =
+        value;
+      if (isRawHelper(member)) return "opaque";
+      // Check the complete imported path before descending. An intermediate
+      // object is not itself a scalar snapshot.
+      if (importedRuleMember(member, program)) return "scalar";
+      return ruleMember(data(member.get("object")), member, analysis);
+    }
+    const plan = analysis.branches.plan(value);
+    if (plan.kind !== "known" || plan.operation === "call") return;
+    for (const step of plan.steps) {
+      if (step.kind === "evaluate") {
+        if (!data(step.operand.path)) return;
+      } else if (step.kind === "coerce") {
+        if (data(step.path) !== "scalar") return;
+      } else return;
+    }
+    if (plan.result.kind === "operand") {
+      const results = plan.result.paths.map(data);
+      if (
+        results.length === 1 ||
+        results.every((result) => result === results[0])
+      )
+        return results[0];
+      if (
+        results.some(
+          (result) => result instanceof RuleAllocation || result === "choice"
+        )
+      )
+        return "choice";
+    }
+    if (plan.result.kind === "primitive" || isPrimitiveLiteral(value.node))
+      return "scalar";
+    return "opaque";
+  }
+  return data;
+}
+
+// With no store to replay, a local label helper may combine primitive
+// arguments or read an own scalar of this rule. Neither an arbitrary call
+// nor a coercion of an object is justified by the absence of stores.
+function isSafeLabelCall(
+  label: NodePath<t.Node>,
+  data: ReturnType<typeof ruleData>,
+  binding: Binding,
+  shape: RuleAllocation
+) {
+  if (!label.isCallExpression()) return false;
+  const callee = label.get("callee");
+  if (!callee.isIdentifier()) return false;
+  const body = ruleFunctionReturn(data(callee));
+  if (!body) return false;
+  const { fn, result } = body;
+  if (
+    !fn.params.every((param) => t.isIdentifier(param)) ||
+    !label
+      .get("arguments")
+      .every((arg) => arg.isExpression() && data(arg) === "scalar")
+  )
+    return false;
+
+  if (t.isMemberExpression(result) && t.isIdentifier(result.object)) {
+    const key = staticPropertyName(result.property, result.computed);
+    return (
+      key !== null &&
+      shape.get(key) === "scalar" &&
+      binding.referencePaths.some((ref) => ref.node === result.object)
+    );
+  }
+  const primitive = (node: t.Node): boolean =>
+    (t.isExpression(node) && isSupportedStaticCssPrimitiveLiteral(node)) ||
+    (t.isIdentifier(node) &&
+      fn.params.some((param) => t.isIdentifier(param, { name: node.name }))) ||
+    (t.isTemplateLiteral(node) && node.expressions.every(primitive)) ||
+    (t.isBinaryExpression(node, { operator: "+" }) &&
+      primitive(node.left) &&
+      primitive(node.right));
+  return primitive(result);
+}
+
+/** Check every evaluated operand, retaining only reads in the style input. */
+function replayableRuleInputs(
+  call: NodePath<t.CallExpression>,
+  analysis: ReplayAnalysis,
+  program: ProgramScope
+) {
+  const seen = new Set<t.Node>();
+  const data = ruleData(analysis, program, seen);
+  const { rule, others: labels } = ruleOperands(call);
+  if (!rule || !data(rule)) return null;
+  const reads = new Set(seen);
+  return labels.every(data) ? reads : null;
+}
+
+// For a failed data proof, check the eager operands, including selected
+// branches. A standalone scalar snapshot may belong to the existing
+// publication scheduler. A copied allocation or invocation needs proof.
+function needsRuleProof(
+  path: NodePath<t.Node>,
+  analysis: ReplayAnalysis
+): boolean {
+  if (path.isObjectExpression() || path.isArrayExpression()) return true;
+  // Copying a read of an imported member can invoke a getter in both phases.
+  if (path.isMemberExpression() || path.isOptionalMemberExpression()) {
+    const member: NodePath<t.MemberExpression | t.OptionalMemberExpression> =
+      path;
+    if (getModuleReference(member.get("object"))?.kind === "import")
+      return true;
+  }
+  const plan = analysis.branches.plan(path);
+  return (
+    plan.operation === "call" ||
+    plan.operands.some(({ path: operand }) => needsRuleProof(operand, analysis))
+  );
+}
+
+type RuleReadPlan =
+  | { kind: "none" }
+  | { kind: "replay"; writes: DataWrite[] }
+  | { kind: "unknown" };
+
+const unknownRuleRead = { kind: "unknown" } as const;
+
+/** Inspect writes through private aliases up to this exact observation. The
+ * statement itself is replayed, so replacement of a slot and mutation of the
+ * object in that slot retain their distinct JS semantics. */
+function precedingRuleWrites(
+  binding: Binding,
+  read: NodePath<t.Identifier | t.JSXIdentifier>,
+  site: ReturnType<typeof ruleReadSite>,
+  published: WeakSet<t.Node>,
+  analysis: ReplayAnalysis,
+  data: ReturnType<typeof ruleData>
+): RuleReadPlan {
+  const declaration = binding.path;
+  if (!declaration.isVariableDeclarator()) return unknownRuleRead;
+  const program = ruleScope(declaration.parentPath);
+  const init = declaration.get("init");
+  if (
+    !program ||
+    (program.isBlockStatement() &&
+      program !== read.getFunctionParent()?.get("body")) ||
+    !binding.constant ||
+    !init.isExpression()
+  )
+    return unknownRuleRead;
+  const fields = bindingData(binding, init, analysis, data);
+  if (!(fields instanceof RuleAllocation)) return unknownRuleRead;
+
+  let exported = false;
   const writes: DataWrite[] = [];
   const otherUses: NodePath[] = [];
-  let fields: ReturnType<typeof literalDataFields>;
+  // Follow the allocation in both directions. A consumer of a copy can
+  // observe a later store through the original, and vice versa.
   const aliases = new Set([binding]);
+  const replacements = new Map<Binding, RuleAllocation>();
+  const reachable = new Set([fields]);
+  for (const object of reachable) {
+    if (object.owner) aliases.add(object.owner);
+    for (const owner of object.projections) aliases.add(owner);
+    for (const field of object.values())
+      if (field instanceof RuleAllocation) reachable.add(field);
+  }
   for (const receiver of aliases) {
+    if (!receiver.path.isVariableDeclarator()) return unknownRuleRead;
+    const initializer = receiver.path.get("init");
+    const shape =
+      replacements.get(receiver) ??
+      (initializer.isExpression() &&
+        bindingData(receiver, initializer, analysis, data));
+    if (!(shape instanceof RuleAllocation)) return unknownRuleRead;
     for (const reference of receiver.referencePaths) {
-      const alias = localAlias(reference);
+      if (!isRuntimeSourceReference(reference)) continue;
       if (
-        alias?.referenced &&
-        receiver.path.isVariableDeclarator() &&
-        reference.isIdentifier() &&
-        initializationDominatesRead(receiver.path, reference)
+        reference.isExportNamedDeclaration() ||
+        reference.parentPath?.isExportSpecifier()
       ) {
-        aliases.add(alias);
+        exported = true;
         continue;
       }
-      if (reference.node === read.node || published.has(reference.node))
+      if (
+        reference.node === read.node ||
+        published.has(reference.node) ||
+        analysis.branches.isUnexecuted(reference)
+      )
         continue;
-      const slot = reference.parentPath;
-      const store = slot?.parentPath;
+
+      // A runtime reader need not execute in the declaration's frame.
+      // Resolve its own-data path without treating it as an eager access.
+      const { slot, observed, invocation } = ruleAccess(
+        reference,
+        shape,
+        analysis
+      );
+      const store = slot.parentPath;
       const owner = store?.parentPath;
       if (
-        !slot?.isMemberExpression() ||
-        slot.node.object !== reference.node ||
+        !slot.isMemberExpression() ||
         !store?.isAssignmentExpression() ||
         store.node.left !== slot.node ||
         !(
@@ -276,34 +1378,111 @@ function precedingEsmRuleWrites(
             owner.parentPath.parentPath === program)
         )
       ) {
+        if (ruleReadSite(reference, analysis)?.isCallExpression()) continue;
+        // A scalar read cannot leak the containing allocation. A shallow
+        // spread can still hand out any nested allocation.
+        if (observed === "scalar" && !isWriteTarget(slot) && !invocation)
+          continue;
+        if (
+          observed === "opaque" &&
+          ruleAlias(slot)?.referencePaths.every(
+            (ref) =>
+              ref.isExportNamedDeclaration() ||
+              ref.parentPath?.isExportSpecifier()
+          )
+        )
+          continue;
+        const spread =
+          store?.isSpreadElement() &&
+          (owner?.isObjectExpression() || owner?.isArrayExpression());
+        if (
+          spread &&
+          observed instanceof RuleAllocation &&
+          [...observed.values()].every((item) => item === "scalar")
+        )
+          continue;
+        const holder = spread
+          ? owner
+          : store?.isArrayExpression()
+            ? store
+            : store?.isObjectProperty() &&
+                slot.key === "value" &&
+                owner?.isObjectExpression()
+              ? owner
+              : slot;
+        if (
+          observed instanceof RuleAllocation &&
+          receiver.path.isVariableDeclarator() &&
+          reference.isIdentifier() &&
+          initializationDominatesRead(receiver.path, reference)
+        ) {
+          let input = holder;
+          while (
+            input.parentPath &&
+            analysis.branches.result(input.parentPath) === input
+          )
+            input = input.parentPath;
+          const alias = ruleAlias(input);
+          if (
+            alias &&
+            (alias.referenced ||
+              (alias.path.parentPath?.isVariableDeclaration() &&
+                alias.path.parentPath.node.declarations.length === 1))
+          ) {
+            aliases.add(alias);
+            continue;
+          }
+          const pattern = ruleDeclaration(input);
+          if (pattern && !t.isIdentifier(pattern.node.id)) {
+            const source = data(input);
+            if (!(source instanceof RuleAllocation)) return unknownRuleRead;
+            const projections = ruleProjections(
+              pattern,
+              source,
+              analysis,
+              data
+            );
+            if (!projections) return unknownRuleRead;
+            for (const [local, value] of projections) {
+              if (value instanceof RuleAllocation) aliases.add(local);
+              else if (value !== "scalar") return unknownRuleRead;
+            }
+            continue;
+          }
+        }
         otherUses.push(reference);
         continue;
       }
-      // Both positions refer to module evaluation. Function bodies and deferred
-      // instance initializers cannot establish this ordering by source offset.
+      // The written allocation may predate a container holding it. Both
+      // the receiver and the final container must exist at their own reads.
       if (
+        !site ||
         !reference.isIdentifier() ||
-        !initializationDominatesRead(declaration, reference) ||
+        !initializationDominatesRead(receiver.path, reference) ||
         !initializationDominatesRead(declaration, read) ||
         store.node.end == null ||
         read.node.start == null
       )
-        return null;
+        return unknownRuleRead;
       if (store.node.end > read.node.start) continue;
-      fields ??= literalDataFields(declaration.node.init);
-      const key = staticPropertyName(slot.node.property, slot.node.computed);
+      const replacement = data(store.get("right"));
       if (
-        !fields ||
-        key === null ||
-        !fields.has(key) ||
+        !observed ||
         store.node.operator !== "=" ||
-        !isPrimitiveLiteral(store.node.right)
+        !ownDataLiteral(store.node.right) ||
+        !preservesRuleSlots(observed, replacement)
       )
-        return null;
+        return unknownRuleRead;
       if (owner.isVariableDeclarator()) {
         const id = owner.get("id");
         const sibling = id.isIdentifier() && id.scope.getBinding(id.node.name);
-        if (!sibling || sibling.path !== owner) return null;
+        if (!sibling || sibling.path !== owner) return unknownRuleRead;
+        // Assignment returns the exact new allocation. Only this alias,
+        // not an earlier copy of the displaced value, observes later stores.
+        if (replacement instanceof RuleAllocation) {
+          replacements.set(sibling, replacement);
+          aliases.add(sibling);
+        }
         writes.push(sibling);
       } else {
         if (receiver !== binding) writes.push(receiver);
@@ -311,34 +1490,80 @@ function precedingEsmRuleWrites(
       }
     }
   }
-  if (!writes.length) return [];
-  if (hasDynamicScope(program)) return null;
-  // A scalar snapshot and another ordinary CSS call both leave the rule private.
+  // The absence of a top-level store does not close a captured rule. A Get
+  // on a different binding can activate a lexical write to this allocation.
+  let dynamicScope: boolean | undefined;
+  const dynamic = () =>
+    (dynamicScope ??= hasDynamicScope(
+      program.scope.getProgramParent().path as NodePath<t.Program>
+    ));
+  if (writes.length && dynamic()) return unknownRuleRead;
+  const snapshot = site?.isVariableDeclarator()
+    ? site
+    : site?.key === "init" && site.parentPath.isVariableDeclarator()
+      ? site.parentPath
+      : undefined;
   for (const reference of otherUses) {
     const use = reference.parentPath;
-    if (use?.isCallExpression() && isStockCssRuleRead(use, reference.node))
+    if (
+      snapshot &&
+      reference.isIdentifier() &&
+      initializationDominatesRead(snapshot, reference)
+    )
       continue;
+    const store = use?.parentPath;
     if (
       use?.isMemberExpression() &&
-      use.node.object === reference.node &&
-      use.parentPath.isVariableDeclarator() &&
-      use.key === "init"
+      reference.key === "object" &&
+      store?.isAssignmentExpression() &&
+      use.key === "left" &&
+      store.getFunctionParent()?.isObjectMethod({ kind: "get" })
     ) {
       const key = staticPropertyName(use.node.property, use.node.computed);
-      if (key !== null && fields?.get(key) === true) continue;
+      const receiver =
+        reference.isIdentifier() &&
+        reference.scope.getBinding(reference.node.name);
+      if (
+        key === null ||
+        !site ||
+        !fields.has(key) ||
+        !receiver ||
+        ruleDataBinding(receiver) !== binding ||
+        store.node.operator !== "=" ||
+        !isPrimitiveLiteral(store.node.right) ||
+        dynamic()
+      )
+        return unknownRuleRead;
+      const projected = getterRuleWrites(store, binding, read, analysis);
+      if (!projected) return unknownRuleRead;
+      writes.push(...projected);
+      continue;
     }
-    return null;
+    return unknownRuleRead;
   }
-  return writes;
+  if (!writes.length) return { kind: "none" };
+  return exported ? unknownRuleRead : { kind: "replay", writes };
 }
 
-function localAlias(value: NodePath<t.Node>): Binding | undefined {
+function localAlias(
+  value: NodePath<t.Node>,
+  allowExport = false
+): Binding | undefined {
   const declaration = value.parentPath;
   if (
     !declaration?.isVariableDeclarator() ||
     value.key !== "init" ||
-    !declaration.parentPath.isVariableDeclaration({ kind: "const" }) ||
-    !declaration.parentPath.parentPath.isProgram()
+    !declaration.parentPath.isVariableDeclaration({ kind: "const" })
+  )
+    return;
+  const owner = declaration.parentPath.parentPath;
+  if (
+    !owner.isProgram() &&
+    !(
+      allowExport &&
+      owner.isExportNamedDeclaration() &&
+      owner.parentPath.isProgram()
+    )
   )
     return;
   const id = declaration.get("id");
@@ -1029,12 +2254,171 @@ export function planExtractionBindings(
   const branches = new Map<t.Node, readonly string[]>();
   const writeStatements = new Set<NodePath<t.ExpressionStatement>>();
   let consumer: ModuleReference | null | undefined;
-  let ruleArgument: t.Node | undefined;
+  let replayableInputs: Set<t.Node> | null | undefined;
+  const ruleReads = new Set<t.Node>();
+  const getterWrites: ProjectedRuleWrite[] = [];
+  const orderedSnapshots = new Set<t.Node>();
   let runtimeBinding: Binding | undefined;
+  let repeatedInitializer: Binding | undefined;
+
+  // A proved invocation has no intervening effects between its arguments.
+  // Its style argument owns one snapshot per allocation. Other reads in
+  // that call can share it, but a captured initializer has its own cutoff.
+  const observedAtCall = new Set<Binding>();
+  const data = ruleData(analysis, program);
+  const planRuleRead = (
+    input: Binding,
+    read: NodePath<t.Identifier | t.JSXIdentifier>,
+    call: NodePath<t.CallExpression>,
+    site: ReturnType<typeof ruleReadSite>
+  ): DataWrite[] | null => {
+    const binding = ruleDataBinding(input);
+    if (!binding) return null;
+    const immediate = isInside(read, call);
+    if (site === call) ruleReads.add(read.node);
+    if (immediate && observedAtCall.has(binding)) return [];
+
+    if (!binding.path.isVariableDeclarator()) return [];
+    const init = binding.path.get("init");
+    // A primitive copied into a local is fixed at that declarator. Its
+    // initializer is visited separately, even through a chain of aliases.
+    if (!binding.constant && input !== binding) return [];
+    const value = init.isExpression()
+      ? bindingData(binding, init, analysis, data)
+      : "scalar";
+    if (value === "scalar" && !binding.constant) {
+      if (!immediate) {
+        const snapshot = read.findParent((parent) =>
+          parent.isVariableDeclarator()
+        );
+        if (snapshot) orderedSnapshots.add(snapshot.node);
+      }
+      return scalarWrites(binding, read);
+    }
+    if (!init.isExpression()) return input === binding ? [] : null;
+    const id = binding.path.get("id");
+    // A factory result is not literal data. Its projection must prove the
+    // complete pattern before we attempt ordinary allocation analysis.
+    if (
+      id.isObjectPattern() &&
+      init.isCallExpression() &&
+      input === binding &&
+      isRuleFactoryRead(binding, init, read)
+    )
+      return [];
+    if (!id.isIdentifier()) {
+      const { invocation, members } = ruleAccessPath(read);
+      if (invocation && !members.length && data(invocation) !== "scalar")
+        return null;
+    }
+    if (
+      id.isIdentifier() &&
+      input === binding &&
+      isRuleFactoryRead(binding, init, read)
+    )
+      return [];
+    if (
+      !value &&
+      (!id.isIdentifier() ||
+        init.isIdentifier() ||
+        needsRuleProof(init, analysis))
+    ) {
+      repeatedInitializer ??= input;
+      return null;
+    }
+    // A conditional with several possible allocations has no single store
+    // target. It can still be copied if none of the alternatives can change.
+    if (value === "choice") {
+      const root = program.path;
+      if (
+        !root.isProgram() ||
+        analyzeAliasedStaticCssEvalBindingMutation(root, binding, {
+          branchResult: analysis.branches.result,
+          skippedPatternDefaults: analysis.skippedDefaults,
+          callResultProof: analysis.artifactResult
+        }).kind !== "proved-unmodified"
+      )
+        return null;
+    }
+    if (!(value instanceof RuleAllocation)) return [];
+    const plan = precedingRuleWrites(
+      binding,
+      read,
+      site === call || site?.isVariableDeclarator() ? site : undefined,
+      getState(program).publishedRuleReads,
+      analysis,
+      data
+    );
+    if (plan.kind === "unknown") {
+      // A local allocation can also be returned by the enclosing function.
+      // Preserve the existing copy when no alias can mutate it.
+      const root = program.path;
+      if (
+        read.getFunctionParent() &&
+        binding.path.getFunctionParent() === read.getFunctionParent() &&
+        root.isProgram() &&
+        analyzeAliasedStaticCssEvalBindingMutation(root, binding, {
+          branchResult: analysis.branches.result,
+          skippedPatternDefaults: analysis.skippedDefaults,
+          callResultProof: analysis.artifactResult
+        }).kind === "proved-unmodified"
+      )
+        return [];
+      return null;
+    }
+    if (plan.kind === "none" && immediate && !read.getFunctionParent()) {
+      // No store to replay. Validate the local observation and the debug
+      // label, without requiring independent operands to be private data.
+      const { rule, others: labels } = ruleOperands(call);
+      if (
+        !labels.every(
+          (label) =>
+            data(label) ||
+            (isStockCss(consumer) &&
+              label.key === 1 &&
+              isSafeLabelCall(label, data, binding, value))
+        )
+      )
+        return null;
+      if (rule && isInside(read, rule)) {
+        const { invocation, observed } = ruleAccess(read, value, analysis);
+        if (!observed) return null;
+        if (site !== call && (!invocation || data(invocation) !== "scalar"))
+          return null;
+      }
+    }
+    if (plan.kind === "replay") {
+      if (replayableInputs === undefined)
+        replayableInputs = replayableRuleInputs(call, analysis, program);
+      // The style can also select a write through a destructuring alias
+      // that is absent from the arguments. Its declaration owns that read.
+      if (
+        !replayableInputs ||
+        (!replayableInputs.has(read.node) &&
+          !(
+            site?.isVariableDeclarator() &&
+            !t.isIdentifier(site.node.id) &&
+            orderedSnapshots.has(site.node)
+          ))
+      )
+        return null;
+      if (site === call) observedAtCall.add(binding);
+    }
+    if (site?.isVariableDeclarator()) orderedSnapshots.add(site.node);
+    if (plan.kind === "none") return [];
+
+    // A store in a declarator is an ordering boundary just like a standalone
+    // assignment, including for snapshots discovered later.
+    for (const write of plan.writes)
+      if ("identifier" in write) orderedSnapshots.add(write.path.node);
+    return plan.writes;
+  };
+
   const collect = (
     binding: Binding,
     read?: NodePath<t.Identifier | t.JSXIdentifier>
   ) => {
+    if (read && !isRuntimeSourceReference(read)) return;
     const root = getRoot(binding.path);
     if (
       applicationRoots?.has(root.node) ||
@@ -1050,28 +2434,66 @@ export function planExtractionBindings(
       return;
     }
     requiredDeclarators.add(binding.path.node);
+    // An inline rule has no copied declarator to trigger importedRuleMember.
+    // A receiver call can hand the live import to code left in the app.
+    if (
+      read &&
+      binding.path.isImportSpecifier() &&
+      root.isImportDeclaration() &&
+      /^\.{1,2}\//.test(root.node.source.value) &&
+      path.isCallExpression() &&
+      isStockCss(getModuleReference(path.get("callee"))) &&
+      ruleReadSite(read, analysis) === path &&
+      ruleAccessPath(read).members.length &&
+      binding.referencePaths.some((ref) => {
+        const { members, invocation } = ruleAccessPath(ref);
+        return members.length > 0 && !!invocation;
+      })
+    )
+      runtimeBinding ??= binding;
     const selected = selects(root);
     const visitKey = selected ? binding.path.node : root.node;
     if (
       read &&
       binding.path.isVariableDeclarator() &&
-      root.isVariableDeclaration({ kind: "const" }) &&
-      root.parentPath.isProgram()
+      root.isVariableDeclaration() &&
+      ruleScope(root) &&
+      (!root.getFunctionParent() ||
+        root.getFunctionParent() === path.getFunctionParent())
     ) {
       if (consumer === undefined)
         consumer = path.isCallExpression()
           ? getModuleReference(path.get("callee"))
           : null;
       const commonJsCall = consumer?.kind === "require";
+      const site = ruleReadSite(read, analysis);
+      // The CommonJS writer only tracks a simple object's own fields.
+      // A destructuring read also needs the identity of the selected slot.
+      const projection =
+        !t.isIdentifier(binding.path.node.id) ||
+        (site?.isVariableDeclarator() && !t.isIdentifier(site.node.id));
       const owner =
-        selected || commonJsCall
+        (selected || commonJsCall) && !projection
           ? capturedDataOwner(binding, analysis)
           : undefined;
       let writes: DataWrite[] | null = [];
       if (
+        commonJsCall &&
+        owner?.path.isVariableDeclarator() &&
+        ruleArgument(consumer) !== undefined
+      ) {
+        const init = owner.path.get("init");
+        if (init.isObjectExpression() && !data(init)) {
+          repeatedInitializer ??= owner;
+          runtimeBinding ??= owner;
+        }
+      }
+      if (
         owner &&
+        root.isVariableDeclaration({ kind: "const" }) &&
+        root.parentPath.isProgram() &&
         (commonJsCall || isCompoundBuiltinCommonJs(getRoot(owner.path)))
-      )
+      ) {
         writes = precedingOwnDataWrites(
           owner,
           getRoot(owner.path),
@@ -1079,23 +2501,24 @@ export function planExtractionBindings(
           path,
           analysis
         );
-      else if (
-        consumer?.kind === "import" &&
-        path === read.parentPath &&
+        if (site?.isVariableDeclarator()) orderedSnapshots.add(site.node);
+      } else if (
         path.isCallExpression() &&
-        isStockCssRuleRead(path, read.node, consumer)
+        (((consumer?.kind === "import" ||
+          (commonJsCall && !getModuleReference(read))) &&
+          ruleArgument(consumer) !== undefined) ||
+          (ruleOperands(path).recipe &&
+            (site === path || site?.isVariableDeclarator()))) &&
+        (!binding.constant || !ruleAlias(read)) &&
+        !isWriteTarget(read.parentPath)
       ) {
-        ruleArgument = read.node;
-        writes = precedingEsmRuleWrites(
-          binding,
-          read,
-          getState(program).publishedRuleArguments
-        );
+        writes = planRuleRead(binding, read, path, site);
       }
       if (!writes) runtimeBinding ??= owner ?? binding;
       else
         for (const write of writes) {
           if ("identifier" in write) collect(write);
+          else if ("at" in write) getterWrites.push(write);
           else writeStatements.add(write);
         }
     }
@@ -1344,11 +2767,14 @@ export function planExtractionBindings(
   }
   return {
     classInput,
-    ruleArgument,
+    ruleReads,
+    getterWrites,
+    orderedSnapshots,
     declarations,
     bindings,
     branches,
     runtimeBinding,
+    repeatedInitializer,
     copiedSiblingEffects,
     writeStatements,
     initializerDependencies
@@ -1390,6 +2816,10 @@ export function collectExtractionBindings(
     );
   }
   const plan = planExtractionBindings(path, state.completed);
+  if (plan.runtimeBinding && plan.runtimeBinding === plan.repeatedInitializer)
+    throw path.buildCodeFrameError(
+      `Cannot extract a call that captures runtime binding ${plan.runtimeBinding.identifier.name}. Its initializer cannot be safely repeated in the CSS module and application.`
+    );
   if (plan.runtimeBinding)
     throw path.buildCodeFrameError(
       `Cannot extract a call that captures runtime binding ${plan.runtimeBinding.identifier.name}. Register the local factory with extractCalls or use mincho-js-ignore.`
@@ -1427,7 +2857,9 @@ export function collectExtractionBindings(
   for (const call of nextOutputs) requireExtractionPublication(call);
   // Replacing the call detaches its argument's parent path. Retain the exact
   // stock CSS read so a later write can be planned across two publications.
-  if (plan.ruleArgument) state.publishedRuleArguments.add(plan.ruleArgument);
+  for (const read of plan.ruleReads) state.publishedRuleReads.add(read);
+  for (const snapshot of plan.orderedSnapshots)
+    state.orderedSnapshots.add(snapshot);
   for (const [dependent, predecessor] of plan.initializerDependencies)
     state.initializerDependencies.set(dependent, predecessor);
 
@@ -1476,6 +2908,32 @@ export function collectExtractionBindings(
       state.completed.add(statement.node);
       published.push(statement.node);
     }
+  }
+  // Parameter binding precedes the straight-line body. Several Gets inside
+  // one call can therefore have the same module statement as their destination.
+  plan.getterWrites.sort(
+    (a, b) =>
+      a.at.node.start! - b.at.node.start! || a.access.start! - b.access.start!
+  );
+  for (const { at, access, store, target } of plan.getterWrites) {
+    const prior = state.getterStores.get(at.node) ?? new Set<t.Node>();
+    if (prior.has(access)) continue;
+    const lhs = store.node.left;
+    if (!t.isMemberExpression(lhs))
+      throw new Error("Expected a getter field write");
+    const write = t.expressionStatement(
+      t.assignmentExpression(
+        "=",
+        t.memberExpression(target.identifier, lhs.property, lhs.computed),
+        store.node.right
+      )
+    );
+    write.start = at.node.start;
+    write.end = at.node.end;
+    state.writeStatements.add(write);
+    published.push(write);
+    prior.add(access);
+    state.getterStores.set(at.node, prior);
   }
   return published;
 }
@@ -1572,7 +3030,12 @@ export function cloneExtractionNodes(program: ProgramScope): t.Statement[] {
   const destinationStarts = new Map<t.Node, number>();
   for (const node of nodes) {
     if (
-      (compoundDeclarations.has(node) || state.writeStatements.has(node)) &&
+      (compoundDeclarations.has(node) ||
+        state.writeStatements.has(node) ||
+        (t.isVariableDeclaration(node) &&
+          node.declarations.some((decl) =>
+            state.orderedSnapshots.has(decl)
+          ))) &&
       node.start != null
     )
       destinationStarts.set(node, node.start);

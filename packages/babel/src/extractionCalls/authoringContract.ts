@@ -7,6 +7,9 @@ import { createRequire } from "node:module";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore Vite bundles this JSON into both formats; CJS declaration emit rejects import attributes.
+import cssPackage from "../../../css/package.json" with { type: "json" };
 
 export type AuthoringArgumentPlan =
   | { kind: "parameter"; index: number }
@@ -50,7 +53,26 @@ export function compilerAuthoringEndpoint(
         : undefined;
   const expected =
     name === "recipe" ? "0.5.7" : name === "style" ? "1.21.3" : undefined;
-  if (!source || !expected || !resolvedId) return;
+  if (source && expected)
+    return installedEndpoint(source, expected, resolvedId);
+}
+
+export function stockMinchoCssEndpoint(resolvedId: string | null) {
+  return installedEndpoint(
+    cssPackage.name,
+    cssPackage.version,
+    resolvedId,
+    cssPackage.exports["."]
+  );
+}
+
+function installedEndpoint(
+  source: string,
+  expected: string,
+  resolvedId: string | null,
+  linkedRoot?: (typeof cssPackage.exports)["."]
+) {
+  if (!resolvedId) return;
   try {
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore CJS declaration generation does not support import.meta.
@@ -62,6 +84,20 @@ export function compilerAuthoringEndpoint(
         );
         if (pkg.name === source) {
           if (pkg.version !== expected) return;
+          // Conditional exports are ordered. Bind the installed declaration,
+          // including its types branches, to the SDK used to build Babel.
+          if (
+            linkedRoot &&
+            JSON.stringify(pkg.exports?.["."]) !== JSON.stringify(linkedRoot)
+          )
+            return;
+          if (
+            linkedRoot &&
+            !resolvedId.startsWith(
+              realpathSync(directory).replaceAll("\\", "/") + "/"
+            )
+          )
+            return;
           // Host module/browser conditions select other builds of this exact
           // compiler installation. Accept only published runtime root exports,
           // never a same-spelled package from another installation or an alias.

@@ -16,6 +16,8 @@
     "preset-types.mts",
     "theme-ui-types.mts",
     "theme-ui-types.cts",
+    "theme-ui-sparse.mts",
+    "theme-ui-sparse.cts",
     "theme-ui-react-types.tsx",
     "theme-ui-react-types.cts",
     "tailwind-types.mts",

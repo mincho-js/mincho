@@ -46,7 +46,9 @@ type BreakpointName<
 type TupleConditions<B extends BreakpointArray> = {
   [
     K in keyof B as K extends `${infer I extends number}`
-      ? BreakpointName<I>
+      ? [B[K]] extends [undefined]
+        ? never
+        : BreakpointName<I>
       : never
   ]: undefined extends B[K]
     ? { "@media": string } | undefined

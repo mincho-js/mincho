@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { babelTransform, runJsxCssPropRuntime } from "./testUtils/plugin.js";
+import { transform } from "@mincho-js/transform-to-vanilla";
 import { transformCss } from "@vanilla-extract/css/transformCss";
 
 it("bounds independent CSS array alternatives", () => {
@@ -18,25 +19,31 @@ it("bounds independent CSS array alternatives", () => {
 });
 
 it.each([
-  "width",
-  "paddingInline",
-  "marginBlock",
-  "borderWidth",
-  "gap",
-  "fontSize",
-  "lineHeight",
-  "zIndex",
-  "opacity",
-  "flexGrow",
-  "scale",
-  "WebkitLineClamp",
-  "strokeWidth",
-  "strokeDasharray",
-  "borderImageWidth",
+  { width: 10 },
+  { paddingInline: 10 },
+  { marginBlock: 10 },
+  { borderWidth: 10 },
+  { gap: 10 },
+  { fontSize: 10 },
+  { lineHeight: 10 },
+  { zIndex: 10 },
+  { opacity: 10 },
+  { flexGrow: 10 },
+  { scale: 10 },
+  { WebkitLineClamp: 10 },
+  { strokeWidth: 10 },
+  { strokeDasharray: 10 },
+  { borderImageWidth: 10 },
   "--custom"
-])(
-  "matches the installed static CSS serializer's numeric units for %s",
-  (property) => {
+] as const)(
+  "matches the installed static CSS serializer's numeric units for %o",
+  (input) => {
+    const property = typeof input === "string" ? input : Object.keys(input)[0]!;
+    const rule =
+      typeof input === "string"
+        ? { vars: { [input]: "10" } }
+        : transform(input);
+    if (Array.isArray(rule)) throw new Error("Expected a single static rule");
     const staticCss = transformCss({
       localClassNames: ["example"],
       composedClassLists: [],
@@ -44,9 +51,7 @@ it.each([
         {
           type: "local",
           selector: "example",
-          rule: property.startsWith("--")
-            ? { vars: { [property]: "10" } }
-            : { [property]: 10 }
+          rule
         }
       ]
     }).join("\n");
@@ -55,6 +60,18 @@ it.each([
       `function App(p) { return <div css={{ ${propertySource}: p.value }} />; }`,
       'return App({value:10}).style["css-rule"];'
     );
+    if (property === "strokeDasharray") {
+      // Mincho normalizes SVG units before vanilla-extract serializes the rule.
+      const raw = transformCss({
+        localClassNames: ["example"],
+        composedClassLists: [],
+        cssObjs: [
+          { type: "local", selector: "example", rule: { strokeDasharray: 10 } }
+        ]
+      });
+      expect(raw.join("\n")).toContain("stroke-dasharray: 10px;");
+      expect(staticCss).toContain("stroke-dasharray: 10;");
+    }
     expect(staticCss).toContain(`: ${runtimeValue};`);
   }
 );

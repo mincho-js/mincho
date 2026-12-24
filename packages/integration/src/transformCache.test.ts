@@ -869,3 +869,120 @@ describe("Babel transform cache", () => {
     expect(third.result[1]).not.toContain('"red"');
   });
 });
+
+it.each([false, true])(
+  "verifies rule inputs using the provider load key (explicit key: %s)",
+  async (explicit) => {
+    const root = await mkdtemp(join(tmpdir(), "producer-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const filename = join(root, "app.ts");
+    const source =
+      'import {css} from "@mincho-js/css";import {palette} from "./palette.js";const rule={color:palette.tone};export const host=rule.color;export const cls=css(rule);';
+    const resolvedFile = join(root, "palette.js");
+    const key = explicit ? "variant:dark" : "palette:dark";
+    const loads: string[] = [];
+    await expect(
+      babelTransformSource({
+        filename,
+        root,
+        source,
+        babel: {
+          cwd: root,
+          staticCssEvalSourceProvider: {
+            resolve: () => ({
+              resolvedFile,
+              canonicalModuleId: "palette:dark",
+              ...(explicit && { normalizedPathKey: key })
+            }),
+            load(id) {
+              loads.push(id);
+              return {
+                source:
+                  id === key
+                    ? 'export const palette={get tone(){return "red"}};'
+                    : 'export const palette={tone:"blue"};'
+              };
+            }
+          }
+        }
+      })
+    ).rejects.toThrow(/initializer cannot be safely repeated/);
+    expect(loads).toContain(key);
+    expect(loads).not.toContain(resolvedFile);
+  }
+);
+
+it.each(["memory", "filesystem", "provider"] as const)(
+  "revalidates the selected producer on a %s hit",
+  async (storage) => {
+    const root = await mkdtemp(join(tmpdir(), "producer-"));
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const filename = join(root, "app.ts");
+    const source =
+      'import {css} from "@mincho-js/css";import {palette} from "./palette.js";const rule={color:palette.tone};export const host=rule.color;export const cls=css(rule);';
+    const file = join(root, "palette.js");
+    await writeFile(filename, source);
+    await writeFile(file, 'export const palette={tone:"blue"};');
+    const open = () => {
+      const cache = new CompilationCache();
+      cache.configure(
+        { type: storage === "filesystem" ? "filesystem" : "memory" },
+        join(root, "cache"),
+        "selected"
+      );
+      return cache;
+    };
+    const cache = open();
+    const diagnostics = new CompilationDiagnostics({ console: true });
+    diagnostics.begin();
+    let selected = join(root, "selected.js");
+    const unsafe = join(root, "getter.js");
+    const provider: StaticCssEvalSourceProvider = {
+      resolve: () => ({ id: selected }),
+      load: (id) => ({
+        source:
+          id === unsafe
+            ? 'export const palette={get tone(){return "red"}};'
+            : 'export const palette={tone:"teal"};',
+        watchFiles: [id]
+      })
+    };
+    const run = (current = storage === "filesystem" ? open() : cache) =>
+      diagnostics.run(filename, "transform", () =>
+        babelTransformSource({
+          filename,
+          root,
+          source,
+          babel: {
+            cwd: root,
+            compilationCache: current,
+            ...(storage === "provider" && {
+              staticCssEvalSourceProvider: provider
+            })
+          }
+        })
+      );
+    const initial = await run();
+    expect(initial.result[1]).toContain("palette");
+    expect((await run()).result).toEqual(initial.result);
+    const hits = () =>
+      diagnostics
+        .snapshot()
+        .builds.flatMap((b) => b.events)
+        .filter((e) => e.phase === "cache-hit").length;
+    expect.soft(hits()).toBe(1);
+    expect
+      .soft(initial.staticCssEval?.dependencyFiles)
+      .toContain(storage === "provider" ? selected : file);
+    if (storage === "provider") selected = unsafe;
+    else
+      await writeFile(file, 'export const palette={get tone(){return "red"}};');
+    await expect(run(new CompilationCache())).rejects.toThrow(
+      /initializer cannot be safely repeated/
+    );
+    await expect(run()).rejects.toThrow(
+      /initializer cannot be safely repeated/
+    );
+    expect(hits()).toBe(1);
+  }
+);

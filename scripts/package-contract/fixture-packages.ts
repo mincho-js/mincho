@@ -6,10 +6,12 @@ import { PackageContractError } from "./types.js";
 import { readPackageManifest } from "./workspace.js";
 
 const fixturePackages = [
+  "@mincho-js-proof/conditional-palette",
   "@mincho-js-proof/diamond-a",
   "@mincho-js-proof/diamond-b",
   "@mincho-js-proof/diamond-c",
-  "@mincho-js-proof/diamond-d"
+  "@mincho-js-proof/diamond-d",
+  "@mincho-js-proof/ordered-palette"
 ] as const;
 
 function packagePath(scriptRoot: string, packageName: string): string {

@@ -1613,6 +1613,12 @@ export function isProvablyUnexecuted(
   for (let parent = path.parentPath; parent; parent = parent.parentPath) {
     if (parent.isFunction() || parent.isClass()) return excluded;
     if (
+      parent.isOptionalMemberExpression({ optional: true }) &&
+      child.key === "property" &&
+      normalBranchOutcome(parent.get("object"), context)?.nullish === true
+    )
+      return true;
+    if (
       parent.isOptionalCallExpression() &&
       child.listKey === "arguments" &&
       planEvaluation(parent, context).unexecutedBranches?.some(

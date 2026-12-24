@@ -19,6 +19,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { CompilationCache } from "./compilationCache.js";
 import { compile, type CompileOptions } from "./compile.js";
 import {
+  type CompileResolutionManifest,
   compilationResolutionOptions,
   createCompileResolutionObserver,
   deferHostRoleLoads,
@@ -660,80 +661,93 @@ describe("native compilation resolution proofs", () => {
   it("replays the native module key for a private CSS role and leaves foreign imports alone", async () => {
     const base = await fixture("");
     const root = base.cwd!;
-    const application = {
-      ...base,
-      filePath: join(process.cwd(), "src/role-proof.css.ts")
-    };
-    const specifier = "#mincho-variant-role";
-    const appOwner = resolve(
-      process.cwd(),
-      "../css/dist/esm/runtime/variantRole.mjs"
-    );
     const cssIssuer = resolve(process.cwd(), "../css/dist/esm/index.mjs");
-    const makeRequest = (importer: string) => ({
-      importer,
-      namespace: "file",
-      resolveDir: dirname(importer),
-      kind: "import-statement" as const,
-      with: {}
-    });
-    await writeFile(
-      join(root, "package.json"),
-      JSON.stringify({
-        type: "module",
-        imports: { [specifier]: "./foreign.js" }
-      })
-    );
+    const specifier = "#mincho-variant-role";
     const foreign = join(root, "foreign.js");
+    const foreignIssuer = join(root, "owner.js");
+    const pkg = {
+      name: "foreign",
+      type: "module",
+      imports: { [specifier]: "./foreign.js" }
+    };
+    await writeFile(join(root, "package.json"), JSON.stringify(pkg));
     await writeFile(foreign, 'export const marker = "foreign";');
-    const request = makeRequest(cssIssuer);
-    await esbuild.build({
-      ...compilationResolutionOptions(application),
-      stdin: { contents: "", resolveDir: root },
+    await writeFile(foreignIssuer, `export { marker } from "${specifier}";`);
+    const options = {
+      ...base,
+      cwd: process.cwd(),
+      filePath: join(process.cwd(), "src/role-proof.css.ts"),
+      contents: `export { rules } from ${JSON.stringify(cssIssuer)};
+        export { marker } from ${JSON.stringify(foreignIssuer)};`
+    };
+    // Compare against stock bundled import selection, independently of the
+    // compiler's standalone Node conditions and private-role resolver.
+    const records: CompileResolutionManifest["records"][number][] = [];
+    const bundle = await esbuild.build({
+      absWorkingDir: options.cwd,
+      entryPoints: [foreignIssuer],
       bundle: true,
       write: false,
+      platform: "node",
+      format: "cjs",
       plugins: [
-        deferHostRoleLoads(
-          () => true,
-          () => {}
-        ),
         {
-          name: "mincho:verify-private-role-module",
+          name: "observe-native-private-role",
           setup(build) {
             build.onStart(async () => {
-              const actual = await build.resolve(specifier, request);
-              expect(actual.errors).toEqual([]);
-              expect(actual).toMatchObject({ external: false, path: appOwner });
-              const other = await build.resolve(
-                specifier,
-                makeRequest(base.filePath)
-              );
-              expect(other.errors).toEqual([]);
-              expect(other).toMatchObject({ external: false, path: foreign });
-              const { external, namespace, path, sideEffects, suffix } = actual;
-              expect(
-                await validateCompileResolutions(application, {
-                  version: 1,
-                  records: [
-                    {
-                      request: { specifier, ...request },
-                      result: {
-                        path,
-                        namespace,
-                        suffix,
-                        external,
-                        sideEffects,
-                        physicalPath: await realpath(appOwner)
-                      }
-                    }
-                  ]
-                })
-              ).toBe(true);
+              for (const importer of [cssIssuer, foreignIssuer]) {
+                const from = {
+                  importer,
+                  namespace: "file",
+                  resolveDir: dirname(importer),
+                  kind: "import-statement" as const,
+                  with: {}
+                };
+                const selected = await build.resolve(specifier, from);
+                expect(selected.errors).toEqual([]);
+                const { path, namespace, suffix, external, sideEffects } =
+                  selected;
+                records.push({
+                  request: { ...from, specifier },
+                  result: {
+                    path,
+                    namespace,
+                    suffix,
+                    external,
+                    sideEffects,
+                    physicalPath: await realpath(path)
+                  }
+                });
+              }
             });
           }
         }
       ]
     });
+    const module = { exports: {} };
+    runInNewContext(bundle.outputFiles[0]!.text, { module });
+    expect(module.exports).toMatchObject({ marker: "foreign" });
+    const role = join(dirname(cssIssuer), "runtime/variantRole.mjs");
+    expect(
+      records.map(({ result }) => [result.path, result.sideEffects])
+    ).toEqual([
+      [role, false],
+      [foreign, true]
+    ]);
+    expect(createRequire(cssIssuer).resolve(specifier)).toMatch(
+      /variantRole\.cjs$/
+    );
+    const compiled = await compile(options);
+    expect(compiled.watchFiles).toEqual(
+      expect.arrayContaining([role, foreign])
+    );
+    const manifest = { version: 1 as const, records };
+    expect(await validateCompileResolutions(options, manifest)).toBe(true);
+    await writeFile(
+      join(root, "package.json"),
+      JSON.stringify({ ...pkg, sideEffects: false })
+    );
+    expect(await validateCompileResolutions(options, manifest)).toBe(false);
   });
 
   it.each([
