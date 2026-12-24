@@ -22,9 +22,8 @@ import {
   normalizeRadius,
   normalizeSmoothing,
   squircleMaskBase
-} from "@mincho-js/css/squircle/core";
-import type { WithAsProp } from "../index.js";
-import { mergeRefs } from "../layout/refs.js";
+} from "@mincho-js/squircle/core";
+import { mergeRefs } from "./refs.js";
 import { createMaskController } from "./controller.js";
 import { baseClass, squircleClass } from "./rules.js";
 
@@ -41,9 +40,10 @@ export interface SquircleMaskOptions {
 }
 
 export type SquircleMaskProps<T extends ElementType = "div"> =
-  SquircleMaskOptions &
-    WithAsProp<T> &
-    Omit<ComponentPropsWithRef<T>, keyof SquircleMaskOptions | "as">;
+  SquircleMaskOptions & { as?: T } & Omit<
+      ComponentPropsWithRef<T>,
+      keyof SquircleMaskOptions | "as"
+    >;
 
 type RenderProps = SquircleMaskOptions & {
   as?: ElementType;

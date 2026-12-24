@@ -1,0 +1,17 @@
+{
+  "extends": "tsconfig-custom/tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./src",
+    "types": [
+      "node",
+      "vitest/importMeta",
+      "vite/client",
+      "@mincho-js/debug-log/importMeta"
+    ],
+    "tsBuildInfoFile": "./.cache/typescript/tsbuildinfo-esm",
+    "outDir": "./dist/esm",
+    "declarationDir": "./dist/esm"
+  },
+  "include": ["src/**/*.ts", "__tests__/**/*.ts"],
+  "exclude": ["dist", "_release"]
+}

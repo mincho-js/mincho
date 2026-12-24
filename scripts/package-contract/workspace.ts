@@ -13,6 +13,8 @@ const seeds = [
   "@examples/shared-component",
   "@mincho-js/vite",
   "@mincho-js/react",
+  "@mincho-js/squircle",
+  "@mincho-js/squircle-react",
   "@mincho-js/preset-theme-ui",
   "@mincho-js/preset-theme-ui-react",
   "@mincho-js/preset-tailwind",
