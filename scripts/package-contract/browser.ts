@@ -352,7 +352,7 @@ export async function assertPackedSquircleBrowser(
     const page = await browser.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    await page.setContent('<div id="legacy"></div><div id="standalone"></div>');
+    await page.setContent('<div id="first"></div><div id="second"></div>');
     await page.addScriptTag({
       path: join(
         consumerRoot,
@@ -364,7 +364,8 @@ export async function assertPackedSquircleBrowser(
     const initial = await page.evaluate("window.SquircleMixedFixture.mount()");
     const supportsShape = initial.supportsShape;
     assert.deepEqual(initial, {
-      sameComponent: true,
+      sameCore: true,
+      sameAsset: true,
       supportsShape,
       observers: 1,
       active: 2,
@@ -373,11 +374,11 @@ export async function assertPackedSquircleBrowser(
       rules: supportsShape ? 1 : 0
     });
     assert.deepEqual(
-      await page.evaluate("window.SquircleMixedFixture.unmountLegacy()"),
+      await page.evaluate("window.SquircleMixedFixture.unmountFirst()"),
       { ...initial, active: 1 }
     );
     assert.deepEqual(
-      await page.evaluate("window.SquircleMixedFixture.unmountStandalone()"),
+      await page.evaluate("window.SquircleMixedFixture.unmountSecond()"),
       { ...initial, active: 0, disconnected: 1 }
     );
     assert.deepEqual(errors, []);

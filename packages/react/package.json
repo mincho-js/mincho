@@ -125,24 +125,13 @@
         "types": "./dist/cjs/layout/index.d.cts",
         "default": "./dist/cjs/layout/index.cjs"
       }
-    },
-    "./squircle": {
-      "import": {
-        "types": "./dist/esm/squircle/index.d.ts",
-        "default": "./dist/esm/squircle/index.mjs"
-      },
-      "require": {
-        "types": "./dist/cjs/squircle/index.d.cts",
-        "default": "./dist/cjs/squircle/index.cjs"
-      }
     }
   },
   "files": [
     "dist",
     "src",
     "**/package.json",
-    "layout/README.md",
-    "squircle/README.md"
+    "layout/README.md"
   ],
   "scripts": {
     "clean": "yarn g:clean",
@@ -158,7 +147,6 @@
   "dependencies": {
     "@mincho-js/css": "workspace:^",
     "@mincho-js/csstype": "catalog:",
-    "@mincho-js/squircle": "workspace:^",
     "@mincho-js/transform-to-vanilla": "workspace:^"
   },
   "devDependencies": {

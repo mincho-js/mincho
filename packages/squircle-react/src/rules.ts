@@ -1,4 +1,4 @@
-import { getSquircleShape } from "../index.js";
+import { getSquircleShape } from "@mincho-js/squircle/core";
 
 export const baseClass = "mincho-squircle";
 export const shapeProbe =

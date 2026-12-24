@@ -7,14 +7,15 @@ const require = createRequire(import.meta.url);
 
 for (const mode of ["import", "require"]) {
   const load = (name) => (mode === "import" ? import(name) : require(name));
-  const { SquircleMask } = await load("@mincho-js/react/squircle");
+  const { SquircleMask } = await load("@mincho-js/squircle-react");
+  await assert.rejects(async () => load("@mincho-js/react/squircle"), {
+    code: "ERR_PACKAGE_PATH_NOT_EXPORTED"
+  });
   const core = await load("@mincho-js/css/squircle/core");
   const standalone = await load("@mincho-js/squircle");
   const standaloneCore = await load("@mincho-js/squircle/core");
   const standaloneCss = await load("@mincho-js/squircle/css");
-  const standaloneReact = await load("@mincho-js/squircle/react");
   const legacyCss = await load("@mincho-js/css/squircle");
-  assert.equal(SquircleMask, standaloneReact.SquircleMask);
   assert.equal(legacyCss.squircle, standaloneCss.squircle);
   for (const name of [
     "getSquirclePath",
@@ -37,6 +38,11 @@ for (const mode of ["import", "require"]) {
   );
   assert.match(html, /<button/);
   assert.match(html, /clip-path:path\(&quot;M/);
+  assert.ok(
+    html.includes(
+      `clip-path:path(&quot;${standaloneCore.getSquirclePath(options)}&quot;)`
+    )
+  );
   assert.doesNotMatch(html, /data:image/);
   const responsive = renderToString(
     createElement(SquircleMask, { radius: 20 })

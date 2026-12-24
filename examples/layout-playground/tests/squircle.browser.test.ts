@@ -13,7 +13,7 @@ import type { Browser, Page } from "playwright";
 import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { SquircleMask } from "@mincho-js/squircle/react";
+import { SquircleMask } from "@mincho-js/squircle-react";
 import type * as Fixture from "./squircle.fixture.js";
 
 declare global {
@@ -457,12 +457,13 @@ describe
       ).toBe(result.rules);
     });
 
-    it("shares resources between standalone and compatibility imports", async () => {
+    it("shares resources across React mounts and standalone/compatibility core imports", async () => {
       const initial = await page.evaluate(() =>
         window.SquircleFixture.mountMixed()
       );
       expect(initial).toEqual({
-        sameComponent: true,
+        sameCore: true,
+        sameAsset: true,
         observers: 1,
         active: 2,
         disconnected: 0,
@@ -470,7 +471,7 @@ describe
         rules: 1
       });
       expect(
-        await page.evaluate(() => window.SquircleFixture.unmountLegacy())
+        await page.evaluate(() => window.SquircleFixture.unmountFirst())
       ).toEqual({ ...initial, active: 1 });
       await page.evaluate(() => window.SquircleFixture.unmount());
       expect(

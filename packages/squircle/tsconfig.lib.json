@@ -2,7 +2,6 @@
   "extends": "tsconfig-custom/tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "./src",
-    "jsx": "react-jsx",
     "types": [
       "node",
       "vitest/importMeta",
@@ -13,6 +12,6 @@
     "outDir": "./dist/esm",
     "declarationDir": "./dist/esm"
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "__tests__/**/*.ts"],
+  "include": ["src/**/*.ts", "__tests__/**/*.ts"],
   "exclude": ["dist", "_release"]
 }

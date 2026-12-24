@@ -6,26 +6,18 @@ import type { ComponentPropsWithRef } from "react";
 import { HStack, type BoxProps, type ItemProps } from "@mincho-js/react/layout";
 import { squircle } from "@mincho-js/css/squircle";
 import { getSquirclePath } from "@mincho-js/css/squircle/core";
-import * as squircleReact from "@mincho-js/react/squircle";
+import * as squircleReact from "@mincho-js/squircle-react";
 import { getSquirclePath as standalonePath } from "@mincho-js/squircle";
 import { getSquircleStyle } from "@mincho-js/squircle/core";
 import { squircle as standaloneClass } from "@mincho-js/squircle/css";
-import {
-  SquircleMask as StandaloneMask,
-  type SquircleMaskProps as StandaloneMaskProps
-} from "@mincho-js/squircle/react";
 
 const squircleAnchor: squircleReact.SquircleMaskProps<"a"> = {
   as: "a",
   href: "/",
   radius: 16
 };
-const standaloneAnchor: StandaloneMaskProps<"a"> = squircleAnchor;
-const invalidStandalone: StandaloneMaskProps<"button"> = {
-  as: "button",
-  // @ts-expect-error the selected target determines the allowed attributes
-  href: "/"
-};
+const samePathType: typeof getSquirclePath = standalonePath;
+const sameClassType: typeof squircle = standaloneClass;
 const invalidSquircle: squircleReact.SquircleMaskProps<"button"> = {
   as: "button",
   // @ts-expect-error the selected target determines the allowed attributes
@@ -40,9 +32,8 @@ void [
   standalonePath,
   getSquircleStyle,
   standaloneClass,
-  StandaloneMask,
-  standaloneAnchor,
-  invalidStandalone
+  samePathType,
+  sameClassType
 ];
 
 const anchor: BoxProps<"a"> = { as: "a", href: "/", width: 100 };

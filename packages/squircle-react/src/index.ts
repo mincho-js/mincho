@@ -22,7 +22,7 @@ import {
   normalizeRadius,
   normalizeSmoothing,
   squircleMaskBase
-} from "../index.js";
+} from "@mincho-js/squircle/core";
 import { mergeRefs } from "./refs.js";
 import { createMaskController } from "./controller.js";
 import { baseClass, squircleClass } from "./rules.js";

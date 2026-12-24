@@ -258,7 +258,6 @@
     "eslint-config-custom": "workspace:^",
     "playwright": "catalog:",
     "prettier-config-custom": "workspace:^",
-    "react": "catalog:",
     "tsconfig-custom": "workspace:^",
     "tslib": "catalog:",
     "vite": "catalog:",
@@ -266,12 +265,6 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "@vanilla-extract/css": "*",
-    "react": ">=16.8.0"
-  },
-  "peerDependenciesMeta": {
-    "react": {
-      "optional": true
-    }
+    "@vanilla-extract/css": "*"
   }
 }

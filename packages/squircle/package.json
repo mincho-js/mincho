@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@mincho-js/squircle",
   "version": "0.0.0",
-  "description": "Smoothed corner geometry, CSS classes and React masks",
+  "description": "Smoothed corner geometry and CSS class authoring",
   "type": "module",
   "sideEffects": false,
   "license": "MIT",
@@ -15,7 +15,6 @@
     "squircle",
     "corner-smoothing",
     "css",
-    "react",
     "vanilla-extract"
   ],
   "bugs": {
@@ -55,16 +54,6 @@
         "types": "./dist/cjs/css.d.cts",
         "default": "./dist/cjs/css.cjs"
       }
-    },
-    "./react": {
-      "import": {
-        "types": "./dist/esm/react/index.d.ts",
-        "default": "./dist/esm/react/index.mjs"
-      },
-      "require": {
-        "types": "./dist/cjs/react/index.d.cts",
-        "default": "./dist/cjs/react/index.cjs"
-      }
     }
   },
   "typesVersions": {
@@ -74,9 +63,6 @@
       ],
       "css": [
         "dist/esm/css.d.ts"
-      ],
-      "react": [
-        "dist/esm/react/index.d.ts"
       ]
     }
   },
@@ -101,27 +87,19 @@
   },
   "prettier": "prettier-config-custom",
   "peerDependencies": {
-    "@vanilla-extract/css": "*",
-    "react": ">=16.8.0"
+    "@vanilla-extract/css": "*"
   },
   "peerDependenciesMeta": {
     "@vanilla-extract/css": {
-      "optional": true
-    },
-    "react": {
       "optional": true
     }
   },
   "devDependencies": {
     "@mincho-js/debug-log": "workspace:^",
     "@types/node": "catalog:",
-    "@types/react": "catalog:",
-    "@types/react-dom": "catalog:",
     "@vanilla-extract/css": "catalog:",
     "eslint-config-custom": "workspace:^",
     "prettier-config-custom": "workspace:^",
-    "react": "catalog:",
-    "react-dom": "catalog:",
     "tsconfig-custom": "workspace:^",
     "vite": "catalog:",
     "vite-config-custom": "workspace:^",

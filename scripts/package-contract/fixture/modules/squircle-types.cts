@@ -1,24 +1,24 @@
 import core = require("@mincho-js/squircle");
 import explicitCore = require("@mincho-js/squircle/core");
 import authoring = require("@mincho-js/squircle/css");
-import react = require("@mincho-js/squircle/react");
-import legacyReact = require("@mincho-js/react/squircle");
+import legacyCore = require("@mincho-js/css/squircle/core");
+import legacyAuthoring = require("@mincho-js/css/squircle");
+import react = require("@mincho-js/squircle-react");
 
 const options: core.SquircleOptions = { width: 80, height: 80 };
 const anchor: react.SquircleMaskProps<"a"> = { as: "a", href: "/" };
-const legacy: legacyReact.SquircleMaskProps<"a"> = anchor;
 const invalid: react.SquircleMaskProps<"button"> = {
   as: "button",
   // @ts-expect-error A button target does not accept href.
   href: "/"
 };
-const component: typeof legacyReact.SquircleMask = react.SquircleMask;
+const path: typeof legacyCore.getSquirclePath = core.getSquirclePath;
+const className: typeof legacyAuthoring.squircle = authoring.squircle;
 void [
-  core.getSquirclePath(options),
+  path(options),
   explicitCore.getSquircleStyle(options),
-  authoring.squircle,
+  className,
   anchor,
-  legacy,
   invalid,
-  component
+  react.SquircleMask
 ];

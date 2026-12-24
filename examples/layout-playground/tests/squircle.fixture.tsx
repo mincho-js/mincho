@@ -3,9 +3,12 @@ import type { ComponentPropsWithRef, CSSProperties } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
 import { flushSync } from "react-dom";
-import { SquircleMask } from "@mincho-js/squircle/react";
-import { SquircleMask as LegacySquircleMask } from "@mincho-js/react/squircle";
-import type { SquircleMaskOptions } from "@mincho-js/squircle/react";
+import {
+  SquircleMask,
+  type SquircleMaskOptions
+} from "@mincho-js/squircle-react";
+import { getSquircleMask } from "@mincho-js/squircle/core";
+import { getSquircleMask as legacyGetMask } from "@mincho-js/css/squircle/core";
 
 type Options = SquircleMaskOptions & {
   style?: CSSProperties;
@@ -283,7 +286,10 @@ export function mountMany(count: number, options: Options) {
 
 export function mixedSnapshot() {
   return {
-    sameComponent: SquircleMask === LegacySquircleMask,
+    sameCore: getSquircleMask === legacyGetMask,
+    sameAsset:
+      getSquircleMask({ width: 200, height: 100, radius: 18 }) ===
+      legacyGetMask({ width: 200, height: 100, radius: 18 }),
     observers: created.length,
     active: active.size,
     disconnected,
@@ -294,22 +300,22 @@ export function mixedSnapshot() {
 
 export function mountMixed() {
   reset();
-  const legacy = createRoot(container());
-  const standalone = createRoot(container());
-  roots.push(legacy, standalone);
+  const first = createRoot(container());
+  const second = createRoot(container());
+  roots.push(first, second);
   const props = {
     radius: 18,
     smoothing: 0.7,
     style: { width: 200, height: 100 }
   };
   flushSync(() => {
-    legacy.render(<LegacySquircleMask {...props} />);
-    standalone.render(<SquircleMask {...props} />);
+    first.render(<SquircleMask {...props} />);
+    second.render(<SquircleMask {...props} />);
   });
   return mixedSnapshot();
 }
 
-export function unmountLegacy() {
+export function unmountFirst() {
   roots.shift()?.unmount();
   return mixedSnapshot();
 }

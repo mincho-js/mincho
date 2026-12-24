@@ -1568,6 +1568,7 @@ __metadata:
     "@mincho-js/esbuild": "workspace:^"
     "@mincho-js/react": "workspace:^"
     "@mincho-js/squircle": "workspace:^"
+    "@mincho-js/squircle-react": "workspace:^"
     "@types/node": "catalog:"
     "@types/react": "catalog:"
     "@types/react-dom": "catalog:"
@@ -2496,7 +2497,6 @@ __metadata:
     playwright: "catalog:"
     postcss-selector-parser: "catalog:"
     prettier-config-custom: "workspace:^"
-    react: "catalog:"
     tsconfig-custom: "workspace:^"
     tslib: "catalog:"
     vite: "catalog:"
@@ -2504,10 +2504,6 @@ __metadata:
     vitest: "catalog:"
   peerDependencies:
     "@vanilla-extract/css": "*"
-    react: ">=16.8.0"
-  peerDependenciesMeta:
-    react:
-      optional: true
   languageName: unknown
   linkType: soft
 
@@ -2717,7 +2713,6 @@ __metadata:
     "@mincho-js/css": "workspace:^"
     "@mincho-js/csstype": "catalog:"
     "@mincho-js/debug-log": "workspace:^"
-    "@mincho-js/squircle": "workspace:^"
     "@mincho-js/transform-to-vanilla": "workspace:^"
     "@types/node": "catalog:"
     "@types/react": "catalog:"
@@ -2739,11 +2734,12 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@mincho-js/squircle@workspace:^, @mincho-js/squircle@workspace:packages/squircle":
+"@mincho-js/squircle-react@workspace:^, @mincho-js/squircle-react@workspace:packages/squircle-react":
   version: 0.0.0-use.local
-  resolution: "@mincho-js/squircle@workspace:packages/squircle"
+  resolution: "@mincho-js/squircle-react@workspace:packages/squircle-react"
   dependencies:
     "@mincho-js/debug-log": "workspace:^"
+    "@mincho-js/squircle": "workspace:^"
     "@types/node": "catalog:"
     "@types/react": "catalog:"
     "@types/react-dom": "catalog:"
@@ -2762,7 +2758,26 @@ __metadata:
   peerDependenciesMeta:
     "@vanilla-extract/css":
       optional: true
-    react:
+  languageName: unknown
+  linkType: soft
+
+"@mincho-js/squircle@workspace:^, @mincho-js/squircle@workspace:packages/squircle":
+  version: 0.0.0-use.local
+  resolution: "@mincho-js/squircle@workspace:packages/squircle"
+  dependencies:
+    "@mincho-js/debug-log": "workspace:^"
+    "@types/node": "catalog:"
+    "@vanilla-extract/css": "catalog:"
+    eslint-config-custom: "workspace:^"
+    prettier-config-custom: "workspace:^"
+    tsconfig-custom: "workspace:^"
+    vite: "catalog:"
+    vite-config-custom: "workspace:^"
+    vitest: "catalog:"
+  peerDependencies:
+    "@vanilla-extract/css": "*"
+  peerDependenciesMeta:
+    "@vanilla-extract/css":
       optional: true
   languageName: unknown
   linkType: soft
@@ -11424,6 +11439,7 @@ __metadata:
     "@mincho-js/css": "workspace:^"
     "@mincho-js/debug-log": "workspace:^"
     "@mincho-js/squircle": "workspace:^"
+    "@mincho-js/squircle-react": "workspace:^"
     "@monorepo-utils/workspaces-to-typescript-project-references": "catalog:"
     "@types/eslint": "catalog:"
     "@types/node": "catalog:"
@@ -11439,6 +11455,7 @@ __metadata:
     playwright: "catalog:"
     prettier: "catalog:"
     prettier-config-custom: "workspace:^"
+    react: "catalog:"
     rimraf: "catalog:"
     terser: "catalog:"
     tsconfig-custom: "workspace:^"

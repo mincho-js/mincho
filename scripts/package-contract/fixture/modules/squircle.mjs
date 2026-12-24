@@ -75,5 +75,5 @@ assert.ok(
   Object.keys(mixed.metafile.inputs).every(
     (path) => !/node_modules\/@vanilla-extract\//.test(path)
   ),
-  "React-only Squircle imports must not pull CSS authoring into the browser"
+  "Squircle geometry and its React adapter must not pull CSS authoring into the browser"
 );

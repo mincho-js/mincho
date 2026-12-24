@@ -1,8 +1,9 @@
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
-import { SquircleMask as LegacyMask } from "@mincho-js/react/squircle";
-import { SquircleMask } from "@mincho-js/squircle/react";
+import { SquircleMask } from "@mincho-js/squircle-react";
+import { getSquircleMask } from "@mincho-js/squircle/core";
+import { getSquircleMask as legacyGetMask } from "@mincho-js/css/squircle/core";
 
 const NativeObserver = window.ResizeObserver;
 let observers = 0;
@@ -41,13 +42,16 @@ const props = {
   smoothing: 0.7,
   style: { width: 200, height: 100 }
 };
-let legacy;
-let standalone;
+let first;
+let second;
 
 function snapshot() {
   const styles = [...document.querySelectorAll("style[data-mincho-squircle]")];
   return {
-    sameComponent: LegacyMask === SquircleMask,
+    sameCore: getSquircleMask === legacyGetMask,
+    sameAsset:
+      getSquircleMask({ width: 200, height: 100, radius: 18 }) ===
+      legacyGetMask({ width: 200, height: 100, radius: 18 }),
     supportsShape,
     observers,
     active: active.size,
@@ -62,20 +66,20 @@ function snapshot() {
 
 window.SquircleMixedFixture = {
   mount() {
-    legacy = createRoot(document.getElementById("legacy"));
-    standalone = createRoot(document.getElementById("standalone"));
+    first = createRoot(document.getElementById("first"));
+    second = createRoot(document.getElementById("second"));
     flushSync(() => {
-      legacy.render(createElement(LegacyMask, props));
-      standalone.render(createElement(SquircleMask, props));
+      first.render(createElement(SquircleMask, props));
+      second.render(createElement(SquircleMask, props));
     });
     return snapshot();
   },
-  unmountLegacy() {
-    legacy.unmount();
+  unmountFirst() {
+    first.unmount();
     return snapshot();
   },
-  unmountStandalone() {
-    standalone.unmount();
+  unmountSecond() {
+    second.unmount();
     return snapshot();
   }
 };
