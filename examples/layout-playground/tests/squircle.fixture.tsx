@@ -3,8 +3,9 @@ import type { ComponentPropsWithRef, CSSProperties } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
 import { flushSync } from "react-dom";
-import { SquircleMask } from "@mincho-js/react/squircle";
-import type { SquircleMaskOptions } from "@mincho-js/react/squircle";
+import { SquircleMask } from "@mincho-js/squircle/react";
+import { SquircleMask as LegacySquircleMask } from "@mincho-js/react/squircle";
+import type { SquircleMaskOptions } from "@mincho-js/squircle/react";
 
 type Options = SquircleMaskOptions & {
   style?: CSSProperties;
@@ -15,6 +16,7 @@ let change: ((patch: Options) => void) | undefined;
 let original: HTMLElement | null = null;
 let renders = 0;
 let created: string[] = [];
+let disconnected = 0;
 let events: string[] = [];
 let reads = 0;
 let encodes = 0;
@@ -51,6 +53,7 @@ function track(view: Window & typeof globalThis, label: string) {
       super.unobserve(target);
     }
     disconnect() {
+      disconnected++;
       this.targets.forEach((target) => active.delete(target));
       this.targets.clear();
       super.disconnect();
@@ -129,6 +132,7 @@ function reset() {
   errors.length = 0;
   hydrated = false;
   created = [];
+  disconnected = 0;
   events = [];
   renders = reads = encodes = 0;
   original = null;
@@ -275,4 +279,37 @@ export function mountMany(count: number, options: Options) {
     classes: [...new Set(items.map((item) => item.className))],
     rules: ruleCount()
   };
+}
+
+export function mixedSnapshot() {
+  return {
+    sameComponent: SquircleMask === LegacySquircleMask,
+    observers: created.length,
+    active: active.size,
+    disconnected,
+    sheets: document.querySelectorAll("style[data-mincho-squircle]").length,
+    rules: ruleCount()
+  };
+}
+
+export function mountMixed() {
+  reset();
+  const legacy = createRoot(container());
+  const standalone = createRoot(container());
+  roots.push(legacy, standalone);
+  const props = {
+    radius: 18,
+    smoothing: 0.7,
+    style: { width: 200, height: 100 }
+  };
+  flushSync(() => {
+    legacy.render(<LegacySquircleMask {...props} />);
+    standalone.render(<SquircleMask {...props} />);
+  });
+  return mixedSnapshot();
+}
+
+export function unmountLegacy() {
+  roots.shift()?.unmount();
+  return mixedSnapshot();
 }

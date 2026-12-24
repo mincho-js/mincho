@@ -335,3 +335,53 @@ export async function assertThemeUiBrowser(
     await browser.close();
   }
 }
+
+/** Optional real-browser check of the mixed installed Squircle fixture. */
+export async function assertPackedSquircleBrowser(
+  consumerRoot: string
+): Promise<void> {
+  const executablePath = process.env.MINCHO_BROWSER_BINARY;
+  if (!executablePath) return;
+
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch({
+    executablePath,
+    args: ["--no-sandbox"]
+  });
+  try {
+    const page = await browser.newPage();
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.setContent('<div id="legacy"></div><div id="standalone"></div>');
+    await page.addScriptTag({
+      path: join(
+        consumerRoot,
+        "fixture",
+        "modules",
+        "squircle-mixed-browser.js"
+      )
+    });
+    const initial = await page.evaluate("window.SquircleMixedFixture.mount()");
+    const supportsShape = initial.supportsShape;
+    assert.deepEqual(initial, {
+      sameComponent: true,
+      supportsShape,
+      observers: 1,
+      active: 2,
+      disconnected: 0,
+      sheets: supportsShape ? 1 : 0,
+      rules: supportsShape ? 1 : 0
+    });
+    assert.deepEqual(
+      await page.evaluate("window.SquircleMixedFixture.unmountLegacy()"),
+      { ...initial, active: 1 }
+    );
+    assert.deepEqual(
+      await page.evaluate("window.SquircleMixedFixture.unmountStandalone()"),
+      { ...initial, active: 0, disconnected: 1 }
+    );
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+}

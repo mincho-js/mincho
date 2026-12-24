@@ -2,7 +2,10 @@ import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertThemeUiBrowser } from "./browser.js";
+import {
+  assertPackedSquircleBrowser,
+  assertThemeUiBrowser
+} from "./browser.js";
 import { assertBuildArtifacts } from "./artifacts.js";
 import { installedPackageDirectory } from "./artifact-sources.js";
 import { reportCssSizes } from "./css-sizes.js";
@@ -211,6 +214,7 @@ async function main(): Promise<void> {
         ["fixture/modules/squircle.mjs"],
         join(consumerRoot, "fixture", "modules")
       );
+      await assertPackedSquircleBrowser(consumerRoot);
       await runNode(
         ["fixture/modules/selectors.mjs"],
         join(consumerRoot, "fixture", "modules")

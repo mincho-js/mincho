@@ -33,23 +33,47 @@ for (const bundle of Array.isArray(result) ? result : [result]) {
   assert.match(css, /clip-path:\s*path\("M/);
   assert.doesNotMatch(css, /mask-image|data:image/);
   assert.match(css, /width:\s*80px/);
+  assert.match(css, /width:\s*96px/);
   assert.doesNotMatch(js, /data:image|ResizeObserver|getSquircleMask/);
 }
 
-const core = await esbuild({
-  stdin: {
-    contents: 'export { getSquirclePath } from "@mincho-js/css/squircle/core";',
-    resolveDir: import.meta.dirname
-  },
+for (const entry of [
+  "@mincho-js/css/squircle/core",
+  "@mincho-js/squircle",
+  "@mincho-js/squircle/core"
+]) {
+  const core = await esbuild({
+    stdin: {
+      contents: `export { getSquirclePath } from ${JSON.stringify(entry)};`,
+      resolveDir: import.meta.dirname
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "esm",
+    metafile: true
+  });
+  assert.ok(
+    Object.keys(core.metafile.inputs).every(
+      (path) =>
+        !/node_modules\/(?:@vanilla-extract|react|react-dom)\//.test(path)
+    ),
+    "pure geometry must not pull React or CSS authoring into a browser bundle"
+  );
+}
+
+const mixed = await esbuild({
+  entryPoints: [join(import.meta.dirname, "squircle-mixed-browser.mjs")],
+  outfile: join(import.meta.dirname, "squircle-mixed-browser.js"),
   bundle: true,
-  write: false,
   platform: "browser",
-  format: "esm",
+  format: "iife",
+  define: { "process.env.NODE_ENV": '"production"' },
   metafile: true
 });
 assert.ok(
-  Object.keys(core.metafile.inputs).every(
-    (path) => !/node_modules\/(?:@vanilla-extract|react|react-dom)\//.test(path)
+  Object.keys(mixed.metafile.inputs).every(
+    (path) => !/node_modules\/@vanilla-extract\//.test(path)
   ),
-  "pure geometry must not pull React or CSS authoring into a browser bundle"
+  "React-only Squircle imports must not pull CSS authoring into the browser"
 );

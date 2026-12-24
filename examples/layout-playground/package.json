@@ -15,6 +15,7 @@
   "dependencies": {
     "@mincho-js/css": "workspace:^",
     "@mincho-js/react": "workspace:^",
+    "@mincho-js/squircle": "workspace:^",
     "@vanilla-extract/css": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"

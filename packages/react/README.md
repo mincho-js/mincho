@@ -640,6 +640,7 @@ See the [Layout components guide](./layout/README.md).
 
 ## Squircle masks
 
-`@mincho-js/react/squircle` exports `SquircleMask`, with fixed and responsive
-smoothed corners, typed `as` targets, and ref forwarding. See the
-[Squircle guide](./squircle/README.md).
+`@mincho-js/squircle/react` exports `SquircleMask`, with fixed and responsive
+smoothed corners, typed `as` targets, and ref forwarding. The original
+`@mincho-js/react/squircle` path forwards to the same component. See the
+[Squircle guide](../squircle/README.md).

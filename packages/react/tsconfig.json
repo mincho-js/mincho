@@ -5,6 +5,9 @@
       "path": "../css"
     },
     {
+      "path": "../squircle"
+    },
+    {
       "path": "../transform-to-vanilla"
     },
     {

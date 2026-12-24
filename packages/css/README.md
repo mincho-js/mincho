@@ -179,11 +179,12 @@ document.write(`
 
 ### Squircle clips
 
-`@mincho-js/css/squircle` exports a fixed-size `squircle()` class pattern for
-`.css.ts` files. `@mincho-js/css/squircle/core` provides pure geometry,
+`@mincho-js/squircle/css` exports the fixed-size `squircle()` class pattern for
+`.css.ts` files. `@mincho-js/squircle/core` provides pure geometry,
 `clip-path` (`path()` and responsive `shape()`), and style helpers without React
-or CSS registration. See the
-[Squircle guide](../react/squircle/README.md) for sizing and clipping behavior.
+or CSS registration. The original `@mincho-js/css/squircle` and
+`@mincho-js/css/squircle/core` paths remain compatibility re-exports. See the
+[Squircle guide](../squircle/README.md) for sizing and clipping behavior.
 
 ### Runtime class names
 

@@ -13,7 +13,7 @@ import type { Browser, Page } from "playwright";
 import { resolve } from "node:path";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { SquircleMask } from "@mincho-js/react/squircle";
+import { SquircleMask } from "@mincho-js/squircle/react";
 import type * as Fixture from "./squircle.fixture.js";
 
 declare global {
@@ -455,6 +455,27 @@ describe
       expect(
         await page.evaluate(() => window.SquircleFixture.ruleCount())
       ).toBe(result.rules);
+    });
+
+    it("shares resources between standalone and compatibility imports", async () => {
+      const initial = await page.evaluate(() =>
+        window.SquircleFixture.mountMixed()
+      );
+      expect(initial).toEqual({
+        sameComponent: true,
+        observers: 1,
+        active: 2,
+        disconnected: 0,
+        sheets: 1,
+        rules: 1
+      });
+      expect(
+        await page.evaluate(() => window.SquircleFixture.unmountLegacy())
+      ).toEqual({ ...initial, active: 1 });
+      await page.evaluate(() => window.SquircleFixture.unmount());
+      expect(
+        await page.evaluate(() => window.SquircleFixture.mixedSnapshot())
+      ).toEqual({ ...initial, active: 0, disconnected: 1 });
     });
 
     it("installs class rules inside shadow roots", async () => {

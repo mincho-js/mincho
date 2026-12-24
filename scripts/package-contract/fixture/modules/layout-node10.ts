@@ -7,11 +7,24 @@ import { HStack, type BoxProps, type ItemProps } from "@mincho-js/react/layout";
 import { squircle } from "@mincho-js/css/squircle";
 import { getSquirclePath } from "@mincho-js/css/squircle/core";
 import * as squircleReact from "@mincho-js/react/squircle";
+import { getSquirclePath as standalonePath } from "@mincho-js/squircle";
+import { getSquircleStyle } from "@mincho-js/squircle/core";
+import { squircle as standaloneClass } from "@mincho-js/squircle/css";
+import {
+  SquircleMask as StandaloneMask,
+  type SquircleMaskProps as StandaloneMaskProps
+} from "@mincho-js/squircle/react";
 
 const squircleAnchor: squircleReact.SquircleMaskProps<"a"> = {
   as: "a",
   href: "/",
   radius: 16
+};
+const standaloneAnchor: StandaloneMaskProps<"a"> = squircleAnchor;
+const invalidStandalone: StandaloneMaskProps<"button"> = {
+  as: "button",
+  // @ts-expect-error the selected target determines the allowed attributes
+  href: "/"
 };
 const invalidSquircle: squircleReact.SquircleMaskProps<"button"> = {
   as: "button",
@@ -23,7 +36,13 @@ void [
   getSquirclePath,
   squircleReact.SquircleMask,
   squircleAnchor,
-  invalidSquircle
+  invalidSquircle,
+  standalonePath,
+  getSquircleStyle,
+  standaloneClass,
+  StandaloneMask,
+  standaloneAnchor,
+  invalidStandalone
 ];
 
 const anchor: BoxProps<"a"> = { as: "a", href: "/", width: 100 };

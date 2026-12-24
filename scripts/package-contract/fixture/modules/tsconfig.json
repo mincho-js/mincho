@@ -13,6 +13,8 @@
   "files": [
     "consumer.mts",
     "consumer.cts",
+    "squircle-types.mts",
+    "squircle-types.cts",
     "preset-types.mts",
     "theme-ui-types.mts",
     "theme-ui-types.cts",

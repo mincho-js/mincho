@@ -11,6 +11,9 @@
       "path": "../../packages/esbuild"
     },
     {
+      "path": "../../packages/squircle"
+    },
+    {
       "path": "./tsconfig.app.json"
     }
   ]
