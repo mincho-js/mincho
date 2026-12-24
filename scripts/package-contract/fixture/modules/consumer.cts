@@ -5,7 +5,7 @@ import type { preset } from "@mincho-js-proof/real-d" with {
 import type { preset as packedPreset } from "@mincho-js-proof/real-d/preset" with {
   "resolution-mode": "import"
 };
-import { defineRules } from "@mincho-js/css";
+import { defineRules, type CSSRule } from "@mincho-js/css";
 import { styled, type PatternOptionsToProps } from "@mincho-js/react";
 import { selectors } from "@mincho-js/css/selectors";
 import { cx, type ClassValue } from "@mincho-js/css/classname";
@@ -137,6 +137,50 @@ export const compiledJsxProps: CompiledJSX.IntrinsicElements["div"] = {
 
 export const compiledDevJsxProps: CompiledDevJSX.IntrinsicElements["div"] =
   compiledJsxProps;
+
+const callbackProperties = {
+  example: (options: { read?: () => string }) => ({
+    color: options.read?.() ?? "blue"
+  })
+};
+type CallbackStyleInput = import("@mincho-js/css").DefineRulesComplexCssInput<
+  typeof callbackProperties,
+  {},
+  {}
+>;
+type Options = { example?: { read?: () => string } };
+
+export function checkCallbackStyleInput(style: CallbackStyleInput) {
+  const { css } = defineRules({
+    properties: callbackProperties,
+    context: { tone: "blue" }
+  });
+  css({ example: {} }) satisfies string;
+  css<Options>({ example: {} }) satisfies string;
+  css<Options>((context) => {
+    context.tone satisfies "blue";
+    // @ts-expect-error The callback receives only the configured context.
+    context.missing;
+    return { example: {} };
+  }) satisfies string;
+  css.raw<Options>({ example: {} }) satisfies CSSRule;
+  css.raw<Options>(() => ({ example: {} })) satisfies CSSRule;
+
+  // @ts-expect-error The configured input can contain a nested callback.
+  css(style);
+  // @ts-expect-error Explicit type arguments must preserve callback validation.
+  css<unknown>({ example: { read: () => "red" } });
+  // @ts-expect-error An inferred style cannot supply the nested callback.
+  css({ example: { read: () => "red" } });
+  // @ts-expect-error The explicit payload supplies the nested callback.
+  css<Options>({ example: { read: () => "red" } });
+  // @ts-expect-error The returned payload supplies the nested callback.
+  css<Options>(() => ({ example: { read: () => "red" } }));
+  // @ts-expect-error The raw payload supplies the nested callback.
+  css.raw<Options>({ example: { read: () => "red" } });
+  // @ts-expect-error The raw callback returns the nested callback.
+  css.raw<Options>(() => ({ example: { read: () => "red" } }));
+}
 
 // Direct API artifacts must cross either conditional declaration format.
 export function collectDirectPreset() {
