@@ -27,6 +27,9 @@
       "path": "packages/layout"
     },
     {
+      "path": "packages/layout-react"
+    },
+    {
       "path": "packages/preset-tailwind"
     },
     {

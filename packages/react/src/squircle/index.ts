@@ -24,7 +24,7 @@ import {
   squircleMaskBase
 } from "@mincho-js/css/squircle/core";
 import type { WithAsProp } from "../index.js";
-import { mergeRefs } from "../layout/refs.js";
+import { mergeRefs } from "../refs.js";
 import { createMaskController } from "./controller.js";
 import { baseClass, squircleClass } from "./rules.js";
 

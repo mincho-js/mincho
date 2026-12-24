@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client";
 import type { ComponentPropsWithoutRef } from "react";
 import type { Root } from "react-dom/client";
 import { flushSync } from "react-dom";
-import { Box, HStack, Item, Stack, VStack } from "@mincho-js/react/layout";
+import { Box, HStack, Item, Stack, VStack } from "@mincho-js/layout-react";
 import { hstack, item } from "@mincho-js/css/layout";
 
 const Button = forwardRef<

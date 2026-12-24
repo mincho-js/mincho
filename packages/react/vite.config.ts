@@ -48,7 +48,6 @@ export default (viteConfigEnv: ConfigEnv) => {
       lib: {
         entry: {
           stylesheets: resolve(process.cwd(), "src/stylesheets.ts"),
-          "layout/index": resolve(process.cwd(), "src/layout/index.ts"),
           "squircle/index": resolve(process.cwd(), "src/squircle/index.ts"),
           // Keep authoring-only CSS dependencies outside the JSX fallback root.
           defineRules: resolve(process.cwd(), "src/defineRules.ts"),
@@ -83,9 +82,7 @@ export default (viteConfigEnv: ConfigEnv) => {
           }
         }),
     banner: (chunk: { name: string }) =>
-      ["layout/index", "squircle/index"].includes(chunk.name)
-        ? '"use client";'
-        : ""
+      chunk.name === "squircle/index" ? '"use client";' : ""
   }));
   return config;
 };

@@ -227,7 +227,7 @@ import {
   HStack as LayoutStack,
   Item as LayoutItem,
   type BoxProps as LayoutBoxProps
-} from "@mincho-js/react/layout";
+} from "@mincho-js/layout-react";
 import { normalizeStack as normalizeLayoutStack } from "@mincho-js/css/layout/core";
 const layoutPadding: LayoutPadding = { inline: 16, block: 8 };
 const layoutAnchor: LayoutBoxProps<"a"> = { as: "a", href: "/", width: 100 };
@@ -315,22 +315,27 @@ function checkScopedRecipes() {
 
 // Both independent entries and legacy paths expose the same layout contract.
 import { normalizeStack as independentNormalizeStack } from "@mincho-js/layout";
-import { normalizeStack as independentCoreNormalizeStack } from "@mincho-js/layout/core";
+import {
+  normalizeStack as independentCoreNormalizeStack,
+  type BoxOptions as IndependentBoxOptions
+} from "@mincho-js/layout/core";
 import { hstack as independentHStackPattern } from "@mincho-js/layout/css";
 import {
-  HStack as IndependentHStack,
-  type BoxProps as IndependentBoxProps
-} from "@mincho-js/layout/react";
+  HStack as CanonicalLayoutHStack,
+  type BoxProps as CanonicalLayoutBoxProps
+} from "@mincho-js/layout-react";
 
-const independentBox: IndependentBoxProps<"a"> = {
+const independentBox: CanonicalLayoutBoxProps<"a"> = {
   as: "a",
   href: "/",
   width: 100
 };
+const independentCoreBox: IndependentBoxOptions = independentBox;
 void [
   independentNormalizeStack,
   independentCoreNormalizeStack,
   independentHStackPattern,
-  IndependentHStack,
-  independentBox
+  CanonicalLayoutHStack,
+  independentBox,
+  independentCoreBox
 ];

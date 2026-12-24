@@ -2,9 +2,6 @@
   "files": [],
   "references": [
     {
-      "path": "../layout"
-    },
-    {
       "path": "../css"
     },
     {

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@mincho-js/layout",
-  "description": "Intent-first native CSS layout patterns and React components",
+  "description": "Intent-first native CSS layout patterns and core",
   "version": "0.0.0",
   "sideEffects": [
     "**/*.css"
@@ -51,16 +51,6 @@
         "default": "./dist/cjs/css.cjs"
       }
     },
-    "./react": {
-      "import": {
-        "types": "./dist/esm/react/index.d.ts",
-        "default": "./dist/esm/react/index.mjs"
-      },
-      "require": {
-        "types": "./dist/cjs/react/index.d.cts",
-        "default": "./dist/cjs/react/index.cjs"
-      }
-    },
     "./layout.css": "./dist/esm/layout.css"
   },
   "publishConfig": {
@@ -85,13 +75,9 @@
   "devDependencies": {
     "@mincho-js/debug-log": "workspace:^",
     "@types/node": "catalog:",
-    "@types/react": "catalog:",
-    "@types/react-dom": "catalog:",
     "@vanilla-extract/css": "catalog:",
     "eslint-config-custom": "workspace:^",
     "prettier-config-custom": "workspace:^",
-    "react": "catalog:",
-    "react-dom": "catalog:",
     "tsconfig-custom": "workspace:^",
     "tslib": "catalog:",
     "vite": "catalog:",
@@ -99,14 +85,10 @@
     "vitest": "catalog:"
   },
   "peerDependencies": {
-    "@vanilla-extract/css": "*",
-    "react": ">=16.8.0"
+    "@vanilla-extract/css": "*"
   },
   "peerDependenciesMeta": {
     "@vanilla-extract/css": {
-      "optional": true
-    },
-    "react": {
       "optional": true
     }
   }

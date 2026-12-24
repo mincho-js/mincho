@@ -97,7 +97,7 @@ describe("styledComponents Layout integration", () => {
       const result = await babelTransformSource({
         filename: "/virtual/layout-optimization.tsx",
         source:
-          'import { Item } from "@mincho-js/react/layout"; export const C = () => <Item as="button" width={80}>Save</Item>;',
+          'import { Item } from "@mincho-js/layout-react"; export const C = () => <Item as="button" width={80}>Save</Item>;',
         babel: {
           optimize: resolveOptimizationOptions(mode, {
             styledComponents: override

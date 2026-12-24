@@ -10,14 +10,14 @@ import { flattenJsxElement } from "./intrinsicElements.js";
 import { registerImportMethod } from "../utils.js";
 
 /**
- * Lowers static `@mincho-js/react/layout` elements to intrinsic elements with a
+ * Lowers static `@mincho-js/layout-react` elements to intrinsic elements with a
  * `compileLayoutClass(...)` call, which the normal extraction moves into the
  * CSS sidecar. The class holds the same parent-independent declarations the
  * React renderer writes inline, and the shared layout stylesheet applies them
  * for the actual parent, so no component, context or effect remains. Elements
  * that need runtime values or behavior stay components.
  */
-const componentSources = ["@mincho-js/react/layout", "@mincho-js/layout/react"];
+const componentSource = "@mincho-js/layout-react";
 const classSource = "@mincho-js/css/layout";
 const stylesheetSource = "@mincho-js/css/layout.css";
 const kinds = ["Box", "Stack", "HStack", "VStack", "Item"] as const;
@@ -41,9 +41,7 @@ interface LoweringPlan {
 }
 
 function layoutKind(name: NodePath<t.Node>): Kind | undefined {
-  return kinds.find((kind) =>
-    componentSources.some((source) => name.referencesImport(source, kind))
-  );
+  return kinds.find((kind) => name.referencesImport(componentSource, kind));
 }
 
 function isStatic(value: unknown): value is Static {

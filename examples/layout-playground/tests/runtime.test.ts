@@ -7,7 +7,7 @@ describe("layout runtime bundles", () => {
     async (mode) => {
       const bundle = await build({
         stdin: {
-          contents: 'export { HStack } from "@mincho-js/react/layout";',
+          contents: 'export { HStack } from "@mincho-js/layout-react";',
           resolveDir: process.cwd()
         },
         bundle: true,

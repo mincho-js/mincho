@@ -23,17 +23,10 @@ export default (viteConfigEnv: ConfigEnv) => {
       lib: {
         entry: {
           index: resolve(process.cwd(), "src/index.ts"),
-          css: resolve(process.cwd(), "src/css.ts"),
-          "react/index": resolve(process.cwd(), "src/react/index.ts")
+          css: resolve(process.cwd(), "src/css.ts")
         }
       }
     }
   });
-  config.build!.rollupOptions!.output = ["es", "cjs"].map((format) => ({
-    format: format as "es" | "cjs",
-    ...(format === "cjs" ? { interop: "compat" as const } : {}),
-    banner: (chunk: { name: string }) =>
-      chunk.name === "react/index" ? '"use client";' : ""
-  }));
   return config;
 };

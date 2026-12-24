@@ -82,17 +82,16 @@ for (const mode of ["import", "require"]) {
 }
 
 for (const load of [(name) => import(name), (name) => require(name)]) {
-  const layout = await load("@mincho-js/react/layout");
-  const independent = await load("@mincho-js/layout/react");
+  const layout = await load("@mincho-js/layout-react");
   const core = await load("@mincho-js/layout/core");
   const root = await load("@mincho-js/layout");
   const legacyCore = await load("@mincho-js/css/layout/core");
   const patterns = await load("@mincho-js/layout/css");
   const legacyPatterns = await load("@mincho-js/css/layout");
-  // Forwarding must retain the canonical React, core and pattern instances
-  // for either loader. In particular these must not be separately bundled.
-  assert.equal(layout.HStack, independent.HStack);
-  assert.equal(layout.Item, independent.Item);
+  // The existing React adapter and both CSS paths must use the canonical
+  // core and patterns rather than separately bundled implementations.
+  assert.equal(layout.LayoutError, core.LayoutError);
+  assert.equal(layout.layoutCss, core.layoutCss);
   assert.equal(root.LayoutError, core.LayoutError);
   assert.equal(legacyCore.LayoutError, core.LayoutError);
   assert.equal(legacyCore.ensureLayoutStylesheet, core.ensureLayoutStylesheet);
@@ -103,12 +102,21 @@ for (const load of [(name) => import(name), (name) => require(name)]) {
     createElement(
       layout.HStack,
       { width: 400, gap: 16 },
-      createElement(independent.Item, { width: 100 }, "A")
+      createElement(layout.Item, { width: 100 }, "A")
     )
   );
   assert.match(html, /column-gap:16px/);
   assert.doesNotMatch(html, /gap="/);
 }
+
+assert.throws(
+  () => require.resolve("@mincho-js/react/layout"),
+  /not exported|not defined|not listed/
+);
+await assert.rejects(
+  () => import("@mincho-js/react/layout"),
+  /not exported|not defined|not listed/
+);
 
 const layoutCssAsset = await readFile(
   require.resolve("@mincho-js/layout/layout.css"),

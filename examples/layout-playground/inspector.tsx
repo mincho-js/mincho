@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { inspectLayout } from "@mincho-js/react/layout";
+import { inspectLayout } from "@mincho-js/layout-react";
 import type { NormalizedSpace } from "@mincho-js/css/layout/core";
 
 type NativeSnapshot = ReturnType<typeof inspectLayout>;

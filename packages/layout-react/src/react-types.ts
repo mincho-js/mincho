@@ -5,7 +5,7 @@ import type {
   ItemOptions,
   StackOptions,
   VStackOptions
-} from "../core.js";
+} from "@mincho-js/layout/core";
 
 export type LayoutTag = keyof HTMLElementTagNameMap;
 type HostProps<T extends ElementType> = ComponentPropsWithRef<T>;
