@@ -127,6 +127,7 @@ describe("Vite automatic JSX runtime specialization", () => {
     const { evidence, guard } = createJsxRuntimeGuardPlugins({});
     if (
       typeof evidence.configResolved !== "function" ||
+      typeof guard.configResolved !== "function" ||
       typeof evidence.transform !== "function" ||
       typeof guard.transform !== "function"
     )
@@ -136,6 +137,14 @@ describe("Vite automatic JSX runtime specialization", () => {
     await evidence.configResolved.call(
       {} as ThisParameterType<typeof evidence.configResolved>,
       { command: "build" } as ResolvedConfig
+    );
+
+    await guard.configResolved.call(
+      {} as ThisParameterType<typeof guard.configResolved>,
+      {
+        command: "build",
+        getSortedPlugins: () => [guard]
+      } as unknown as ResolvedConfig
     );
 
     const id = "/app.tsx";

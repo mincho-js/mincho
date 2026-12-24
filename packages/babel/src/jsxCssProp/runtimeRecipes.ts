@@ -1,3 +1,4 @@
+import { suppliedParameterDefaults } from "./sidecarFunctionSafety.js";
 import {
   everyReplayPattern as everyPatternExpression,
   createReplayAnalysis,
@@ -21,6 +22,7 @@ import {
   getModuleReference,
   isProvenModuleDataRead,
   isProvenPrimitiveImport,
+  isStableNamedImport,
   staticMemberName
 } from "../commonjs/bindings.js";
 import {
@@ -96,8 +98,9 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
       // registration identifies the export, not independence from its this.
       // A CommonJS binding also must retain its original require condition;
       // the runtime capture below is emitted with an ESM import.
-      if (!callee.isExpression() || !unwrapCxArgument(callee).isIdentifier())
-        return;
+      if (!callee.isExpression()) return;
+      const identifier = unwrapCxArgument(callee);
+      if (!identifier.isIdentifier()) return;
       const reference = getModuleReference(callee);
       if (
         reference?.kind === "import" &&
@@ -116,7 +119,11 @@ export function captureRuntimeClassCallables(program: NodePath<t.Program>) {
         canCaptureExtractionCallable(callee)
       ) {
         retainRuntimeInvocation(call.node);
-        captures.push({ callee, source: reference.source });
+        // mincho$ evaluates its callback in the sidecar. Keep the authored
+        // read at the call unless the producer's binding is known to be stable.
+        const binding = identifier.scope.getBinding(identifier.node.name);
+        if (binding && isStableNamedImport(binding))
+          captures.push({ callee, source: reference.source });
       }
     }
   });
@@ -1663,7 +1670,7 @@ function isReadOnlyArgumentCall(
     );
 }
 
-function hasRuntimeCalls(
+export function hasRuntimeCalls(
   inputs: readonly NodePath[],
   analysis?: ReplayAnalysis
 ): boolean {
@@ -1688,6 +1695,10 @@ function hasRuntimeCalls(
       .kind !== "local";
   // Follow local wrappers and callbacks as well as direct imported calls.
   // A binding can refer back to itself through aliases or recursive helpers.
+  const inspectedInvocations = {
+    execution: new Set<t.Node>(),
+    "argument-value": new Set<t.Node>()
+  };
   const inspectedHelpers = new Set<Binding>();
   const inspectedArgumentValues = new Set<Binding>();
   type ReferenceUse = "execution" | "argument-value";
@@ -1865,14 +1876,28 @@ function hasRuntimeCalls(
 
     const inspected =
       use === "argument-value" ? inspectedArgumentValues : inspectedHelpers;
-    if (!binding?.constant || inspected.has(binding)) return false;
-
-    inspected.add(binding);
+    if (!binding?.constant) return false;
 
     const declaration = binding.path;
     const initializer = declaration.isVariableDeclarator()
       ? declaration.get("init")
       : declaration;
+
+    const call = reference.parentPath;
+    const skipped =
+      initializer.isFunction() &&
+      reference.key === "callee" &&
+      (call.isCallExpression() || call.isOptionalCallExpression())
+        ? suppliedParameterDefaults(initializer.node, call.node.arguments)
+        : undefined;
+    if (skipped?.size) {
+      const invocations = inspectedInvocations[use];
+      if (invocations.has(call.node)) return false;
+      invocations.add(call.node);
+    } else {
+      if (inspected.has(binding)) return false;
+      inspected.add(binding);
+    }
 
     if (declaration.isVariableDeclarator()) {
       const pattern = declaration.get("id");
@@ -1899,7 +1924,7 @@ function hasRuntimeCalls(
 
     return (
       (helper.isFunctionDeclaration() || helper.isExpression()) &&
-      containsRuntimeCall(helper, use)
+      containsRuntimeCall(helper, use, skipped)
     );
   };
 
@@ -1966,7 +1991,8 @@ function hasRuntimeCalls(
 
   const containsRuntimeCall = (
     argument: NodePath,
-    use: ReferenceUse = "execution"
+    use: ReferenceUse = "execution",
+    skipped?: ReadonlySet<t.AssignmentPattern>
   ): boolean => {
     if (argument.isOptionalMemberExpression() && skipsOptionalRead(argument))
       return containsRuntimeCall(argument.get("object"), use);
@@ -2003,7 +2029,10 @@ function hasRuntimeCalls(
         if (isDormantLocalHelper(inner)) inner.skip();
       },
       AssignmentPattern(inner) {
-        if (originOptions.skippedPatternDefaults?.has(inner.node)) {
+        if (
+          skipped?.has(inner.node) ||
+          originOptions.skippedPatternDefaults?.has(inner.node)
+        ) {
           // The default is unexecuted, but nested patterns and computed keys
           // on its left still run and must retain their effects.
           found ||= containsRuntimeCall(inner.get("left"), use);

@@ -472,41 +472,62 @@ describe("buildWithMincho transaction", () => {
     }
   );
 
-  it("keeps import and require package conditions distinct", async () => {
-    const directory = join(
-      process.cwd(),
-      "../integration/src/__fixtures__/commonjs-conditions"
-    );
+  it.each(["build API", "direct CJS plugin"])(
+    "keeps import and require package conditions distinct (%s)",
+    async (host) => {
+      const directory = join(
+        process.cwd(),
+        "../integration/src/__fixtures__/commonjs-conditions"
+      );
 
-    const files = Object.fromEntries(
-      await Promise.all(
-        ["package.json", "entry.js", "import.cjs", "require.cjs"].map(
-          async (name) => [
-            name,
-            await fs.readFile(join(directory, name), "utf8")
-          ]
-        )
-      )
-    );
-
-    const root = await fixture(files);
-    const result = await buildWithMincho({
-      absWorkingDir: root,
-      entryPoints: ["entry.js"],
-      outdir: "out",
-      write: false,
-      mincho: {
+      const root = await fixture({});
+      await fs.cp(directory, root, { recursive: true });
+      const options = {
+        absWorkingDir: root,
+        entryPoints: ["entry.js"],
+        outdir: "out",
+        format: "cjs" as const,
+        write: false as const
+      };
+      const mincho = {
         extractCalls: { "./import.cjs": ["make"], "./require.cjs": ["make"] }
-      }
-    });
+      };
+      const result =
+        host === "build API"
+          ? await buildWithMincho({ ...options, mincho })
+          : await nativeBuild({
+              ...options,
+              bundle: true,
+              format: "cjs",
+              plugins: minchoEsbuildPlugins(mincho)
+            });
 
-    const css = result.outputFiles!.find((file) =>
-      file.path.endsWith(".css")
-    )!.text;
+      const css = result.outputFiles!.find((file) =>
+        file.path.endsWith(".css")
+      )!.text;
 
-    expect(css).toContain("color: red");
-    expect(css).toContain("color: blue");
-  }, 30_000);
+      const code = result.outputFiles!.find((file) =>
+        file.path.endsWith(".js")
+      )!.text;
+      const module = {
+        exports: {} as { imported: string; required: string }
+      };
+      runInNewContext(code, {
+        module,
+        exports: module.exports,
+        process: { env: { NODE_ENV: "production" } }
+      });
+      const { imported, required } = module.exports;
+      expect(imported).not.toBe(required);
+      const colors = [
+        ...css.matchAll(/\.([^\s{]+)\s*\{\s*color:\s*(red|blue);\s*\}/g)
+      ].map(([, token, color]) => [token, color]);
+      expect(colors).toHaveLength(2);
+      expect(colors).toContainEqual([imported, "red"]);
+      expect(colors).toContainEqual([required, "blue"]);
+    },
+    30_000
+  );
 
   it("reports unserializable custom call results without falling back to runtime", async () => {
     const root = await fixture({

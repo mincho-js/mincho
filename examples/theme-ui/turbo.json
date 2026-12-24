@@ -1,0 +1,18 @@
+{
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "inputs": ["$TURBO_EXTENDS$", "index.html", "*.tsx", "*.css", "*.css.ts"]
+    },
+    "test": {
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "index.html",
+        "*.tsx",
+        "*.css",
+        "*.css.ts",
+        "tests/**/*.ts"
+      ]
+    }
+  }
+}

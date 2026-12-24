@@ -144,6 +144,9 @@ export interface StaticCssEvalSourceResolution {
   /** Adapter runtime import for a CommonJS package, separate from its analysis source. */
   commonJsRuntimeId?: string;
 
+  /** Exact namespace request, and host ID a bare import must match at its issuer. */
+  commonJsEsmImport?: { exact: string; bareTarget?: string };
+
   /** Stable provider load/cache key; integration passes this value back to `load()`. */
   normalizedPathKey?: string;
   realpath?: string;
@@ -205,6 +208,7 @@ export interface StaticCssEvalSourceProvider {
 /** @internal An AST-observed edge, not a filename-only intrinsic assertion. */
 export type IntrinsicEffectRequest =
   | { purpose: "registered-binding-slots" }
+  | { purpose: "registered-order" }
   | { purpose: "commonjs-runtime-order"; targetId: string }
   | {
       /** Existing eligible runtime view, for intrinsic observation only. */
@@ -474,6 +478,8 @@ export type BabelOptions = Omit<
 
   /** @internal Vite dist-chunk private-resource proof, independent of JS folding. */
   privateRecipes?: boolean;
+  /** @internal The host mangles JS properties during sidecar compilation. */
+  preserveCssKeys?: boolean;
   extractCalls?: PluginOptions["extractCalls"];
   jsxCssProp?: PluginOptions["jsxCssProp"];
   bundleSize?: PluginOptions["bundleSize"];
@@ -481,6 +487,8 @@ export type BabelOptions = Omit<
   experimental?: PluginOptions["experimental"];
   staticCssEvalProvider?: PluginOptions["staticCssEvalProvider"];
 
+  /** @internal Only a selected build entry can publish across a configured write. */
+  providerRoot?: "entry" | "open";
   /** @internal Async source provider used to prepare imported css eval data. */
   staticCssEvalSourceProvider?: StaticCssEvalSourceProvider;
   /**
@@ -813,6 +821,8 @@ export async function transformSourceUncached(
     compilationCache,
     compilationContext: _compilationContext,
     privateRecipes: _privateRecipes,
+    providerRoot,
+    preserveCssKeys,
     diagnostics,
     extractCalls: configuredExtractCalls,
     jsxCssProp = false,
@@ -897,6 +907,7 @@ export async function transformSourceUncached(
   const options: PluginOptions = {
     ...(commonJsToEsm ? { stageCommonJsRuntimeRequests: true } : {}),
     stageEsmGeneratorImports: true,
+    preserveCssKeys,
     result: ["", ""],
     diagnostics,
     jsxCssProp,
@@ -1063,11 +1074,13 @@ export async function transformSourceUncached(
 
   const prepareCalls = (
     registrations: NonNullable<typeof extractCalls>,
-    program: NodePath<t.Program> | undefined
+    program: NodePath<t.Program> | undefined,
+    configuredEntryImport?: string
   ) =>
     prepareExtractCalls(
       {
         extractCalls: registrations,
+        configuredEntryImport,
         root,
         filename: path,
         source,
@@ -1139,7 +1152,23 @@ export async function transformSourceUncached(
     let extraction: InternalPreparedExtractCalls | undefined;
     if (extractCalls !== undefined) {
       try {
-        extraction = await prepareCalls(extractCalls, analysis);
+        // Prove provenance from the pre-hook delta, never a filename, a
+        // missing source location or merely the presence of a Babel config.
+        const [added, ...rest] = program.node.body;
+        const configuredEntryImport =
+          providerRoot === "entry" &&
+          importExportsChanged &&
+          t.isImportDeclaration(added) &&
+          !added.specifiers.length &&
+          sameNodes(preparedSyntax.body, rest) &&
+          sameNodes(preparedSyntax.directives, program.node.directives)
+            ? added.source.value
+            : undefined;
+        extraction = await prepareCalls(
+          extractCalls,
+          analysis,
+          configuredEntryImport
+        );
       } catch (error) {
         if (!(error instanceof InternalExtractCallsError)) throw error;
         for (const file of error.dependencies)

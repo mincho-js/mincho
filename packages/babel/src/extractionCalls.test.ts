@@ -1,3 +1,4 @@
+import { executeModule } from "./testUtils/executeModule.js";
 import { prepareModuleSourceFixture } from "./testUtils/moduleSourceFixture.js";
 import {
   mkdirSync,
@@ -12,7 +13,6 @@ import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { transformSync } from "@babel/core";
 import { mincho$ } from "@mincho-js/css";
-import { transformSync as transformModule } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { analyzeExtractCalls } from "./extractionCalls/analysis.js";
 import { minchoBabelPlugin } from "./index.js";
@@ -52,24 +52,6 @@ function fixture(files: Record<string, string>) {
       );
     }
   };
-}
-
-function executeModule(source: string, modules: Record<string, unknown>) {
-  const { code } = transformModule(source, { format: "cjs" });
-  const module = { exports: {} as Record<string, unknown> };
-
-  new Function("require", "exports", "module", code)(
-    (specifier: string) => {
-      if (!(specifier in modules))
-        throw new Error(`Unexpected module: ${specifier}`);
-
-      return modules[specifier];
-    },
-    module.exports,
-    module
-  );
-
-  return module.exports;
 }
 
 describe("dynamic array receiver selections", () => {
@@ -1986,6 +1968,128 @@ describe("extractCalls configuration", () => {
           executeModule(result.code, { "test-preset": imported }).cls
         ).toBe("color-blue");
       }
+    }
+  );
+
+  it("publishes the captured require before both registered factory calls", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./import.cjs";
+        const cjs = require("./require.cjs");
+        export const imported = make();
+        export const required = cjs.make();`,
+      "import.cjs": 'exports.make = () => "red";',
+      "require.cjs": 'exports.make = () => "blue";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./import.cjs": ["make"],
+      "./require.cjs": ["make"]
+    });
+    const events: string[] = [];
+    const modules = {
+      "./import.cjs": {
+        make() {
+          events.push("imported call");
+          return "red";
+        }
+      },
+      get "./require.cjs"() {
+        events.push("require");
+        return {
+          make() {
+            events.push("required call");
+            return "blue";
+          }
+        };
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values }))
+    ).toMatchObject({
+      imported: "red",
+      required: "blue"
+    });
+    expect(events).toEqual(["require", "imported call", "required call"]);
+  });
+
+  it.each([
+    [
+      "import",
+      'import { make } from "./factory.cjs"; export const value = make();'
+    ],
+    [
+      "require",
+      'const cjs = require("./factory.cjs"); export const value = cjs.make();'
+    ]
+  ])("publishes the single %s factory call", (_kind, entry) => {
+    const project = fixture({
+      "entry.js": entry,
+      "factory.cjs": 'exports.make = () => "ready";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"]
+    });
+    const modules = { "./factory.cjs": { make: () => "ready" } };
+    const values = executeModule(source, modules);
+    expect(Object.values(values)).toContain("ready");
+    expect(executeModule(code, { ...modules, [sidecar]: values }).value).toBe(
+      "ready"
+    );
+  });
+
+  it("keeps an unowned loader and its following invocation in authored order", () => {
+    const project = fixture({
+      "entry.js": `import { make } from "./factory.cjs";
+        const unused = require("./other.cjs");
+        export const value = make();`,
+      "factory.cjs": 'exports.make = () => "ready";',
+      "other.cjs": 'exports.make = () => "other";'
+    });
+    const {
+      code,
+      result: [sidecar, source]
+    } = project.transform("entry.js", {
+      "./factory.cjs": ["make"],
+      "./other.cjs": ["make"]
+    });
+    let loaded = false;
+    const modules = {
+      "./factory.cjs": { make: () => (loaded ? "after load" : "before load") },
+      get "./other.cjs"() {
+        loaded = true;
+        return {};
+      }
+    };
+    const values = executeModule(source, modules);
+    expect(loaded).toBe(false);
+    expect(
+      executeModule(code, Object.assign(modules, { [sidecar]: values })).value
+    ).toBe("after load");
+  });
+
+  it.each([
+    ["escaped receiver", "observe(cjs);", /Escaped CommonJS namespace/],
+    ["unknown prefix", "observe();", /Unproven provider invocation order/]
+  ] as const)(
+    "rejects a mixed publication with an %s",
+    (_name, prefix, diagnostic) => {
+      const project = fixture({
+        "entry.js": `import { make } from "./factory.cjs";
+        const cjs = require("./factory.cjs");
+        ${prefix}
+        export const imported = make();
+        export const required = cjs.make();`,
+        "factory.cjs": 'exports.make = () => "red";'
+      });
+      expect(() =>
+        project.transform("entry.js", { "./factory.cjs": ["make"] })
+      ).toThrow(diagnostic);
     }
   );
 

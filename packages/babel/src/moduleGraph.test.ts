@@ -1,4 +1,4 @@
-import { resolve, dirname, join } from "node:path";
+import { posix, join } from "node:path";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -63,7 +63,7 @@ function fixture(
         const id =
           request.source === "package"
             ? `/project/${request.mode}.ts`
-            : resolve(dirname(request.importer), request.source);
+            : posix.resolve(posix.dirname(request.importer), request.source);
 
         value =
           options.resolutions?.[request.source] ??
@@ -1402,7 +1402,7 @@ describe("shared module graph", () => {
       const cache = new Map<string, { exports: Record<string, unknown> }>();
       const load = (id: string): Record<string, unknown> => {
         if (!id.startsWith("/") && !id.startsWith(".")) return external(id);
-        const filename = resolve("/project", id);
+        const filename = posix.resolve("/project", id);
         const previous = cache.get(filename);
         if (previous) return previous.exports;
         const module = { exports: {} as Record<string, unknown> };
@@ -1422,7 +1422,7 @@ describe("shared module graph", () => {
     const original = execute();
     const transformed = execute({
       "/project/entry.ts": code,
-      [resolve("/project", result[0])]: result[1]
+      [posix.resolve("/project", result[0])]: result[1]
     });
     expect(original).toBe("blue");
     expect(transformed).toBe(original);
