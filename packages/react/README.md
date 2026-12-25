@@ -635,8 +635,8 @@ The same `jsxCssProp: true` transform flag is exposed through `@mincho-js/babel`
 
 ## Layout
 
-React DOM layout components are available from `@mincho-js/react/layout`.
-See the [Layout components guide](./layout/README.md).
+React DOM layout components are available separately from
+`@mincho-js/layout-react`. See the [Layout components guide](../layout-react/README.md).
 
 ## Squircle masks
 

@@ -5,7 +5,7 @@ import {
   jsxRuntimeTransformPlugin
 } from "../testUtils/plugin.js";
 
-const header = `import { Box, HStack, Item, Stack, VStack } from "@mincho-js/react/layout";\n`;
+const header = `import { Box, HStack, Item, Stack, VStack } from "@mincho-js/layout-react";\n`;
 
 function lower(source: string, styledComponents?: boolean) {
   return babelTransform(header + source, {
@@ -142,7 +142,7 @@ describe("styledComponents layout lowering", () => {
             ImportDeclaration(path) {
               if (
                 [
-                  "@mincho-js/react/layout",
+                  "@mincho-js/layout-react",
                   "@mincho-js/css/layout.css"
                 ].includes(path.node.source.value)
               )
@@ -229,8 +229,8 @@ describe("styledComponents layout lowering", () => {
 
   it("supports aliased and namespace imports only from the React entry", () => {
     const { code } = babelTransform(
-      `import { HStack as Row } from "@mincho-js/react/layout";
-       import * as L from "@mincho-js/react/layout";
+      `import { HStack as Row } from "@mincho-js/layout-react";
+       import * as L from "@mincho-js/layout-react";
        import { HStack } from "./local";
        export const C = () => <><Row /><L.VStack /><HStack /></>;`,
       { optimize: { styledComponents: true } }

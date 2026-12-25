@@ -147,7 +147,7 @@ measurements below.
 ## Reproduce the measurements
 
 ```sh
-mise exec -- yarn workspace @mincho-js/css build
+mise exec -- yarn build --filter=@mincho-js/css
 mise exec -- yarn node --expose-gc scripts/benchmark-runtime.mjs \
   --baseline-ref e257bbdf --iterations 20000 --rounds 5 \
   --heap-instances 128 --output /var/tmp/mincho-runtime.json

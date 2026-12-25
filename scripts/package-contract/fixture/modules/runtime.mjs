@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { readFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 
 const require = createRequire(import.meta.url);
@@ -80,11 +81,21 @@ for (const mode of ["import", "require"]) {
   }
 }
 
-for (const load of [
-  () => import("@mincho-js/react/layout"),
-  () => require("@mincho-js/react/layout")
-]) {
-  const layout = await load();
+for (const load of [(name) => import(name), (name) => require(name)]) {
+  const layout = await load("@mincho-js/layout-react");
+  const core = await load("@mincho-js/layout/core");
+  const root = await load("@mincho-js/layout");
+  const legacyCore = await load("@mincho-js/css/layout/core");
+  const patterns = await load("@mincho-js/layout/css");
+  const legacyPatterns = await load("@mincho-js/css/layout");
+  // The existing React adapter and both CSS paths must use the canonical
+  // core and patterns rather than separately bundled implementations.
+  assert.equal(layout.LayoutError, core.LayoutError);
+  assert.equal(layout.layoutCss, core.layoutCss);
+  assert.equal(root.LayoutError, core.LayoutError);
+  assert.equal(legacyCore.LayoutError, core.LayoutError);
+  assert.equal(legacyCore.ensureLayoutStylesheet, core.ensureLayoutStylesheet);
+  assert.equal(legacyPatterns.hstack, patterns.hstack);
   const { createElement } = await import("react");
   const { renderToString } = await import("react-dom/server");
   const html = renderToString(
@@ -97,6 +108,28 @@ for (const load of [
   assert.match(html, /column-gap:16px/);
   assert.doesNotMatch(html, /gap="/);
 }
+
+assert.throws(
+  () => require.resolve("@mincho-js/react/layout"),
+  /not exported|not defined|not listed/
+);
+await assert.rejects(
+  () => import("@mincho-js/react/layout"),
+  /not exported|not defined|not listed/
+);
+
+const layoutCssAsset = await readFile(
+  require.resolve("@mincho-js/layout/layout.css"),
+  "utf8"
+);
+assert.equal(
+  layoutCssAsset,
+  await readFile(require.resolve("@mincho-js/css/layout.css"), "utf8")
+);
+assert.equal(
+  layoutCssAsset,
+  (await import("@mincho-js/layout/core")).layoutCss
+);
 
 if (process.versions.pnp) {
   assert.throws(

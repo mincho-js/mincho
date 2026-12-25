@@ -14,6 +14,7 @@
   "prettier": "prettier-config-custom",
   "dependencies": {
     "@mincho-js/css": "workspace:^",
+    "@mincho-js/layout-react": "workspace:^",
     "@mincho-js/react": "workspace:^",
     "@vanilla-extract/css": "catalog:",
     "react": "catalog:",

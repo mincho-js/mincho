@@ -17,7 +17,7 @@ import {
   Stack,
   VStack,
   inspectLayout
-} from "@mincho-js/react/layout";
+} from "@mincho-js/layout-react";
 
 export const errors: string[] = [];
 export const events: string[] = [];

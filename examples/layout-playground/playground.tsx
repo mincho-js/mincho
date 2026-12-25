@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Item, Stack } from "@mincho-js/react/layout";
+import { Item, Stack } from "@mincho-js/layout-react";
 import type {
   Axis,
   Justify,

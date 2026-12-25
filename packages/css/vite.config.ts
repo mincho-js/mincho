@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { normalizePath, transformWithEsbuild } from "vite";
 import type { ConfigEnv, Plugin } from "vite";
 import { NodeConfig } from "vite-config-custom";
-import { layoutCss } from "./src/layout/stylesheet.js";
+import { layoutCss } from "@mincho-js/layout/core";
 
 // == Vite Config =============================================================
 // https://vitejs.dev/config/#build-lib
