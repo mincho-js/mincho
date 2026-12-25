@@ -316,14 +316,12 @@ const Button = /* @__PURE__ */ $$styled(
 
 ## 레시피 패턴 [#recipe-patterns]
 
-레시피는 독립적으로 사용하거나 스타일 컴포넌트에 조합할 수 있는 재사용 가능한 스타일 객체입니다.
+`rules.raw`로 버튼 레시피의 옵션을 정의합니다.
 
-```tsx
-import { styled } from '@mincho-js/react';
+```ts
 import { rules } from '@mincho-js/css';
 
-// Define a reusable recipe
-const buttonRecipe = rules({
+const buttonOptions = rules.raw({
   base: {
     padding: '10px 20px',
     borderRadius: '4px',
@@ -339,17 +337,27 @@ const buttonRecipe = rules({
     color: 'primary',
   },
 });
+```
 
-// Use in styled components
-const Button = styled('button', buttonRecipe);
+스타일 컴포넌트를 만들려면 `styled`에 옵션을 전달하고 prop으로 변형을 선택합니다.
 
-// Or use directly as className
-function DirectUsage() {
-  return (
-    <button className={buttonRecipe({ color: 'primary' })}>
-      Click me
-    </button>
-  );
+```tsx
+import { styled } from '@mincho-js/react';
+
+const Button = styled('button', buttonOptions);
+
+export function ConfirmButton() {
+  return <Button color="secondary">OK</Button>;
+}
+```
+
+일반 버튼에 적용하려면 `rules`에 옵션을 전달하고 반환된 함수로 `className`을 지정합니다.
+
+```tsx
+const buttonRecipe = rules(buttonOptions);
+
+export function ConfirmButton() {
+  return <button className={buttonRecipe({ color: 'primary' })}>OK</button>;
 }
 ```
 

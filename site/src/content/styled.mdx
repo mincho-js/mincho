@@ -316,14 +316,12 @@ The `@__PURE__` annotation enables tree-shaking for unused components.
 
 ## Recipe Patterns
 
-Recipes are reusable style objects that can be used independently or composed into styled components:
+Use `rules.raw` to define the options for a button recipe.
 
-```tsx
-import { styled } from '@mincho-js/react';
+```ts
 import { rules } from '@mincho-js/css';
 
-// Define a reusable recipe
-const buttonRecipe = rules({
+const buttonOptions = rules.raw({
   base: {
     padding: '10px 20px',
     borderRadius: '4px',
@@ -339,17 +337,27 @@ const buttonRecipe = rules({
     color: 'primary',
   },
 });
+```
 
-// Use in styled components
-const Button = styled('button', buttonRecipe);
+For a styled component, pass the options to `styled` and select a variant with a prop.
 
-// Or use directly as className
-function DirectUsage() {
-  return (
-    <button className={buttonRecipe({ color: 'primary' })}>
-      Click me
-    </button>
-  );
+```tsx
+import { styled } from '@mincho-js/react';
+
+const Button = styled('button', buttonOptions);
+
+export function ConfirmButton() {
+  return <Button color="secondary">OK</Button>;
+}
+```
+
+Alternatively, pass the options to `rules` and use the returned function to set `className` on a plain button.
+
+```tsx
+const buttonRecipe = rules(buttonOptions);
+
+export function ConfirmButton() {
+  return <button className={buttonRecipe({ color: 'primary' })}>OK</button>;
 }
 ```
 
