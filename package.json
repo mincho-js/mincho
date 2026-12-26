@@ -70,6 +70,8 @@
     "@mincho-js/debug-log": "workspace:^",
     "@mincho-js/layout": "workspace:^",
     "@mincho-js/layout-react": "workspace:^",
+    "@mincho-js/squircle": "workspace:^",
+    "@mincho-js/squircle-react": "workspace:^",
     "@monorepo-utils/workspaces-to-typescript-project-references": "catalog:",
     "@types/eslint": "catalog:",
     "@types/node": "catalog:",

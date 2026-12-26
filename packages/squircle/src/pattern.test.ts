@@ -5,7 +5,7 @@ import {
   setAdapter
 } from "@vanilla-extract/css/adapter";
 import { endFileScope, setFileScope } from "@vanilla-extract/css/fileScope";
-import { squircle } from "./index.js";
+import { squircle } from "./css.js";
 import { getSquircleStyle } from "./styles.js";
 
 const output: unknown[] = [];

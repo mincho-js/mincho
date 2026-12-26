@@ -48,7 +48,6 @@ export default (viteConfigEnv: ConfigEnv) => {
       lib: {
         entry: {
           stylesheets: resolve(process.cwd(), "src/stylesheets.ts"),
-          "squircle/index": resolve(process.cwd(), "src/squircle/index.ts"),
           // Keep authoring-only CSS dependencies outside the JSX fallback root.
           defineRules: resolve(process.cwd(), "src/defineRules.ts"),
           index: resolve(process.cwd(), "src/index.ts"),
@@ -80,9 +79,7 @@ export default (viteConfigEnv: ConfigEnv) => {
             "react/jsx-runtime": "#native-jsx-runtime",
             "react/jsx-dev-runtime": "#native-jsx-dev-runtime"
           }
-        }),
-    banner: (chunk: { name: string }) =>
-      chunk.name === "squircle/index" ? '"use client";' : ""
+        })
   }));
   return config;
 };

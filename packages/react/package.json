@@ -115,23 +115,12 @@
         "types": "./dist/cjs/stylesheets.d.cts",
         "default": "./dist/cjs/stylesheets.cjs"
       }
-    },
-    "./squircle": {
-      "import": {
-        "types": "./dist/esm/squircle/index.d.ts",
-        "default": "./dist/esm/squircle/index.mjs"
-      },
-      "require": {
-        "types": "./dist/cjs/squircle/index.d.cts",
-        "default": "./dist/cjs/squircle/index.cjs"
-      }
     }
   },
   "files": [
     "dist",
     "src",
-    "**/package.json",
-    "squircle/README.md"
+    "**/package.json"
   ],
   "scripts": {
     "clean": "yarn g:clean",

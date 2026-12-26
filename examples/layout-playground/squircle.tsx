@@ -1,9 +1,6 @@
 import { useState } from "react";
-import { SquircleMask } from "@mincho-js/react/squircle";
-import {
-  getSquircleGeometry,
-  getSquirclePath
-} from "@mincho-js/css/squircle/core";
+import { SquircleMask } from "@mincho-js/squircle-react";
+import { getSquircleGeometry, getSquirclePath } from "@mincho-js/squircle/core";
 
 export function SquircleDemo() {
   const [width, setWidth] = useState(280);

@@ -1,5 +1,13 @@
 # SquircleMask
 
+Install `@mincho-js/squircle-react` with React. It uses the independent
+[`@mincho-js/squircle`](../squircle/README.md) geometry package. Install that
+package directly in your application when importing its core or CSS authoring
+entries, as in the examples below. CSS authoring also requires
+`@vanilla-extract/css`. The optional vanilla-extract peer lets strict peer resolvers
+reuse the same core instance when an application also uses CSS authoring; the
+React adapter does not import vanilla-extract.
+
 `SquircleMask` clips an HTML element and its contents with smoothed corners
 using CSS `clip-path`.
 It uses the cubic–arc–cubic construction described in Figma's
@@ -7,7 +15,7 @@ It uses the cubic–arc–cubic construction described in Figma's
 This is a smoothed rounded rectangle, not an exact mathematical superellipse.
 
 ```tsx
-import { SquircleMask } from "@mincho-js/react/squircle";
+import { SquircleMask } from "@mincho-js/squircle-react";
 
 <SquircleMask width={240} height={160} radius={32} smoothing={0.6}>
   <img src="/photo.jpg" alt="Mountain lake" width={240} height={160} />
@@ -70,7 +78,9 @@ element's document or shadow root, in one `<style data-mincho-squircle>` per
 tree:
 
 ```css
-.mincho-squircle-r20-s0_6 { clip-path: shape(…); }
+.mincho-squircle-r20-s0_6 {
+  clip-path: shape(…);
+}
 ```
 
 The `shape()` is built from edge offsets (`calc(100% - …)`), so ordinary resizes
@@ -129,7 +139,7 @@ vanilla-extract (for example, `vanillaExtractPlugin()` from
 `@vanilla-extract/vite-plugin`, alongside the existing Mincho Vite plugin):
 
 ```ts
-import { squircle } from "@mincho-js/css/squircle";
+import { squircle } from "@mincho-js/squircle/css";
 
 export const avatar = squircle({ width: 80, height: 80, radius: 20 });
 ```
@@ -139,7 +149,7 @@ live in the extracted stylesheet; there is no React observer or runtime work.
 Do not resize this class with another rule: generate a corresponding class for
 each fixed size, or use the responsive React entry.
 
-`@mincho-js/css/squircle/core` exposes `getSquirclePath`, `getSquircleShape`
+`@mincho-js/squircle/core` exposes `getSquirclePath`, `getSquircleShape`
 (responsive `clip-path` value), `getSquircleGeometry`, `getSquircleStyle`,
 `getSquircleMask` (cached), and `createSquircleMask` (uncached).
 These helpers need neither React nor a DOM or active CSS extraction scope.

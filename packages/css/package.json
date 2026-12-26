@@ -247,6 +247,7 @@
     "@emotion/hash": "catalog:",
     "@fastify/deepmerge": "catalog:",
     "@mincho-js/layout": "workspace:^",
+    "@mincho-js/squircle": "workspace:^",
     "@mincho-js/transform-to-vanilla": "workspace:^",
     "clsx": "catalog:",
     "postcss-selector-parser": "catalog:"

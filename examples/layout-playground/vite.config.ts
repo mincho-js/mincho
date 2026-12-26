@@ -6,9 +6,15 @@ export default defineConfig({
   resolve: {
     alias: [
       {
-        find: "@mincho-js/react/squircle",
+        find: "@mincho-js/squircle/core",
         replacement: fileURLToPath(
-          new URL("../../packages/react/src/squircle/index.ts", import.meta.url)
+          new URL("../../packages/squircle/src/index.ts", import.meta.url)
+        )
+      },
+      {
+        find: "@mincho-js/squircle-react",
+        replacement: fileURLToPath(
+          new URL("../../packages/squircle-react/src/index.ts", import.meta.url)
         )
       },
       {

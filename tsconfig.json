@@ -45,6 +45,12 @@
       "path": "packages/react"
     },
     {
+      "path": "packages/squircle"
+    },
+    {
+      "path": "packages/squircle-react"
+    },
+    {
       "path": "packages/tailwind"
     },
     {

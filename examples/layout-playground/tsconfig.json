@@ -14,6 +14,12 @@
       "path": "../../packages/esbuild"
     },
     {
+      "path": "../../packages/squircle"
+    },
+    {
+      "path": "../../packages/squircle-react"
+    },
+    {
       "path": "./tsconfig.app.json"
     }
   ]

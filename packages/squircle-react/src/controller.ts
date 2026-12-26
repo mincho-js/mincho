@@ -3,7 +3,7 @@ import {
   createSquircleMask,
   getSquircleGeometry,
   getSquircleMask
-} from "@mincho-js/css/squircle/core";
+} from "@mincho-js/squircle/core";
 import { observeBorderBox } from "./resize-pool.js";
 import type { BorderBox } from "./resize-pool.js";
 import { retainSquircleRule, shapeProbe, squircleClass } from "./rules.js";

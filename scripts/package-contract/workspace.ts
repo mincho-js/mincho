@@ -15,6 +15,8 @@ const seeds = [
   "@mincho-js/react",
   "@mincho-js/layout",
   "@mincho-js/layout-react",
+  "@mincho-js/squircle",
+  "@mincho-js/squircle-react",
   "@mincho-js/preset-theme-ui",
   "@mincho-js/preset-theme-ui-react",
   "@mincho-js/preset-tailwind",
