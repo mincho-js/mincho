@@ -1,4 +1,6 @@
-import type { Ref, RefCallback } from "react";
+import { version, type Ref, type RefCallback } from "react";
+
+const supportsRefCleanup = Number.parseInt(version, 10) >= 19;
 
 /** Attaches a ref and returns how to detach it, honoring React 19 cleanups. */
 export function attachRef<T>(ref: Ref<T> | undefined, node: T): () => void {
@@ -17,8 +19,12 @@ export function mergeRefs<T>(
   first: Ref<T> | undefined,
   second: Ref<T> | undefined
 ): Ref<T> | undefined {
-  if (!second) return first;
-  if (!first) return second;
+  // Older React versions warn if any host callback returns a cleanup.
+  // Wrap lone callbacks there as well, while preserving object ref identity.
+  if (!second && (supportsRefCleanup || typeof first !== "function"))
+    return first;
+  if (!first && (supportsRefCleanup || typeof second !== "function"))
+    return second;
   // React 19 calls the returned cleanup; earlier versions call with null.
   let detach: Array<() => void> | undefined;
   const release = () => {
@@ -29,7 +35,7 @@ export function mergeRefs<T>(
     release();
     if (node === null) return;
     detach = [attachRef(first, node), attachRef(second, node)];
-    return release;
+    return supportsRefCleanup ? release : undefined;
   };
   return callback;
 }
