@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@mincho-js/preset-tailwind-react",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Tailwind preset styling and scoped JSX types for Mincho React",
   "type": "module",
   "sideEffects": false,

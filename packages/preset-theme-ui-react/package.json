@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@mincho-js/preset-theme-ui-react",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Theme UI component variants and scoped JSX authoring for Mincho React",
   "type": "module",
   "sideEffects": false,
